@@ -52,3 +52,45 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
       - run: cargo test --workspace
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # deny.toml names the licences allowed and crates.io as the only source.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - run: cargo deny check licenses sources
+
+  licence-gate:
+    name: licence gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The spec-route checks diff a base against a head.
+          fetch-depth: 0
+      - name: Copyleft notice scan
+        run: scripts/check-licence-gate.sh notice
+      - name: Gate script self-test
+        run: scripts/check-licence-gate.sh --self-test
+      - name: Spec-route path check
+        if: github.event_name == 'pull_request'
+        run: |
+          scripts/check-licence-gate.sh spec-route \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+      # A merge group stacks several pull requests on its base, so each
+      # first-parent commit is checked on its own.
+      - name: Spec-route path check (merge group)
+        if: github.event_name == 'merge_group'
+        run: |
+          scripts/check-licence-gate.sh spec-route-range \
+            --base "${{ github.event.merge_group.base_sha }}" \
+            --head "${{ github.event.merge_group.head_sha }}"
