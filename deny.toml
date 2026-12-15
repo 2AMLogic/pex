@@ -1,0 +1,33 @@
+# cargo-deny checks: https://embarkstudios.github.io/cargo-deny/
+#
+# pex is MIT-licensed and written from scratch (CONTRIBUTING.md, "The one hard
+# rule"), so every dependency must carry a permissive licence and come from
+# crates.io. CI runs `cargo deny check licenses sources` on every pull request
+# and push to main (.github/workflows/ci.yml); run the same command locally.
+
+[licenses]
+version = 2
+# How closely a dependency's licence text must match the canonical text before
+# the declared SPDX identifier is trusted.
+confidence-threshold = 0.8
+# The allowlist is the policy, not a snapshot of today's graph, so an entry no
+# dependency uses yet is not a warning.
+unused-allowed-license = "allow"
+# The licences a dependency may carry, and no others. Admitting one is a pull
+# request of its own that names the dependency which needs it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+
+[sources]
+# crates.io is the only source: no git dependency and no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
