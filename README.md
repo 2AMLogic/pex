@@ -1,0 +1,62 @@
+# pex
+
+A from-scratch, MIT-licensed Rust layout parasitic resistance and capacitance
+(RC) extraction engine, turning physical IC polygons and dielectric stackups
+into coupled SPICE and IEEE 1481 SPEF netlists.
+
+**Status: nothing extracts yet.** This repository holds the plan, the licence
+boundary, and the workspace skeleton. No accuracy or runtime claim is made until
+validated against analytic closed forms and field-solver references.
+
+## Why build this
+
+Post-layout sign-off on analog, mixed-signal, and standard-cell designs lives or
+dies on accurate interconnect resistance and coupling capacitance. Existing open
+extractors either use coarse perimeter/area heuristics or require heavyweight
+external meshes with brittle netlist stitching. `pex` is built to sit cleanly
+between [klayout-tools](https://github.com/2AMLogic/klayout-tools) layout
+geometry, dielectric stackup descriptions, and
+[capsaicin](https://github.com/2AMLogic/capsaicin) /
+[chronos](https://github.com/2AMLogic/chronos) simulation and timing:
+
+1. **Exact analytic + field-calibrated primitives.** Validate every sheet,
+   via-array, parallel-plate, fringing, and lateral-coupling kernel against
+   closed-form benchmarks and 3D field-solver references
+   ([geode-fem](https://github.com/2AMLogic/geode-fem),
+   [fasterhenry](https://github.com/2AMLogic/fasterhenry)).
+2. **Slotted power metal and multi-finger devices.** First-class polygon
+   discretization for slotted thick top metal, tapered traces, and dense analog
+   routing.
+3. **Moment-preserving RC reduction.** TICER / nodal elimination so extracted
+   SPICE `.subckt` and SPEF outputs run fast without distorting dominant poles
+   or crosscoupling victim glitches.
+
+## The plan
+
+1. **Analytic benchmark harness.** Canonical 2D/3D conductor configurations
+   (parallel plate, microstrip, coplanar strips, crossing bus, Kelvin via
+   chain, slotted resistor) with exact or published field-solver reference
+   values.
+2. **Stackup and geometry model.** Planar dielectric layers, conductor
+   thickness/resistivity/etch bias, and GDS/OASIS polygon + connectivity
+   ingestion.
+3. **Resistance network extractor.** Polygon decomposition / finite-volume
+   conduction meshing for traces, bends, slots, and multi-cut via arrays.
+4. **2.5D and 3D capacitance extractor.** Windowed coupling + ground
+   capacitance extraction with shield/fill awareness and symmetry/reciprocity
+   invariants (`C_ij == C_ji`, positive definiteness).
+5. **RC network reduction (TICER).** Configurable time-constant threshold
+   preserving DC conductance and total node/coupling charge.
+6. **SPICE `.subckt` and IEEE 1481 SPEF writers** with back-annotated port
+   mapping and JSON extraction reports.
+
+## Correctness
+
+Every extraction kernel is checked for physical invariants (passivity, charge
+conservation, reciprocity, mesh-refinement convergence) and validated against
+published closed-form solutions, `geode-fem` electrostatic solves, and external
+black-box reference runs (Magic / ngspice).
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
