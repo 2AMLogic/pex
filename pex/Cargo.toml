@@ -1,6 +1,6 @@
 [package]
 name = "pex"
-description = "From-scratch MIT Rust 2.5D and 3D layout parasitic RC extraction engine. Placeholder release: no functionality yet."
+description = "Analytic benchmarks and physical checks for layout parasitic RC extraction."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,7 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["pex", "parasitics", "extraction", "eda", "ic-layout"]
 categories = ["science", "command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
