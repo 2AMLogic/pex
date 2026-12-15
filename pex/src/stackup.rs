@@ -85,6 +85,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
 
 /// The serialization a stackup document was read from.
@@ -191,7 +193,7 @@ impl Stackup {
     /// Returns a [`StackupError`] if the text is not a well-formed stackup in
     /// TOML, or if it breaks a validation rule.
     pub fn from_toml(text: &str) -> Result<Self, StackupError> {
-        let raw: RawStackup = toml::from_str(text)
+        let Table(raw): Table<RawStackup> = toml::from_str(text)
             .map_err(|error| StackupError::parse(StackupFormat::Toml, &error))?;
         raw.validate()
     }
@@ -203,7 +205,7 @@ impl Stackup {
     /// Returns a [`StackupError`] if the text is not a well-formed stackup in
     /// JSON, or if it breaks a validation rule.
     pub fn from_json(text: &str) -> Result<Self, StackupError> {
-        let raw: RawStackup = serde_json::from_str(text)
+        let Table(raw): Table<RawStackup> = serde_json::from_str(text)
             .map_err(|error| StackupError::parse(StackupFormat::Json, &error))?;
         raw.validate()
     }
@@ -341,9 +343,36 @@ impl std::error::Error for StackupError {}
 /// The document shape before validation.
 #[derive(Deserialize)]
 struct RawStackup {
-    dielectrics: Vec<RawDielectric>,
-    conductors: Vec<RawConductor>,
-    vias: Vec<RawVia>,
+    dielectrics: Vec<Table<RawDielectric>>,
+    conductors: Vec<Table<RawConductor>>,
+    vias: Vec<Table<RawVia>>,
+}
+
+/// A value that must be written as an object or table, never as a sequence.
+///
+/// Derived struct deserializers also accept a sequence and fill the fields by
+/// position, which would let `[0, 1, 4]` swap two physical quantities and
+/// `[[], [], []]` skip every required key.
+struct Table<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Table<T> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for TableVisitor<T> {
+            type Value = Table<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object or table with named keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Table<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Table)
+            }
+        }
+
+        deserializer.deserialize_map(TableVisitor(std::marker::PhantomData))
+    }
 }
 
 #[derive(Deserialize)]
@@ -381,10 +410,16 @@ impl RawStackup {
             vias,
         } = self;
 
-        let dielectrics = check_all(dielectrics, checked_dielectric)?;
-        let conductors = check_all(conductors, checked_conductor)?;
+        let dielectrics = check_all(dielectrics, |index, Table(raw)| {
+            checked_dielectric(index, raw)
+        })?;
+        let conductors = check_all(conductors, |index, Table(raw)| {
+            checked_conductor(index, raw)
+        })?;
         let first_by_name = index_conductors(&conductors)?;
-        let vias = check_all(vias, |index, raw| checked_via(&first_by_name, index, raw))?;
+        let vias = check_all(vias, |index, Table(raw)| {
+            checked_via(&first_by_name, index, raw)
+        })?;
 
         Ok(Stackup {
             dielectrics,
@@ -637,6 +672,62 @@ cut_width_um = 0.2
 
     fn refused(format: StackupFormat, text: &str) -> StackupError {
         load(format, text).expect_err("expected the stackup to be refused")
+    }
+
+    #[test]
+    fn long_decimals_load_to_the_same_bits_in_both_formats() {
+        let literal = "0.012345678901234567";
+        let toml = base_renumbered(StackupFormat::Toml, "thickness_um", "0.5", literal);
+        let json = base_renumbered(StackupFormat::Json, "thickness_um", "0.5", literal);
+        let from_toml = ok(StackupFormat::Toml, &toml);
+        let from_json = ok(StackupFormat::Json, &json);
+        assert_eq!(
+            from_toml.dielectrics[0].thickness_um.to_bits(),
+            from_json.dielectrics[0].thickness_um.to_bits()
+        );
+        assert_eq!(from_toml, from_json);
+    }
+
+    #[test]
+    fn positional_inputs_are_refused() {
+        let json_documents = [
+            "[[],[],[]]",
+            "[]",
+            r#"{"dielectrics":[[0,1,4]],"conductors":[],"vias":[]}"#,
+            r#"{"dielectrics":[],"conductors":[["M1",68,20,0.5,0.3,0.1,0.0]],"vias":[]}"#,
+            r#"{"dielectrics":[],"conductors":[],"vias":[["M1","M2",5.0,0.2]]}"#,
+        ];
+        for document in json_documents {
+            let error = refused(StackupFormat::Json, document);
+            assert!(
+                matches!(
+                    &error,
+                    StackupError::Parse {
+                        format: StackupFormat::Json,
+                        ..
+                    }
+                ),
+                "expected a parse error for {document:?}, got {error}"
+            );
+        }
+        let toml_documents = [
+            "dielectrics = [[0, 1, 4]]\nconductors = []\nvias = []\n",
+            "dielectrics = []\nconductors = [[\"M1\", 68, 20, 0.5, 0.3, 0.1, 0.0]]\nvias = []\n",
+            "dielectrics = []\nconductors = []\nvias = [[\"M1\", \"M2\", 5.0, 0.2]]\n",
+        ];
+        for document in toml_documents {
+            let error = refused(StackupFormat::Toml, document);
+            assert!(
+                matches!(
+                    &error,
+                    StackupError::Parse {
+                        format: StackupFormat::Toml,
+                        ..
+                    }
+                ),
+                "expected a parse error for {document:?}, got {error}"
+            );
+        }
     }
 
     #[test]
