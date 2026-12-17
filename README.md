@@ -4,9 +4,11 @@ A from-scratch, MIT-licensed Rust layout parasitic resistance and capacitance
 (RC) extraction engine. Its goal is to turn physical IC polygons and dielectric
 stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 
-**Current status.** The `pex::resistance` sheet-resistance solver reduces one
-Manhattan conductor layer, including slots, to a multi-terminal conductance
-matrix. Capacitance extraction, via arrays, and netlist writers are still planned.
+**Current status.** For one Manhattan conductor layer, including slots, the
+`pex::resistance` sheet-resistance solver returns a multi-terminal conductance
+matrix and the effective resistance between each pair of terminals. End-to-end
+layout extraction, capacitance extraction, via arrays, and netlist writers are
+still planned.
 
 ## Why build this
 
