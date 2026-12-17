@@ -584,6 +584,40 @@ impl Segment {
     }
 }
 
+/// Axis-aligned extent of a validated polygon.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    min: Point,
+    max: Point,
+}
+
+impl Extent {
+    /// Extent of the validated polygon `segments`.
+    fn of(segments: &[Segment]) -> Self {
+        let mut extent = Self {
+            min: segments[0].a,
+            max: segments[0].a,
+        };
+        for s in segments {
+            for p in [s.a, s.b] {
+                extent.min = Point::new(extent.min.x.min(p.x), extent.min.y.min(p.y));
+                extent.max = Point::new(extent.max.x.max(p.x), extent.max.y.max(p.y));
+            }
+        }
+        extent
+    }
+
+    /// Whether polygons of the extents `self` and `other` can meet: neither
+    /// extent is strictly to one side of the other on any axis. Extents that
+    /// only touch still overlap.
+    fn overlaps(self, other: Self) -> bool {
+        self.min.x <= other.max.x
+            && other.min.x <= self.max.x
+            && self.min.y <= other.max.y
+            && other.min.y <= self.max.y
+    }
+}
+
 fn in_range(x: i64, y: i64) -> bool {
     x.unsigned_abs() <= COORDINATE_LIMIT as u64 && y.unsigned_abs() <= COORDINATE_LIMIT as u64
 }
@@ -706,6 +740,7 @@ fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Se
     }
     let outline = validate_polygon(&conductor.outline, None)?;
     let mut holes: Vec<Vec<Segment>> = Vec::with_capacity(conductor.holes.len());
+    let mut extents: Vec<Extent> = Vec::with_capacity(conductor.holes.len());
     for (h, hole) in conductor.holes.iter().enumerate() {
         let segments = validate_polygon(hole, Some(h))?;
         if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s)))
@@ -713,15 +748,18 @@ fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Se
         {
             return Err(Error::HoleTouchesBoundary { hole: h });
         }
-        for other in &holes {
-            if segments.iter().any(|s| other.iter().any(|t| s.meets(*t)))
-                || contains(&segments, other[0].a)
-                || contains(other, segments[0].a)
+        let extent = Extent::of(&segments);
+        for (other, earlier) in holes.iter().zip(&extents) {
+            if extent.overlaps(*earlier)
+                && (segments.iter().any(|s| other.iter().any(|t| s.meets(*t)))
+                    || contains(&segments, other[0].a)
+                    || contains(other, segments[0].a))
             {
                 return Err(Error::HoleTouchesBoundary { hole: h });
             }
         }
         holes.push(segments);
+        extents.push(extent);
     }
     Ok((outline, holes))
 }
