@@ -708,19 +708,15 @@ fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Se
     let mut holes: Vec<Vec<Segment>> = Vec::with_capacity(conductor.holes.len());
     for (h, hole) in conductor.holes.iter().enumerate() {
         let segments = validate_polygon(hole, Some(h))?;
-        for vertex in hole {
-            if !contains(&outline, *vertex) {
-                return Err(Error::HoleTouchesBoundary { hole: h });
-            }
-        }
-        if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s))) {
+        if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s)))
+            || !contains(&outline, segments[0].a)
+        {
             return Err(Error::HoleTouchesBoundary { hole: h });
         }
-        for (o, other) in holes.iter().enumerate() {
-            let outer = &conductor.holes[o];
+        for other in &holes {
             if segments.iter().any(|s| other.iter().any(|t| s.meets(*t)))
-                || outer.iter().any(|p| contains(&segments, *p))
-                || contains(other, hole[0])
+                || contains(&segments, other[0].a)
+                || contains(other, segments[0].a)
             {
                 return Err(Error::HoleTouchesBoundary { hole: h });
             }
