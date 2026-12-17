@@ -635,7 +635,7 @@ fn rejects_bad_terminal_sets() {
     ));
 
     let mut diagonal_edge = base.clone();
-    diagonal_edge.terminals[0] = edge_terminal("a", (0, 0), (1, 1));
+    diagonal_edge.terminals[0] = edge_terminal("a", (0, 0), (1, 2));
     assert!(matches!(
         extract(&diagonal_edge, &base_mesh(), &Solver::default()),
         Err(Error::NonManhattanTerminal(0))
@@ -853,4 +853,164 @@ fn reports_nonconvergence_as_an_error() {
         }
         other => panic!("expected NoConvergence, got {other:?}"),
     }
+}
+
+#[test]
+fn rotated_strip_converges_to_physical_aspect_ratio() {
+    // L = 24 sqrt(2) µm, W = 6 sqrt(2) µm, full-width equipotential ends.
+    for sign in [-1, 1] {
+        let p = |x, y: i64| Point::new(x, sign * y);
+        let bar = conductor(
+            vec![p(0, 0), p(24, 24), p(18, 30), p(-6, 6)],
+            vec![
+                Terminal::edge("a", p(-6, 6), p(0, 0)),
+                Terminal::edge("b", p(18, 30), p(24, 24)),
+            ],
+        );
+        let mut previous = f64::INFINITY;
+        for h in [3.0, 1.5, 0.75, 0.375] {
+            let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
+            let error = (r.effective_resistance_at(0, 1) / (4.0 * R_SQ) - 1.0).abs();
+            eprintln!("rotated strip slope {sign}, h={h} µm, relative error {error:.6e}");
+            assert!(error < previous || error < 1e-10);
+            previous = error;
+        }
+        assert!(previous < 0.015);
+    }
+}
+
+#[test]
+fn diagonal_slot_separates_patches_and_preserves_raw_terminal_response() {
+    // Two grounded rectangle contacts cover the bridges around the slot
+    // tips. Between them, the top and bottom rails are insulated from one
+    // another, even where they occupy the same coarse grid box.
+    let mut plate = conductor(
+        rect(0, 0, 16, 16),
+        vec![
+            edge_terminal("top", (4, 16), (12, 16)),
+            edge_terminal("bottom", (4, 0), (12, 0)),
+            Terminal::rect("left", Point::new(0, 0), Point::new(4, 16)),
+            Terminal::rect("right", Point::new(12, 0), Point::new(16, 16)),
+        ],
+    );
+    plate.holes.push(vec![
+        Point::new(2, 4),
+        Point::new(12, 14),
+        Point::new(14, 12),
+        Point::new(4, 2),
+    ]);
+    for h in [f64::INFINITY, 1.7, 0.75] {
+        let r = extract(&plate, &cells(h), &Solver::default()).unwrap();
+        let scale = (0..4).map(|i| r.conductance_at(i, i)).fold(0.0, f64::max);
+        // Both diagnostics use the raw Schur complement, before projection.
+        assert!(r.diagnostics.symmetry_error < scale * 1e-9);
+        assert!(r.diagnostics.row_sum_error < scale * 1e-9);
+        let field = r.field(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(field.terminal_current[1], 0.0);
+        assert!(field.terminal_current[2] < 0.0 && field.terminal_current[3] < 0.0);
+        assert!(field.terminal_current.iter().sum::<f64>().abs() < scale * 1e-9);
+        for k in 0..r.diagnostics.unknowns {
+            let (x, y) = r.cell_centre(k);
+            assert!((4.0..12.0).contains(&x) && (x - y).abs() > 2.0);
+        }
+    }
+    // The rectangle [4,6] x [4,6] touches the two slot walls at points only.
+    plate
+        .terminals
+        .push(Terminal::rect("patch", Point::new(4, 4), Point::new(6, 6)));
+    assert!(matches!(
+        extract(&plate, &cells(0.7), &Solver::default()),
+        Err(Error::TerminalOutsideConductor(4))
+    ));
+}
+
+#[test]
+fn rectangle_clipped_by_diagonal_is_equipotential_up_to_its_inner_face() {
+    // A rectangle shorts the triangular tip x >= 8. Removing that tip and
+    // imposing its voltage on the exposed 4 µm face gives the same network.
+    let p = Point::new;
+    let triangle = conductor(
+        vec![p(0, 0), p(12, 0), p(0, 12)],
+        vec![
+            Terminal::edge("a", p(0, 0), p(0, 12)),
+            Terminal::rect("b", p(8, 0), p(12, 4)),
+        ],
+    );
+    let trimmed = conductor(
+        vec![p(0, 0), p(8, 0), p(8, 4), p(0, 12)],
+        vec![
+            triangle.terminals[0].clone(),
+            Terminal::edge("b", p(8, 4), p(8, 0)),
+        ],
+    );
+    for h in [f64::INFINITY, 1.7, 0.75] {
+        let with_patch = extract(&triangle, &cells(h), &Solver::default()).unwrap();
+        let with_edge = extract(&trimmed, &cells(h), &Solver::default()).unwrap();
+        assert!(with_patch.diagnostics.cells > with_edge.diagnostics.cells);
+        assert_eq!(
+            with_patch.diagnostics.unknowns,
+            with_edge.diagnostics.unknowns
+        );
+        let patch = with_patch.field(&[0.0, 1.0]).unwrap();
+        let edge = with_edge.field(&[0.0, 1.0]).unwrap();
+        assert!((patch.terminal_current[1] / edge.terminal_current[1] - 1.0).abs() < 1e-10);
+        for (a, b) in patch.potential.iter().zip(&edge.potential) {
+            assert!((a - b).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn diagonal_end_contact_uses_its_physical_length_and_normal_distance() {
+    // One triangle with centroid (2,2). The horizontal contact has
+    // length/depth = 6/2, the diagonal has (6 sqrt(2))/sqrt(2).
+    let p = Point::new;
+    let mut triangle = conductor(
+        vec![p(0, 0), p(6, 0), p(0, 6)],
+        vec![
+            Terminal::edge("a", p(0, 0), p(6, 0)),
+            Terminal::edge("b", p(0, 6), p(6, 0)),
+        ],
+    );
+    let r = extract(&triangle, &base_mesh(), &Solver::default()).unwrap();
+    assert_eq!(r.diagnostics.unknowns, 1);
+    assert_eq!(r.cell_centre(0), (2.0, 2.0));
+    assert!((r.effective_resistance_at(0, 1) / R_SQ - 0.5).abs() < 1e-12);
+    triangle.terminals[1] = Terminal::edge("b", p(2, 4), p(4, 6));
+    assert!(matches!(
+        extract(&triangle, &base_mesh(), &Solver::default()),
+        Err(Error::TerminalOffBoundary(1))
+    ));
+}
+
+/// A plate of `slots` full-width rectangular slots stacked in y, with a
+/// full-height rectangle port on each half. Every slab of the mesh then holds
+/// `slots + 1` bands, so a cell must only visit the bands that reach its row.
+/// The ports leave a 1 µm gap at `x = 250..251`, so each of the `slots + 1`
+/// bands of height 1 µm is one square and the bands are in parallel:
+/// R = R_sq / (slots + 1).
+fn slotted_plate(slots: i64) -> Conductor {
+    Conductor {
+        sheet_resistance: 1.0,
+        outline: rect(0, 0, 500, 2 * slots + 1),
+        holes: (0..slots)
+            .map(|i| rect(1, 2 * i + 1, 499, 2 * i + 2))
+            .collect(),
+        terminals: vec![
+            Terminal::rect("l", Point::new(0, 0), Point::new(250, 2 * slots + 1)),
+            Terminal::rect("r", Point::new(251, 0), Point::new(500, 2 * slots + 1)),
+        ],
+    }
+}
+
+#[test]
+fn stacked_slots_keep_the_manhattan_resistance() {
+    let slots = 30;
+    let result = extract(&slotted_plate(slots), &cells(1.0), &Solver::default()).unwrap();
+    let r = result.effective_resistance_at(0, 1);
+    let expected = 1.0 / (slots as f64 + 1.0);
+    assert!(
+        (r - expected).abs() <= 1e-6 * expected,
+        "R = {r}, expected {expected}"
+    );
 }

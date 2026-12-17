@@ -4,11 +4,11 @@ A from-scratch, MIT-licensed Rust layout parasitic resistance and capacitance
 (RC) extraction engine. Its goal is to turn physical IC polygons and dielectric
 stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 
-**Current status.** For one Manhattan conductor layer, including slots, the
-`pex::resistance` sheet-resistance solver returns a multi-terminal conductance
-matrix and the effective resistance between each pair of terminals. End-to-end
-layout extraction, capacitance extraction, via arrays, and netlist writers are
-still planned.
+**Current status.** The `pex::resistance` sheet-resistance solver accepts one
+conductor layer with horizontal, vertical, and 45° edges, including slots. It
+returns a multi-terminal conductance matrix and pairwise effective resistances.
+End-to-end layout extraction, capacitance extraction, via arrays, and netlist
+writers are still planned.
 
 ## Why build this
 
@@ -43,7 +43,7 @@ geometry, dielectric stackup descriptions, and
    thickness/resistivity/etch bias, and GDS/OASIS polygon + connectivity
    ingestion.
 3. **Resistance network extractor (partially implemented).** Finite-volume
-   meshing handles Manhattan traces, bends, and slots. Polygon decomposition
+   meshing handles Manhattan and 45° traces, bends, and slots. Polygon decomposition
    for general traces and resistance extraction for multi-cut via arrays remain.
 4. **2.5D and 3D capacitance extractor.** Windowed coupling + ground
    capacitance extraction with shield/fill awareness and symmetry/reciprocity
@@ -56,8 +56,8 @@ geometry, dielectric stackup descriptions, and
 ## Correctness
 
 Run `cargo test --test resistance -- --nocapture` to reproduce the straight-bar,
-90-degree bend, and slotted-strap checks. The geometries, solver settings,
-references, and results are in the [sheet-resistance benchmarks](pex/src/resistance.rs#L84-L109).
+rotated-strip, 90-degree bend, and slotted-strap checks. The geometries, solver settings,
+references, and results are in the [sheet-resistance benchmarks](pex/src/resistance.rs#L79-L105).
 
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
