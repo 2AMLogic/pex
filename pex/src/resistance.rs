@@ -1,4 +1,4 @@
-//! Multi-terminal sheet resistance of one Manhattan conductor layer.
+//! Multi-terminal sheet resistance of one conductor layer with Manhattan and 45° edges.
 //!
 //! # Physics
 //!
@@ -20,35 +20,28 @@
 //!
 //! # Discretisation
 //!
-//! The conductor is covered by a rectilinear finite-volume mesh: every
-//! x coordinate and y coordinate of an outline, hole or contact edge is a
-//! grid line, and a cell conducts when its centre lies in the outline and in
-//! no hole. The grid lines of the input never move under refinement, only new
-//! ones are inserted, so holes and contacts are reproduced exactly on every
-//! mesh. Each conducting cell is one node of a resistor network (the
-//! cell-centred finite-volume scheme, Patankar, *Numerical Heat Transfer and
-//! Fluid Flow*, Hemisphere 1980, chapter 3): two cells sharing a face of
-//! length `f`, with depths `d_a` and `d_b` normal to the face, are joined
-//! through their two half cells in series,
+//! Grid lines pass through every vertex and contact endpoint. In each grid
+//! column the outline and slots bound disjoint bands of metal. Intersecting
+//! each band with a grid cell gives a convex control volume. Each volume
+//! has its potential at its area centroid. Separate pieces in the same
+//! grid cell remain separate unknowns.
+//!
+//! The cell-centred finite-volume scheme (Patankar, *Numerical Heat Transfer
+//! and Fluid Flow*, Hemisphere 1980, chapter 3) joins two volumes across a
+//! shared opening of length `f`. With perpendicular centroid-to-face
+//! distances `a` and `b`, the two-point flux approximation gives
 //!
 //! ```text
-//!   g = 2 f / ((d_a + d_b) R_sq).                    (1)
+//!   g = f / ((a + b) R_sq).                          (1)
 //! ```
 //!
-//! and an edge terminal is joined to each cell touching it through the half
-//! cell between the cell centre and the contact,
-//!
-//! ```text
-//!   g_contact = (contact length) / (d / 2) / R_sq.   (2)
-//! ```
-//!
-//! A rectangle terminal is a patch of contact metal: its cells are one
-//! equipotential node, and (2) joins it to the cells across its edge. Two
-//! patches that touch are one node as well, so rectangle terminals whose
-//! cells share a face are an [`Error::OverlappingTerminals`], never two
-//! nodes joined by a finite conductance. With (2) a bar of length `L` and
-//! width `W` between two full-width edge terminals is an exact series chain
-//! worth `R_sq * L / W`, whatever the mesh.
+//! A boundary contact uses its physical length and just the distance `a`
+//! on the metal side, giving `g_contact = f / (a R_sq)` (2). A rectangle holds every piece of metal in its
+//! intersection at one potential. Insulated faces and point contacts carry
+//! zero flux. Rectangle ports sharing a positive-length metal face are
+//! rejected as [`Error::OverlappingTerminals`]. For an axis-aligned bar, full-width end contacts give exactly
+//! `R_sq * L / W`. Near oblique edges the centroid connections can be skew
+//! to the face normal, and the resistance is approximate under (1).
 //!
 //! # Solve
 //!
@@ -102,6 +95,7 @@
 //! | Case | Geometry (µm) | Mesh (µm) | Result |
 //! |------|---------------|-----------|--------|
 //! | Bar | 100 by 5, full-width edge ends | any | `R_sq * 20` to 1e-9 |
+//! | 45° bar | L = 24√2, W = 6√2, full-width ends | 3, 1.5, 0.75, 0.375 | relative errors 7.03%, 3.72%, 1.92%, 0.97% |
 //! | Bend | legs 50 by 10, see the tests | 1, 0.5, 0.25 | 0.5749, 0.5651, 0.5612 squares |
 //! | Slotted strap | 40 by 10, two 20 by 1 slots | 1, tips 1/2, 1/4, 1/8 | 4.5455, 4.5332, 4.5281, 4.5261 squares |
 //!
@@ -167,9 +161,9 @@ impl Terminal {
 pub struct Conductor {
     /// Sheet resistance in ohms per square.
     pub sheet_resistance: f64,
-    /// Closed Manhattan polygon of the conductor, either orientation.
+    /// Closed axis-aligned or 45°-edged polygon of the conductor, either orientation.
     pub outline: Vec<Point>,
-    /// Manhattan polygons strictly inside the outline, cut out of it.
+    /// Polygons of the same allowed slopes strictly inside the outline, cut out of it.
     pub holes: Vec<Vec<Point>>,
     /// At least two, in the order the results are indexed by.
     pub terminals: Vec<Terminal>,
@@ -244,13 +238,13 @@ pub enum Error {
         index: usize,
         value: i64,
     },
-    /// Fewer than four vertices, a repeated vertex or a zero-length edge, at
+    /// Fewer than three vertices, a repeated vertex or a zero-length edge, at
     /// vertex `index`; `hole` names the hole for a hole polygon.
     DegeneratePolygon {
         hole: Option<usize>,
         index: usize,
     },
-    /// Edge `index` of the outline, or of hole `hole`, is not axis-aligned.
+    /// Edge `index` of the outline, or of hole `hole`, has an unsupported slope.
     NonManhattanEdge {
         hole: Option<usize>,
         index: usize,
@@ -270,7 +264,7 @@ pub enum Error {
         index: usize,
     },
     TooFewTerminals(usize),
-    /// The edge of terminal `0` is not a horizontal or vertical segment of
+    /// The edge of terminal `0` is not a horizontal, vertical or 45° segment of
     /// positive length.
     NonManhattanTerminal(usize),
     /// The edge of terminal `0` is not on the conductor boundary.
@@ -328,7 +322,7 @@ impl fmt::Display for Error {
             ),
             Self::NonManhattanEdge { hole, index } => write!(
                 f,
-                "edge {index} of the {} is not axis-aligned",
+                "edge {index} of the {} has an unsupported slope",
                 hole.map(|h| format!("hole {h}"))
                     .unwrap_or_else(|| "outline".into())
             ),
@@ -344,7 +338,10 @@ impl fmt::Display for Error {
             }
             Self::TooFewTerminals(n) => write!(f, "{n} terminals, at least two are needed"),
             Self::NonManhattanTerminal(i) => {
-                write!(f, "edge of terminal {i} is not horizontal or vertical")
+                write!(
+                    f,
+                    "edge of terminal {i} must be horizontal, vertical or at 45 degrees"
+                )
             }
             Self::TerminalOffBoundary(i) => {
                 write!(f, "edge of terminal {i} is not on the conductor boundary")
@@ -470,14 +467,9 @@ impl Extraction {
         self.effective_resistance[row * self.terminal_count() + column]
     }
 
-    /// Centre of unknown cell `unknown`, in coordinate units.
+    /// Area centroid of unknown cell `unknown`, in coordinate units.
     pub fn cell_centre(&self, unknown: usize) -> (f64, f64) {
-        let i = self.mesh.ci[unknown] as usize;
-        let j = self.mesh.cj[unknown] as usize;
-        (
-            self.mesh.xs[i] + self.mesh.dx[i] / 2.0,
-            self.mesh.ys[j] + self.mesh.dy[j] / 2.0,
-        )
+        self.mesh.centres[unknown]
     }
 
     /// The potentials and currents under the given terminal voltages, by
@@ -498,9 +490,9 @@ impl Extraction {
             "one voltage per terminal"
         );
         let mesh = &self.mesh;
-        let mut b = vec![0.0; mesh.unknowns];
-        for c in 0..mesh.dir_t.len() {
-            b[mesh.dir_k[c] as usize] += mesh.dir_g[c] * terminal_voltages[mesh.dir_t[c] as usize];
+        let mut b = vec![0.0; mesh.centres.len()];
+        for c in &mesh.contacts {
+            b[c.cell] += c.g * terminal_voltages[c.terminal];
         }
         let label: Vec<&str> = self
             .terminals
@@ -520,11 +512,9 @@ impl Extraction {
     /// Current entering each terminal: `Y v` for terminal voltages `v`.
     fn currents(&self, potential: &[f64], voltages: &[f64]) -> Vec<f64> {
         let mut current = vec![0.0; voltages.len()];
-        for (p, k) in potential.iter().zip(0..self.mesh.unknowns) {
-            for c in self.mesh.contacts(k) {
-                current[c.0 as usize] +=
-                    self.mesh.sheet_conductance * c.1 * (voltages[c.0 as usize] - p);
-            }
+        for c in &self.mesh.contacts {
+            current[c.terminal] +=
+                self.mesh.sheet_conductance * c.g * (voltages[c.terminal] - potential[c.cell]);
         }
         current
     }
@@ -548,41 +538,49 @@ impl Field {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Segment {
-    x_lo: i64,
-    x_hi: i64,
-    y_lo: i64,
-    y_hi: i64,
+    a: Point,
+    b: Point,
 }
 
 impl Segment {
-    fn new(a: Point, b: Point) -> Self {
-        Self {
-            x_lo: a.x.min(b.x),
-            x_hi: a.x.max(b.x),
-            y_lo: a.y.min(b.y),
-            y_hi: a.y.max(b.y),
+    fn supported(self) -> bool {
+        let dx = self.a.x.abs_diff(self.b.x);
+        let dy = self.a.y.abs_diff(self.b.y);
+        self.a != self.b && (dx == 0 || dy == 0 || dx == dy)
+    }
+
+    fn side(self, p: Point) -> i128 {
+        i128::from(self.b.x - self.a.x) * i128::from(p.y - self.a.y)
+            - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
+    }
+
+    fn meets(self, other: Self) -> bool {
+        let overlaps =
+            |a: i64, b: i64, c: i64, d: i64| a.min(b) <= c.max(d) && c.min(d) <= a.max(b);
+        overlaps(self.a.x, self.b.x, other.a.x, other.b.x)
+            && overlaps(self.a.y, self.b.y, other.a.y, other.b.y)
+            && self.side(other.a).signum() * self.side(other.b).signum() <= 0
+            && other.side(self.a).signum() * other.side(self.b).signum() <= 0
+    }
+
+    /// Projected overlap of collinear segments, in integer coordinate units.
+    fn overlap(self, other: Self) -> i64 {
+        if self.side(other.a) != 0 || self.side(other.b) != 0 {
+            return 0;
         }
+        let project = |p: Point| if self.a.x == self.b.x { p.y } else { p.x };
+        let (a, b, c, d) = (
+            project(self.a),
+            project(self.b),
+            project(other.a),
+            project(other.b),
+        );
+        (a.max(b).min(c.max(d)) - a.min(b).max(c.min(d))).max(0)
     }
 
-    fn is_horizontal(&self) -> bool {
-        self.y_lo == self.y_hi
-    }
-
-    fn contains_point(&self, x: i64, y: i64) -> bool {
-        self.x_lo <= x && x <= self.x_hi && self.y_lo <= y && y <= self.y_hi
-    }
-
-    /// Whether two axis-aligned segments share at least one point.
-    fn meets(&self, other: &Self) -> bool {
-        let (h, v) = if self.is_horizontal() {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        if h.is_horizontal() == v.is_horizontal() {
-            return false;
-        }
-        h.contains_point(v.x_lo, h.y_lo) && v.contains_point(v.x_lo, h.y_lo)
+    /// Slope of a validated, nonvertical band boundary.
+    fn slope(self) -> i128 {
+        i128::from((self.b.y - self.a.y) / (self.b.x - self.a.x))
     }
 }
 
@@ -602,36 +600,41 @@ fn check_coordinate(p: Point, index: usize) -> Result<(), Error> {
 
 fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment>, Error> {
     let degenerate = |index| Err(Error::DegeneratePolygon { hole, index });
-    if points.len() < 4 {
+    if points.len() < 3 {
         return degenerate(points.len());
     }
     let mut vertices = points.to_vec();
     if vertices.first() == vertices.last() {
         vertices.pop();
     }
-    if vertices.len() < 4 {
+    if vertices.len() < 3 {
         return degenerate(vertices.len());
+    }
+    for (i, &p) in vertices.iter().enumerate() {
+        check_coordinate(p, i)?;
     }
     let mut segments = Vec::with_capacity(vertices.len());
     for index in 0..vertices.len() {
         let (a, b) = (vertices[index], vertices[(index + 1) % vertices.len()]);
-        check_coordinate(a, index)?;
         if a == b {
             return degenerate(index);
         }
-        let segment = Segment::new(a, b);
-        if !segment.is_horizontal() && segment.x_lo != segment.x_hi {
+        let segment = Segment { a, b };
+        if !segment.supported() {
             return Err(Error::NonManhattanEdge { hole, index });
         }
         segments.push(segment);
     }
     let count = segments.len();
     for first in 0..count {
+        if segments[first].overlap(segments[(first + 1) % count]) > 0 {
+            return degenerate((first + 1) % count);
+        }
         for second in first + 2..count {
             if first == 0 && second == count - 1 {
                 continue;
             }
-            if segments[first].meets(&segments[second]) {
+            if segments[first].meets(segments[second]) {
                 return Err(Error::SelfIntersecting { first, second });
             }
         }
@@ -639,14 +642,11 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
     Ok(segments)
 }
 
-/// Whether a point is strictly inside a Manhattan polygon. The point is
-/// given with both coordinates doubled, `(2 x, 2 y)`, so that a cell centre
-/// between two grid lines is an exact integer, and it must not lie on an
-/// edge. A ray towards positive x counts the vertical edges it crosses.
-fn contains(segments: &[Segment], x2: i64, y2: i64) -> bool {
+/// Ray crossing with a half-open y interval counts each vertex once.
+fn contains(segments: &[Segment], p: Point) -> bool {
     segments
         .iter()
-        .filter(|s| !s.is_horizontal() && 2 * s.x_lo > x2 && 2 * s.y_lo < y2 && y2 < 2 * s.y_hi)
+        .filter(|s| (s.a.y > p.y) != (s.b.y > p.y) && (s.side(p) > 0) == (s.b.y > s.a.y))
         .count()
         % 2
         == 1
@@ -658,52 +658,35 @@ const SOUTH: usize = 2;
 const NORTH: usize = 3;
 
 #[derive(Debug, Clone)]
+struct Contact {
+    cell: usize,
+    terminal: usize,
+    g: f64,
+    /// Outward unit normal times contact length.
+    normal: [f64; 2],
+}
+
+#[derive(Debug, Clone, Default)]
 struct Mesh {
-    /// Refined grid line coordinates, then the refined cell sizes.
-    xs: Vec<f64>,
-    ys: Vec<f64>,
-    dx: Vec<f64>,
-    dy: Vec<f64>,
-    ci: Vec<u32>,
-    cj: Vec<u32>,
-    /// Unknown -> unknown index across each face, `u32::MAX` at an
-    /// insulated boundary.
+    centres: Vec<(f64, f64)>,
     nbr: Vec<[u32; 4]>,
-    /// Conductance across each face, west, east, south, north.
     nbr_g: Vec<[f64; 4]>,
-    /// Terminal contacts of each unknown in compressed form: terminals
-    /// `dir_t[off[k]..off[k + 1]]` through conductances `dir_g`, across side
-    /// `dir_side`, at distance `dir_dist` from the cell centre. A contact is
-    /// an edge terminal on the cell boundary or a neighbouring cell of a
-    /// rectangle terminal.
-    dir_off: Vec<u32>,
-    dir_k: Vec<u32>,
-    dir_t: Vec<u32>,
-    dir_g: Vec<f64>,
-    dir_side: Vec<u8>,
-    dir_dist: Vec<f64>,
-    /// Sum of every conductance at each unknown.
+    /// Open lengths to neighbours for reconstructing the current density.
+    openings: Vec<[f64; 4]>,
+    /// Symmetric normal-equation matrix [xx, xy, yy] of each cell's gradient.
+    metric: Vec<[f64; 3]>,
+    contacts: Vec<Contact>,
     diag: Vec<f64>,
-    unknowns: usize,
-    /// Conducting cells of the refined mesh, rectangle terminals included.
     cells: usize,
     sheet_conductance: f64,
 }
 
 impl Mesh {
-    fn contacts(&self, k: usize) -> impl Iterator<Item = (u32, f64)> + '_ {
-        let range = self.dir_off[k] as usize..self.dir_off[k + 1] as usize;
-        self.dir_t[range.clone()]
-            .iter()
-            .copied()
-            .zip(self.dir_g[range].iter().copied())
-    }
-
     /// `(Ax)_k`: the current leaving unknown `k` towards every neighbour and
     /// terminal, with unit sheet conductance.
     fn apply(&self, x: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0; self.unknowns];
-        for k in 0..self.unknowns {
+        let mut y = vec![0.0; self.centres.len()];
+        for k in 0..self.centres.len() {
             let mut acc = self.diag[k] * x[k];
             for side in WEST..=NORTH {
                 let n = self.nbr[k][side];
@@ -717,39 +700,6 @@ impl Mesh {
     }
 }
 
-type Face = (usize, usize, usize);
-
-struct BaseGrid {
-    xs: Vec<i64>,
-    ys: Vec<i64>,
-    /// Base cell -> divisions of its column and its row.
-    div_x: Vec<usize>,
-    div_y: Vec<usize>,
-    inside: Vec<bool>,
-    rect: Vec<Option<u32>>,
-}
-
-impl BaseGrid {
-    fn columns(&self) -> usize {
-        self.xs.len() - 1
-    }
-
-    fn rows(&self) -> usize {
-        self.ys.len() - 1
-    }
-
-    fn cell(&self, i: usize, j: usize) -> usize {
-        j * self.columns() + i
-    }
-
-    /// Base intervals along an axis (`x` when `horizontal`) that tile the
-    /// span `lo..hi` of two grid lines.
-    fn intervals(&self, horizontal: bool, lo: i64, hi: i64) -> std::ops::Range<usize> {
-        let lines = if horizontal { &self.xs } else { &self.ys };
-        lines.partition_point(|l| *l < lo)..lines.partition_point(|l| *l <= hi).saturating_sub(1)
-    }
-}
-
 fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Segment>>), Error> {
     if !(conductor.sheet_resistance.is_finite() && conductor.sheet_resistance > 0.0) {
         return Err(Error::SheetResistance(conductor.sheet_resistance));
@@ -759,18 +709,18 @@ fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Se
     for (h, hole) in conductor.holes.iter().enumerate() {
         let segments = validate_polygon(hole, Some(h))?;
         for vertex in hole {
-            if !contains(&outline, 2 * vertex.x, 2 * vertex.y) {
+            if !contains(&outline, *vertex) {
                 return Err(Error::HoleTouchesBoundary { hole: h });
             }
         }
-        if outline.iter().any(|o| segments.iter().any(|s| o.meets(s))) {
+        if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s))) {
             return Err(Error::HoleTouchesBoundary { hole: h });
         }
         for (o, other) in holes.iter().enumerate() {
             let outer = &conductor.holes[o];
-            if segments.iter().any(|s| other.iter().any(|t| s.meets(t)))
-                || outer.iter().any(|p| contains(&segments, 2 * p.x, 2 * p.y))
-                || contains(other, 2 * hole[0].x, 2 * hole[0].y)
+            if segments.iter().any(|s| other.iter().any(|t| s.meets(*t)))
+                || outer.iter().any(|p| contains(&segments, *p))
+                || contains(other, hole[0])
             {
                 return Err(Error::HoleTouchesBoundary { hole: h });
             }
@@ -833,421 +783,8 @@ fn check_terminals(terminals: &[Terminal]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The span of a terminal edge along its axis, `None` unless the two points
-/// differ in exactly one coordinate.
-fn edge_span(terminal: &Terminal) -> Option<(bool, i64, i64, i64)> {
-    let TerminalShape::Edge { start, end } = terminal.shape else {
-        return None;
-    };
-    let horizontal = start.y == end.y && start.x != end.x;
-    let vertical = start.x == end.x && start.y != end.y;
-    if horizontal {
-        Some((true, start.y, start.x.min(end.x), start.x.max(end.x)))
-    } else if vertical {
-        Some((false, start.x, start.y.min(end.y), start.y.max(end.y)))
-    } else {
-        None
-    }
-}
-
-fn build_base(
-    conductor: &Conductor,
-    outline: &[Segment],
-    holes: &[Vec<Segment>],
-    mesh: &MeshControl,
-) -> Result<(BaseGrid, Vec<Vec<Face>>), Error> {
-    let mut xs = std::collections::BTreeSet::new();
-    let mut ys = std::collections::BTreeSet::new();
-    for p in &conductor.outline {
-        xs.insert(p.x);
-        ys.insert(p.y);
-    }
-    for hole in &conductor.holes {
-        for p in hole {
-            xs.insert(p.x);
-            ys.insert(p.y);
-        }
-    }
-    for region in &mesh.regions {
-        xs.insert(region.min.x);
-        xs.insert(region.max.x);
-        ys.insert(region.min.y);
-        ys.insert(region.max.y);
-    }
-    for terminal in &conductor.terminals {
-        match terminal.shape {
-            TerminalShape::Edge { start, end } => {
-                xs.insert(start.x);
-                ys.insert(start.y);
-                xs.insert(end.x);
-                ys.insert(end.y);
-            }
-            TerminalShape::Rect { min, max } => {
-                xs.insert(min.x);
-                xs.insert(max.x);
-                ys.insert(min.y);
-                ys.insert(max.y);
-            }
-        }
-    }
-    let (xs, ys): (Vec<i64>, Vec<i64>) = (xs.into_iter().collect(), ys.into_iter().collect());
-    let columns = xs.len() - 1;
-    let rows = ys.len() - 1;
-    let mut div_x: Vec<usize> = xs
-        .windows(2)
-        .map(|w| divisions(w[1] - w[0], mesh.max_cell))
-        .collect();
-    let mut div_y: Vec<usize> = ys
-        .windows(2)
-        .map(|w| divisions(w[1] - w[0], mesh.max_cell))
-        .collect();
-    for region in &mesh.regions {
-        for i in base_intervals(&xs, region.min.x, region.max.x) {
-            div_x[i] = div_x[i].max(divisions(xs[i + 1] - xs[i], region.max_cell));
-        }
-        for j in base_intervals(&ys, region.min.y, region.max.y) {
-            div_y[j] = div_y[j].max(divisions(ys[j + 1] - ys[j], region.max_cell));
-        }
-    }
-    let cells = div_x
-        .iter()
-        .sum::<usize>()
-        .saturating_mul(div_y.iter().sum());
-    if cells > MAX_CELLS {
-        return Err(Error::MeshTooLarge(cells));
-    }
-    let mut inside = vec![false; columns * rows];
-    for j in 0..rows {
-        for i in 0..columns {
-            let (x2, y2) = (xs[i] + xs[i + 1], ys[j] + ys[j + 1]);
-            inside[j * columns + i] =
-                contains(outline, x2, y2) && !holes.iter().any(|h| contains(h, x2, y2));
-        }
-    }
-    let mut base = BaseGrid {
-        xs,
-        ys,
-        div_x,
-        div_y,
-        inside,
-        rect: vec![None; columns * rows],
-    };
-    let faces = assign_terminals(conductor, &mut base)?;
-    Ok((base, faces))
-}
-
-fn base_intervals(lines: &[i64], lo: i64, hi: i64) -> std::ops::Range<usize> {
-    lines.partition_point(|l| *l < lo)..lines.partition_point(|l| *l <= hi).saturating_sub(1)
-}
-
-/// Registers the cells and faces of every terminal. Returns, per terminal,
-/// the base faces `(column, row, side)` through which an edge terminal
-/// touches the conductor; empty for a rectangle terminal.
-///
-/// Two terminals conflict when they impose two potentials on one place: the
-/// same cell face, an edge face of a cell inside the other's rectangle, or
-/// two cells of different rectangles sharing a face, since touching
-/// patches of contact metal are one node. The shared-face rule runs on the
-/// base grid, whose lines include every rectangle edge, so refinement
-/// never changes its verdict. Two edge terminals on different faces of one
-/// cell are a valid direct coupling and are kept.
-fn assign_terminals(conductor: &Conductor, base: &mut BaseGrid) -> Result<Vec<Vec<Face>>, Error> {
-    let conflict = |s: u32, t: u32| {
-        Err(Error::OverlappingTerminals(
-            s.min(t) as usize,
-            s.max(t) as usize,
-        ))
-    };
-    let mut face_of: std::collections::HashMap<(usize, usize), u32> =
-        std::collections::HashMap::new();
-    let mut edge_cells: std::collections::HashMap<usize, Vec<u32>> =
-        std::collections::HashMap::new();
-    let mut faces = vec![Vec::new(); conductor.terminals.len()];
-    for (index, terminal) in conductor.terminals.iter().enumerate() {
-        let t = index as u32;
-        let TerminalShape::Edge { .. } = terminal.shape else {
-            continue;
-        };
-        let Some((horizontal, fixed, lo, hi)) = edge_span(terminal) else {
-            return Err(Error::NonManhattanTerminal(index));
-        };
-        let across = if horizontal { &base.ys } else { &base.xs };
-        let at = across.partition_point(|l| *l < fixed);
-        let on_grid = at < across.len() && across[at] == fixed;
-        let span = if horizontal {
-            base.intervals(true, lo, hi)
-        } else {
-            base.intervals(false, lo, hi)
-        };
-        let count = span.clone().count();
-        for a in span {
-            let cell = |o: usize| {
-                base.cell(
-                    if horizontal { a } else { o },
-                    if horizontal { o } else { a },
-                )
-            };
-            let (c, side) = match (
-                at >= 1 && base.inside[cell(at - 1)],
-                on_grid && at < across.len() - 1 && base.inside[cell(at)],
-            ) {
-                (true, false) => (cell(at - 1), if horizontal { NORTH } else { EAST }),
-                (false, true) => (cell(at), if horizontal { SOUTH } else { WEST }),
-                _ => return Err(Error::TerminalOffBoundary(index)),
-            };
-            let (i, j) = (c % base.columns(), c / base.columns());
-            let key = (c, side);
-            match face_of.get(&key) {
-                Some(&s) if s != t => return conflict(s, t),
-                Some(_) => {}
-                None => {
-                    face_of.insert(key, t);
-                    edge_cells.entry(c).or_default().push(t);
-                }
-            }
-            faces[index].push((i, j, side));
-        }
-        if count == 0 {
-            return Err(Error::TerminalOffBoundary(index));
-        }
-    }
-    for (index, terminal) in conductor.terminals.iter().enumerate() {
-        let TerminalShape::Rect { min, max } = terminal.shape else {
-            continue;
-        };
-        let t = index as u32;
-        let mut count = 0usize;
-        for i in base.intervals(true, min.x, max.x) {
-            for j in base.intervals(false, min.y, max.y) {
-                let cell = base.cell(i, j);
-                if !base.inside[cell] {
-                    continue;
-                }
-                if let Some(s) = base.rect[cell] {
-                    return conflict(s, t);
-                }
-                if let Some(s) = edge_cells.get(&cell).and_then(|v| v.first()) {
-                    return conflict(*s, t);
-                }
-                base.rect[cell] = Some(t);
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return Err(Error::TerminalOutsideConductor(index));
-        }
-    }
-    let (columns, rows) = (base.columns(), base.rows());
-    for j in 0..rows {
-        for i in 0..columns {
-            let Some(s) = base.rect[base.cell(i, j)] else {
-                continue;
-            };
-            for (u, v) in [(i + 1, j), (i, j + 1)] {
-                if u == columns || v == rows {
-                    continue;
-                }
-                match base.rect[base.cell(u, v)] {
-                    Some(t) if t != s => return conflict(s, t),
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(faces)
-}
-
-/// Refined lines of one axis: the coordinates, the cell sizes, the base
-/// interval of each cell and the first refined cell of each base interval.
-fn refined_lines(lines: &[i64], divisions: &[usize]) -> (Vec<f64>, Vec<f64>, Vec<u32>, Vec<u32>) {
-    let cells: usize = divisions.iter().sum();
-    let mut coordinates = Vec::with_capacity(cells + 1);
-    let mut sizes = Vec::with_capacity(cells);
-    let mut owner = Vec::with_capacity(cells);
-    let mut first = Vec::with_capacity(divisions.len() + 1);
-    for (i, &d) in divisions.iter().enumerate() {
-        first.push(coordinates.len() as u32);
-        let span = (lines[i + 1] - lines[i]) as f64;
-        for k in 0..d {
-            coordinates.push(lines[i] as f64 + span * k as f64 / d as f64);
-            sizes.push(span / d as f64);
-            owner.push(i as u32);
-        }
-    }
-    coordinates.push(lines[lines.len() - 1] as f64);
-    first.push(coordinates.len() as u32 - 1);
-    (coordinates, sizes, owner, first)
-}
-
-/// A terminal `1` joined to unknown `0` through conductance `2` across
-/// side `3`, sampled `4` from the cell centre.
-type Contact = (usize, u32, f64, u8, f64);
-
-fn build_mesh(base: &BaseGrid, faces: &[Vec<Face>], sheet_resistance: f64) -> Result<Mesh, Error> {
-    let (xs, dx, base_i, first_i) = refined_lines(&base.xs, &base.div_x);
-    let (ys, dy, base_j, first_j) = refined_lines(&base.ys, &base.div_y);
-    let (nx, ny) = (dx.len(), dy.len());
-    let mut state = vec![-1i32; nx * ny];
-    let mut unknowns = 0usize;
-    let mut cells = 0usize;
-    for j in 0..ny {
-        for i in 0..nx {
-            let b = base.cell(base_i[i] as usize, base_j[j] as usize);
-            if base.inside[b] {
-                cells += 1;
-                state[j * nx + i] = match base.rect[b] {
-                    None => {
-                        unknowns += 1;
-                        (unknowns - 1) as i32
-                    }
-                    Some(t) => -2 - t as i32,
-                };
-            }
-        }
-    }
-
-    let mut ci = vec![0u32; unknowns];
-    let mut cj = vec![0u32; unknowns];
-    let mut nbr = vec![[u32::MAX; 4]; unknowns];
-    let mut nbr_g = vec![[0.0; 4]; unknowns];
-    let mut contacts: Vec<Contact> = Vec::new();
-    for j in 0..ny {
-        for i in 0..nx {
-            if state[j * nx + i] < 0 {
-                continue;
-            }
-            let k = state[j * nx + i] as usize;
-            ci[k] = i as u32;
-            cj[k] = j as u32;
-            for (side, (di, dj)) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)]
-                .into_iter()
-                .enumerate()
-            {
-                let (u, v) = (i as i64 + di, j as i64 + dj);
-                if !(0..nx as i64).contains(&u) || !(0..ny as i64).contains(&v) {
-                    continue;
-                }
-                let (u, v) = (u as usize, v as usize);
-                let other = state[v * nx + u];
-                if other == -1 {
-                    continue;
-                }
-                let (f, d_a, d_b) = if dj == 0 {
-                    (dy[j], dx[i], dx[u])
-                } else {
-                    (dx[i], dy[j], dy[v])
-                };
-                if other >= 0 {
-                    nbr[k][side] = other as u32;
-                    nbr_g[k][side] = 2.0 * f / (d_a + d_b);
-                } else {
-                    contacts.push((k, (-2 - other) as u32, 2.0 * f / d_a, side as u8, d_a / 2.0));
-                }
-            }
-        }
-    }
-    for (t, mine) in faces.iter().enumerate() {
-        for &(i, j, side) in mine {
-            let (columns, rows) = match side {
-                WEST => (first_i[i]..first_i[i] + 1, first_j[j]..first_j[j + 1]),
-                EAST => (
-                    first_i[i + 1] - 1..first_i[i + 1],
-                    first_j[j]..first_j[j + 1],
-                ),
-                SOUTH => (first_i[i]..first_i[i + 1], first_j[j]..first_j[j] + 1),
-                _ => (
-                    first_i[i]..first_i[i + 1],
-                    first_j[j + 1] - 1..first_j[j + 1],
-                ),
-            };
-            for v in rows {
-                for u in columns.clone() {
-                    let k = state[v as usize * nx + u as usize];
-                    debug_assert!(k >= 0);
-                    let (g, half) = match side {
-                        WEST | EAST => (
-                            dy[v as usize] / (dx[u as usize] / 2.0),
-                            dx[u as usize] / 2.0,
-                        ),
-                        _ => (
-                            dx[u as usize] / (dy[v as usize] / 2.0),
-                            dy[v as usize] / 2.0,
-                        ),
-                    };
-                    contacts.push((k as usize, t as u32, g, side as u8, half));
-                }
-            }
-        }
-    }
-    contacts.sort_unstable_by_key(|c| c.0);
-    let mut dir_off = vec![0u32; unknowns + 1];
-    for c in &contacts {
-        dir_off[c.0 + 1] += 1;
-    }
-    for k in 0..unknowns {
-        dir_off[k + 1] += dir_off[k];
-    }
-    let mut diag: Vec<f64> = nbr_g.iter().map(|g| g.iter().sum()).collect();
-    for (k, g) in contacts.iter().map(|c| (c.0, c.2)) {
-        diag[k] += g;
-    }
-    Ok(Mesh {
-        xs,
-        ys,
-        dx,
-        dy,
-        ci,
-        cj,
-        nbr,
-        nbr_g,
-        dir_off,
-        dir_k: contacts.iter().map(|c| c.0 as u32).collect(),
-        dir_t: contacts.iter().map(|c| c.1).collect(),
-        dir_g: contacts.iter().map(|c| c.2).collect(),
-        dir_side: contacts.iter().map(|c| c.3).collect(),
-        dir_dist: contacts.iter().map(|c| c.4).collect(),
-        diag,
-        unknowns,
-        cells,
-        sheet_conductance: 1.0 / sheet_resistance,
-    })
-}
-
-impl Mesh {
-    /// Sheet current density of every unknown for cell potentials `x` and
-    /// terminal voltages `v`, in amperes per coordinate unit. Each side of a
-    /// cell samples the neighbouring cell centre, the terminal across a
-    /// contact, or the cell itself across an insulated boundary.
-    fn current_density(&self, x: &[f64], v: &[f64]) -> Vec<[f64; 2]> {
-        let mut density = vec![[0.0; 2]; self.unknowns];
-        for k in 0..self.unknowns {
-            let (i, j) = (self.ci[k] as usize, self.cj[k] as usize);
-            let (d_x, d_y) = (self.dx[i] / 2.0, self.dy[j] / 2.0);
-            let mut sample = [(x[k], d_x), (x[k], d_x), (x[k], d_y), (x[k], d_y)];
-            for side in WEST..=NORTH {
-                let n = self.nbr[k][side];
-                if n != u32::MAX {
-                    let m = n as usize;
-                    let d = match side {
-                        WEST | EAST => (self.dx[i] + self.dx[self.ci[m] as usize]) / 2.0,
-                        _ => (self.dy[j] + self.dy[self.cj[m] as usize]) / 2.0,
-                    };
-                    sample[side] = (x[m], d);
-                }
-            }
-            for c in self.dir_off[k] as usize..self.dir_off[k + 1] as usize {
-                sample[self.dir_side[c] as usize] = (v[self.dir_t[c] as usize], self.dir_dist[c]);
-            }
-            density[k] = [
-                self.sheet_conductance * (sample[WEST].0 - sample[EAST].0)
-                    / (sample[WEST].1 + sample[EAST].1),
-                self.sheet_conductance * (sample[SOUTH].0 - sample[NORTH].0)
-                    / (sample[SOUTH].1 + sample[NORTH].1),
-            ];
-        }
-        density
-    }
-}
+mod cut_cells;
+use cut_cells::build_mesh;
 
 struct Converged {
     x: Vec<f64>,
@@ -1376,7 +913,7 @@ fn solve_interior(
     let inverse: Vec<f64> = mesh.diag.iter().map(|d| 1.0 / d).collect();
     let max_iterations = solver
         .max_iterations
-        .unwrap_or_else(|| 100 + 20 * mesh.unknowns);
+        .unwrap_or_else(|| 100 + 20 * mesh.centres.len());
     pcg(solver.tolerance, max_iterations, &inverse, b, |p| {
         mesh.apply(p)
     })
@@ -1402,25 +939,27 @@ pub fn extract(
     check_mesh_control(mesh)?;
     check_terminals(&conductor.terminals)?;
     let (outline, holes) = validate_conductor(conductor)?;
-    let (base, faces) = build_base(conductor, &outline, &holes, mesh)?;
-    let mesh = build_mesh(&base, &faces, conductor.sheet_resistance)?;
+    let boundaries: Vec<_> = outline
+        .into_iter()
+        .chain(holes.into_iter().flatten())
+        .collect();
+    let mesh = build_mesh(conductor, &boundaries, mesh)?;
 
-    let n_t = faces.len();
+    let n_t = conductor.terminals.len();
     let mut raw = vec![0.0; n_t * n_t];
     let mut iterations = Vec::with_capacity(n_t);
     let mut residuals = Vec::with_capacity(n_t);
     for (t, terminal) in conductor.terminals.iter().enumerate() {
-        let mut b = vec![0.0; mesh.unknowns];
-        for c in 0..mesh.dir_t.len() {
-            if mesh.dir_t[c] as usize == t {
-                b[mesh.dir_k[c] as usize] += mesh.dir_g[c];
+        let mut b = vec![0.0; mesh.centres.len()];
+        for c in &mesh.contacts {
+            if c.terminal == t {
+                b[c.cell] += c.g;
             }
         }
         let solved = solve_interior(&mesh, solver, &b, &terminal.name)?;
-        for c in 0..mesh.dir_t.len() {
-            let s = mesh.dir_t[c] as usize;
-            let v = if s == t { 1.0 } else { 0.0 };
-            raw[s * n_t + t] += mesh.dir_g[c] * (v - solved.x[mesh.dir_k[c] as usize]);
+        for c in &mesh.contacts {
+            let v = if c.terminal == t { 1.0 } else { 0.0 };
+            raw[c.terminal * n_t + t] += c.g * (v - solved.x[c.cell]);
         }
         iterations.push(solved.iterations);
         residuals.push(solved.residual);
@@ -1507,7 +1046,7 @@ pub fn extract(
         edges,
         diagnostics: Diagnostics {
             cells: mesh.cells,
-            unknowns: mesh.unknowns,
+            unknowns: mesh.centres.len(),
             iterations,
             residuals,
             symmetry_error: symmetry_error / sheet_resistance,
