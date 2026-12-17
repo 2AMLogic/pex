@@ -99,13 +99,31 @@ struct Step {
 
 impl Interval {
     fn steps(&self) -> impl Iterator<Item = Step> + '_ {
-        let width = i128::from(self.hi - self.lo);
-        let den = self.parts as i128;
+        let first = self.first();
         (0..self.parts).map(move |k| Step {
-            lo: i128::from(self.lo) * den + width * k as i128,
-            width,
-            den,
+            lo: first.lo + first.width * k as i128,
+            ..first
         })
+    }
+
+    /// The first of the equal steps, which gives the width and denominator
+    /// of all of them.
+    fn first(&self) -> Step {
+        let den = self.parts as i128;
+        Step {
+            lo: i128::from(self.lo) * den,
+            width: i128::from(self.hi - self.lo),
+            den,
+        }
+    }
+
+    /// The whole interval as one step.
+    fn whole(&self) -> Step {
+        Step {
+            lo: i128::from(self.lo),
+            width: i128::from(self.hi - self.lo),
+            den: 1,
+        }
     }
 }
 
@@ -120,12 +138,53 @@ struct GridCell {
     scale: i128,
 }
 
+/// Heights of the two boundaries of a band at the left and right column
+/// edges of a cell, in cell units.
+#[derive(Clone, Copy)]
+struct Heights {
+    bl: i128,
+    br: i128,
+    tl: i128,
+    tr: i128,
+}
+
+impl Heights {
+    /// Whether the whole band lies at or below `y`.
+    fn under(&self, y: i128) -> bool {
+        self.tl.max(self.tr) <= y
+    }
+
+    /// Whether the whole band lies at or above `y`.
+    fn over(&self, y: i128) -> bool {
+        self.bl.min(self.br) >= y
+    }
+
+    /// Whether the band covers the whole cell row `0..h`.
+    fn fills(&self, h: i128) -> bool {
+        self.bl.max(self.br) <= 0 && self.tl.min(self.tr) >= h
+    }
+
+    /// Whether the band and the cell row `0..h` are disjoint.
+    fn misses(&self, h: i128) -> bool {
+        self.under(0) || self.over(h)
+    }
+}
+
 impl GridCell {
     fn new(x: Step, y: Step) -> Self {
         Self {
             origin: [x.lo * y.den, y.lo * x.den],
             size: [x.width * y.den, y.width * x.den],
             scale: x.den * y.den,
+        }
+    }
+
+    /// The next cell east, in the same row and slab.
+    fn east(&self) -> Self {
+        Self {
+            origin: [self.origin[0] + self.size[0], self.origin[1]],
+            size: self.size,
+            scale: self.scale,
         }
     }
 
@@ -141,6 +200,13 @@ impl GridCell {
         let [x, y] = self.local(s.a);
         let left = y - s.slope() * x;
         (left, left + s.slope() * self.size[0])
+    }
+
+    /// Heights of `band` in this cell.
+    fn heights_of(&self, band: &[Segment; 2]) -> Heights {
+        let (bl, br) = self.heights(band[0]);
+        let (tl, tr) = self.heights(band[1]);
+        Heights { bl, br, tl, tr }
     }
 
     /// The bands of a slab that can reach this row. Boundaries of a slab do not
@@ -161,17 +227,13 @@ impl GridCell {
         &bands[..end]
     }
 
-    /// The metal between two successive ray crossings, clipped to this row.
-    fn polygon(&self, band: &[Segment; 2], polygon: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>) {
+    /// The metal of a band that reaches this cell but does not
+    /// [`fill`](Heights::fills) it, clipped to the row.
+    fn polygon(&self, band: Heights, polygon: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>) {
         let [w, h] = self.size;
-        let (bl, br) = self.heights(band[0]);
-        let (tl, tr) = self.heights(band[1]);
+        let Heights { bl, br, tl, tr } = band;
         polygon.clear();
-        if bl.min(br) >= h || tl.max(tr) <= 0 {
-            return;
-        }
-        if bl.max(br) <= 0 && tl.min(tr) >= h {
-            polygon.extend([[0, 0], [w, 0], [w, h], [0, h]]);
+        if band.misses(h) {
             return;
         }
         polygon.extend([[0, bl], [w, br], [w, tr], [0, tl]]);
@@ -199,6 +261,33 @@ fn clip_row(input: &[Vertex], output: &mut Vec<Vertex>, y: i128, above: bool) {
     }
 }
 
+/// `v` as `f64`. A value that fits in 64 bits takes the hardware conversion,
+/// which is as exact as the wide one.
+fn float(v: i128) -> f64 {
+    match i64::try_from(v) {
+        Ok(small) => small as f64,
+        Err(_) => wide(v),
+    }
+}
+
+/// Out of line, since inlined the compiler would also run it for the values
+/// that fit in 64 bits.
+#[inline(never)]
+fn wide(v: i128) -> f64 {
+    v as f64
+}
+
+/// Length of the side whose outward normal times that length is `normal`.
+fn side_length(normal: [f64; 2]) -> f64 {
+    if normal[0] == 0.0 {
+        normal[1].abs()
+    } else if normal[1] == 0.0 {
+        normal[0].abs()
+    } else {
+        normal[0].hypot(normal[1])
+    }
+}
+
 /// Area centroid relative to the first vertex, in scaled coordinates.
 /// Triangulating about a vertex keeps the moments local even for slivers.
 fn centroid(polygon: &[Vertex]) -> Option<[f64; 2]> {
@@ -207,10 +296,10 @@ fn centroid(polygon: &[Vertex]) -> Option<[f64; 2]> {
     let mut moment = [0.0; 2];
     for pair in polygon[1..].windows(2) {
         let [b, c] = [pair[0], pair[1]].map(|p| [p[0] - a[0], p[1] - a[1]]);
-        let cross = (b[0] * c[1] - b[1] * c[0]) as f64;
+        let cross = float(b[0] * c[1] - b[1] * c[0]);
         area += cross;
         for d in 0..2 {
-            moment[d] += cross * (b[d] + c[d]) as f64;
+            moment[d] += cross * float(b[d] + c[d]);
         }
     }
     (area > 0.0).then(|| moment.map(|v| v / (3.0 * area)))
@@ -281,6 +370,27 @@ struct Opening {
     depth: f64,
 }
 
+/// A cell that one band fills completely. Each face has the length of its
+/// side and the distance from the cell centre to it, in coordinate units.
+#[derive(Clone, Copy)]
+struct Whole {
+    sides: [[f64; 2]; 4],
+}
+
+impl Whole {
+    fn new(grid: &GridCell) -> Self {
+        let units = float(grid.scale);
+        let half = grid.size.map(|v| float(v) / units / 2.0);
+        let (west, south) = ([2.0 * half[1], half[0]], [2.0 * half[0], half[1]]);
+        let mut sides = [[0.0; 2]; 4];
+        sides[WEST] = west;
+        sides[EAST] = west;
+        sides[SOUTH] = south;
+        sides[NORTH] = south;
+        Self { sides }
+    }
+}
+
 fn conflict(a: usize, b: usize) -> Error {
     Error::OverlappingTerminals(a.min(b), a.max(b))
 }
@@ -321,6 +431,7 @@ impl Mesh {
     /// Across a grid face the band openings occur in the same order on
     /// both sides. No polygon vertex can end in the interior of the face:
     /// either it is insulated on one side, or its open intervals coincide.
+    #[inline]
     fn stitch(
         &mut self,
         previous: &[Opening],
@@ -366,6 +477,77 @@ impl Mesh {
         Ok(())
     }
 
+    /// Counts a piece of metal in `grid` and returns its node: the rectangle
+    /// port, or a new unknown at the centroid `centre()` gives from the anchor
+    /// vertex, in scaled cell units.
+    fn node(
+        &mut self,
+        grid: &GridCell,
+        anchor: Vertex,
+        port: Option<usize>,
+        centre: impl FnOnce() -> [f64; 2],
+    ) -> Result<Node, Error> {
+        self.cells += 1;
+        if self.cells > MAX_CELLS {
+            return Err(Error::MeshTooLarge(self.cells));
+        }
+        Ok(match port {
+            Some(t) => Node::Port(t),
+            None => {
+                let centre = centre();
+                let units = float(grid.scale);
+                self.unknown((
+                    (float(grid.origin[0] + anchor[0]) + centre[0]) / units,
+                    (float(grid.origin[1] + anchor[1]) + centre[1]) / units,
+                ))
+            }
+        })
+    }
+
+    /// A cell that one band fills completely: a rectangle about its centre,
+    /// whose four sides are whole grid faces.
+    fn add_whole_cell(
+        &mut self,
+        grid: &GridCell,
+        whole: Whole,
+        port: Option<usize>,
+        edges: &[EdgePort],
+        faces: &mut [Vec<Opening>; 4],
+    ) -> Result<(), Error> {
+        let [w, h] = grid.size;
+        let node = self.node(grid, [0, 0], port, || [float(w) / 2.0, float(h) / 2.0])?;
+        if let Node::Unknown(k) = node {
+            let (west, south) = (whole.sides[WEST], whole.sides[SOUTH]);
+            let (xx, yy) = (west[0] * west[1], south[0] * south[1]);
+            self.metric[k] = [xx + xx, 0.0, yy + yy];
+        }
+        for face in [WEST, SOUTH, EAST, NORTH] {
+            let (a, b) = match face {
+                WEST => ([0, h], [0, 0]),
+                SOUTH => ([0, 0], [w, 0]),
+                EAST => ([w, 0], [w, h]),
+                _ => ([w, h], [0, h]),
+            };
+            let [length, depth] = whole.sides[face];
+            if let Some(p) = edges.iter().find(|p| p.covers(grid, a, b)) {
+                let unit = match face {
+                    WEST => [-1.0, 0.0],
+                    EAST => [1.0, 0.0],
+                    SOUTH => [0.0, -1.0],
+                    _ => [0.0, 1.0],
+                };
+                self.contact(node, p.terminal, length / depth, unit.map(|v| v * length))?;
+            } else {
+                faces[face].push(Opening {
+                    node,
+                    length,
+                    depth,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn add_polygon(
         &mut self,
         polygon: &[Vertex],
@@ -375,28 +557,18 @@ impl Mesh {
         edges: &[EdgePort],
         faces: &mut [Vec<Opening>; 4],
     ) -> Result<(), Error> {
-        self.cells += 1;
-        if self.cells > MAX_CELLS {
-            return Err(Error::MeshTooLarge(self.cells));
-        }
-        let units = grid.scale as f64;
         let anchor = polygon[0];
-        let node = match port {
-            Some(t) => Node::Port(t),
-            None => self.unknown((
-                ((grid.origin[0] + anchor[0]) as f64 + centre[0]) / units,
-                ((grid.origin[1] + anchor[1]) as f64 + centre[1]) / units,
-            )),
-        };
+        let node = self.node(grid, anchor, port, || centre)?;
+        let units = float(grid.scale);
         let mut a = *polygon.last().unwrap();
         for &b in polygon {
             if a != b {
-                let normal = [(b[1] - a[1]) as f64 / units, (a[0] - b[0]) as f64 / units];
-                let length = normal[0].hypot(normal[1]);
+                let normal = [float(b[1] - a[1]) / units, float(a[0] - b[0]) / units];
+                let length = side_length(normal);
                 let unit = normal.map(|v| v / length);
                 let offset = [
-                    (a[0] - anchor[0]) as f64 - centre[0],
-                    (a[1] - anchor[1]) as f64 - centre[1],
+                    float(a[0] - anchor[0]) - centre[0],
+                    float(a[1] - anchor[1]) - centre[1],
                 ];
                 let depth = (offset[0] * unit[0] + offset[1] * unit[1]) / units;
                 if let Node::Unknown(k) = node {
@@ -408,7 +580,7 @@ impl Mesh {
                 if let Some(p) = edges.iter().find(|p| p.covers(grid, a, b)) {
                     self.contact(node, p.terminal, length / depth, normal)?;
                 } else {
-                    let side = if a[0] == b[0] {
+                    let face = if a[0] == b[0] {
                         Some(if a[0] == 0 { WEST } else { EAST })
                     } else if a[1] == b[1] && a[1] == 0 {
                         Some(SOUTH)
@@ -417,8 +589,8 @@ impl Mesh {
                     } else {
                         None
                     };
-                    if let Some(side) = side {
-                        faces[side].push(Opening {
+                    if let Some(face) = face {
+                        faces[face].push(Opening {
                             node,
                             length,
                             depth,
@@ -516,28 +688,55 @@ pub(super) fn build_mesh(
                         _ => None,
                     });
                 let (port, overlap) = (rects.next(), rects.next());
-                for column in x.steps() {
-                    let grid = GridCell::new(column, row);
+                // A boundary is straight within a slab, so a band that misses
+                // this row at both ends of the slab misses every cell of the
+                // row, and one that spans the slab on this row fills every
+                // cell of it. One search over the whole slab bounds the
+                // searches of its cells.
+                let span = GridCell::new(x.whole(), row);
+                let range = span.reachable(cuts.as_chunks::<2>().0);
+                if range.is_empty() {
+                    for _ in 0..x.parts {
+                        north[i].clear();
+                        i += 1;
+                    }
+                    // The next slab must not stitch against the one before the gap.
+                    east.clear();
+                    continue;
+                }
+                let solid = match range {
+                    [band] => span.heights_of(band).fills(span.size[1]),
+                    _ => false,
+                };
+                let mut grid = GridCell::new(x.first(), row);
+                let whole = Whole::new(&grid);
+                for _ in 0..x.parts {
                     for f in &mut faces {
                         f.clear();
                     }
-                    for band in grid.reachable(cuts.as_chunks::<2>().0) {
-                        grid.polygon(band, &mut polygon, &mut scratch);
-                        let Some(c) = centroid(&polygon) else {
-                            continue;
-                        };
+                    for band in if solid { range } else { grid.reachable(range) } {
                         if let (Some(t), Some(other)) = (port, overlap) {
                             return Err(conflict(t, other));
                         }
                         if let Some(t) = port {
                             touched[t] = true;
                         }
-                        mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?;
+                        let clipped = (!solid).then(|| grid.heights_of(band));
+                        match clipped {
+                            Some(band) if !band.fills(grid.size[1]) => {
+                                grid.polygon(band, &mut polygon, &mut scratch);
+                                if let Some(c) = centroid(&polygon) {
+                                    mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?;
+                                }
+                            }
+                            _ => mesh.add_whole_cell(&grid, whole, port, &edges, &mut faces)?,
+                        }
                     }
                     mesh.stitch(&east, &faces[WEST], EAST)?;
                     mesh.stitch(&north[i], &faces[SOUTH], NORTH)?;
                     std::mem::swap(&mut east, &mut faces[EAST]);
                     std::mem::swap(&mut north[i], &mut faces[NORTH]);
+                    grid = grid.east();
                     i += 1;
                 }
             }
