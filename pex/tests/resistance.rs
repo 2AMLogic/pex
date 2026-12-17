@@ -706,6 +706,23 @@ fn rejects_geometry_and_mesh_faults() {
         Err(Error::HoleTouchesBoundary { hole: 1 })
     ));
 
+    // Two holes meeting at the one corner (20, 5), in each of the four
+    // arrangements. The extent of each ends where the other begins on both
+    // axes, so they touch without overlapping.
+    for holes in [
+        [rect(10, 1, 20, 5), rect(20, 5, 30, 9)],
+        [rect(20, 5, 30, 9), rect(10, 1, 20, 5)],
+        [rect(20, 1, 30, 5), rect(10, 5, 20, 9)],
+        [rect(10, 5, 20, 9), rect(20, 1, 30, 5)],
+    ] {
+        let mut corner = plain_strap();
+        corner.holes = holes.to_vec();
+        assert!(matches!(
+            extract(&corner, &base_mesh(), &Solver::default()),
+            Err(Error::HoleTouchesBoundary { hole: 1 })
+        ));
+    }
+
     let mut exterior = plain_strap();
     exterior.holes = vec![rect(50, 2, 60, 8)];
     assert!(matches!(
@@ -763,6 +780,29 @@ fn rejects_geometry_and_mesh_faults() {
         extract(&plain_strap(), &huge, &Solver::default()),
         Err(Error::MeshTooLarge(_))
     ));
+}
+
+#[test]
+fn disjoint_holes_whose_extents_overlap_extract() {
+    // Two triangular holes of 8 µm legs in the 20 µm square plate. Their
+    // extents overlap on the square x in [8, 10], y in [8, 10], but the first
+    // hole lies below x + y = 12 and the second above x + y = 16, so they are
+    // disjoint and neither contains the other. The holes leave the plain
+    // plate's one square behind: removing metal can only raise the resistance.
+    let mut plate = conductor(
+        rect(0, 0, 20, 20),
+        vec![
+            edge_terminal("left", (0, 20), (0, 0)),
+            edge_terminal("right", (20, 0), (20, 20)),
+        ],
+    );
+    plate.holes = vec![
+        vec![Point::new(2, 2), Point::new(10, 2), Point::new(2, 10)],
+        vec![Point::new(8, 8), Point::new(16, 8), Point::new(16, 16)],
+    ];
+    let result = extract(&plate, &base_mesh(), &Solver::default()).unwrap();
+    let r = result.effective_resistance_at(0, 1);
+    assert!(r > R_SQ, "R_ab = {r}, not above the plain plate");
 }
 
 #[test]
