@@ -982,3 +982,35 @@ fn diagonal_end_contact_uses_its_physical_length_and_normal_distance() {
         Err(Error::TerminalOffBoundary(1))
     ));
 }
+
+/// A plate of `slots` full-width rectangular slots stacked in y, with a
+/// full-height rectangle port on each half. Every slab of the mesh then holds
+/// `slots + 1` bands, so a cell must only visit the bands that reach its row.
+/// The ports leave a 1 µm gap at `x = 250..251`, so each of the `slots + 1`
+/// bands of height 1 µm is one square and the bands are in parallel:
+/// R = R_sq / (slots + 1).
+fn slotted_plate(slots: i64) -> Conductor {
+    Conductor {
+        sheet_resistance: 1.0,
+        outline: rect(0, 0, 500, 2 * slots + 1),
+        holes: (0..slots)
+            .map(|i| rect(1, 2 * i + 1, 499, 2 * i + 2))
+            .collect(),
+        terminals: vec![
+            Terminal::rect("l", Point::new(0, 0), Point::new(250, 2 * slots + 1)),
+            Terminal::rect("r", Point::new(251, 0), Point::new(500, 2 * slots + 1)),
+        ],
+    }
+}
+
+#[test]
+fn stacked_slots_keep_the_manhattan_resistance() {
+    let slots = 30;
+    let result = extract(&slotted_plate(slots), &cells(1.0), &Solver::default()).unwrap();
+    let r = result.effective_resistance_at(0, 1);
+    let expected = 1.0 / (slots as f64 + 1.0);
+    assert!(
+        (r - expected).abs() <= 1e-6 * expected,
+        "R = {r}, expected {expected}"
+    );
+}

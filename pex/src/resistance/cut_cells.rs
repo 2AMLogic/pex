@@ -136,16 +136,36 @@ impl GridCell {
         ]
     }
 
+    /// Heights of a boundary at the left and right column edges, in cell units.
+    fn heights(&self, s: Segment) -> (i128, i128) {
+        let [x, y] = self.local(s.a);
+        let left = y - s.slope() * x;
+        (left, left + s.slope() * self.size[0])
+    }
+
+    /// The bands of a slab that can reach this row. Boundaries of a slab do not
+    /// cross, so their heights at each column edge are nondecreasing in band
+    /// order and so are the min and max over the two edges. Bands whose top is
+    /// at or below the row come first, those whose bottom is at or above it last.
+    fn reachable<'a>(&self, bands: &'a [[Segment; 2]]) -> &'a [[Segment; 2]] {
+        let h = self.size[1];
+        let first = bands.partition_point(|b| {
+            let (l, r) = self.heights(b[1]);
+            l.max(r) <= 0
+        });
+        let bands = &bands[first..];
+        let end = bands.partition_point(|b| {
+            let (l, r) = self.heights(b[0]);
+            l.min(r) < h
+        });
+        &bands[..end]
+    }
+
     /// The metal between two successive ray crossings, clipped to this row.
     fn polygon(&self, band: &[Segment; 2], polygon: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>) {
         let [w, h] = self.size;
-        let heights = |s: Segment| {
-            let [x, y] = self.local(s.a);
-            let left = y - s.slope() * x;
-            (left, left + s.slope() * w)
-        };
-        let (bl, br) = heights(band[0]);
-        let (tl, tr) = heights(band[1]);
+        let (bl, br) = self.heights(band[0]);
+        let (tl, tr) = self.heights(band[1]);
         polygon.clear();
         if bl.min(br) >= h || tl.max(tr) <= 0 {
             return;
@@ -501,7 +521,7 @@ pub(super) fn build_mesh(
                     for f in &mut faces {
                         f.clear();
                     }
-                    for band in cuts.as_chunks::<2>().0 {
+                    for band in grid.reachable(cuts.as_chunks::<2>().0) {
                         grid.polygon(band, &mut polygon, &mut scratch);
                         let Some(c) = centroid(&polygon) else {
                             continue;
