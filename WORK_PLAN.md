@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T11:58:10Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T13:12:13Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -45,7 +45,7 @@ Issues currently being built (`loom:building`).
 
 - **#2**: Analytic 2D/3D RC benchmark harness and physical invariant test suite
 - **#4**: Load and validate planar process stackups in TOML and JSON
-- **#6**: Handle 45-degree edges in the sheet-resistance mesh
+- **#21**: Reduce sheet-resistance extraction slowdown on Manhattan plates with many slots
 
 ## PRs Awaiting Review
 
@@ -66,11 +66,11 @@ Issues carrying `loom:curated`.
 
 - **#2**: Analytic 2D/3D RC benchmark harness and physical invariant test suite *(curated)*
 - **#4**: Load and validate planar process stackups in TOML and JSON *(curated)*
-- **#6**: Handle 45-degree edges in the sheet-resistance mesh *(curated)*
+- **#21**: Reduce sheet-resistance extraction slowdown on Manhattan plates with many slots *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#22**: Simplify polygon hole containment checks *(hermit)*
 
 ## Epics
 
@@ -89,6 +89,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 3 |
-| Architect / Hermit proposals | 0 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
