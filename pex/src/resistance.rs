@@ -578,9 +578,9 @@ impl Segment {
         (a.max(b).min(c.max(d)) - a.min(b).max(c.min(d))).max(0)
     }
 
-    /// Slope of a validated, nonvertical band boundary.
+    /// Slope of a validated, nonvertical band boundary: -1, 0 or 1.
     fn slope(self) -> i128 {
-        i128::from((self.b.y - self.a.y) / (self.b.x - self.a.x))
+        i128::from((self.b.y - self.a.y).signum() * (self.b.x - self.a.x).signum())
     }
 }
 

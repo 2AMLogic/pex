@@ -1026,12 +1026,13 @@ fn slotted_plate(slots: i64) -> Conductor {
 
 #[test]
 fn stacked_slots_keep_the_manhattan_resistance() {
-    let slots = 30;
-    let result = extract(&slotted_plate(slots), &cells(1.0), &Solver::default()).unwrap();
-    let r = result.effective_resistance_at(0, 1);
-    let expected = 1.0 / (slots as f64 + 1.0);
-    assert!(
-        (r - expected).abs() <= 1e-6 * expected,
-        "R = {r}, expected {expected}"
-    );
+    for slots in [30, 300] {
+        let result = extract(&slotted_plate(slots), &cells(1.0), &Solver::default()).unwrap();
+        let r = result.effective_resistance_at(0, 1);
+        let expected = 1.0 / (slots as f64 + 1.0);
+        assert!(
+            (r - expected).abs() <= 1e-6 * expected,
+            "{slots} slots: R = {r}, expected {expected}"
+        );
+    }
 }
