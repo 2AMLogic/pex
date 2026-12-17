@@ -43,10 +43,12 @@
 //! ```
 //!
 //! A rectangle terminal is a patch of contact metal: its cells are one
-//! equipotential node, and (2) joins it to the cells across its edge. With
-//! (2) a bar of length `L` and width `W` between two full-width edge
-//! terminals is an exact series chain worth `R_sq * L / W`, whatever the
-//! mesh.
+//! equipotential node, and (2) joins it to the cells across its edge. Two
+//! patches that touch are one node as well, so rectangle terminals whose
+//! cells share a face are an [`Error::OverlappingTerminals`], never two
+//! nodes joined by a finite conductance. With (2) a bar of length `L` and
+//! width `W` between two full-width edge terminals is an exact series chain
+//! worth `R_sq * L / W`, whatever the mesh.
 //!
 //! # Solve
 //!
@@ -133,7 +135,9 @@ pub enum TerminalShape {
     /// potential through the half cell next to it.
     Edge { start: Point, end: Point },
     /// An axis-aligned rectangle. The conducting cells inside it are one
-    /// equipotential node.
+    /// equipotential node. Two rectangle terminals may not touch: patches
+    /// of contact metal whose cells share a face are one node, so that is
+    /// an [`Error::OverlappingTerminals`], whatever the mesh.
     Rect { min: Point, max: Point },
 }
 
@@ -273,8 +277,11 @@ pub enum Error {
     TerminalOffBoundary(usize),
     /// The rectangle of terminal `0` contains no conducting cell.
     TerminalOutsideConductor(usize),
-    /// Terminals `0` and `1` share a cell face, or an edge face of one lies
-    /// in the rectangle of the other.
+    /// Terminals `0` and `1` impose two potentials on one node: they share
+    /// a cell or a cell face, an edge face of one lies in the rectangle of
+    /// the other, or conducting cells of their two rectangles share a face,
+    /// since touching patches of contact metal are one node. The indices
+    /// are in ascending order.
     OverlappingTerminals(usize, usize),
     /// A `max_cell` is not positive, a window is empty or a coordinate is
     /// out of range.
@@ -288,9 +295,10 @@ pub enum Error {
         iterations: usize,
         residual: f64,
     },
-    /// No conducting cell joins the terminals, so the nodal conductance
-    /// matrix has no inverse on the terminals: two rectangle terminals
-    /// covering the whole conductor, for instance.
+    /// No conducting cell joins two groups of terminals, so the nodal
+    /// conductance matrix has no inverse on the terminals. Rectangle
+    /// terminals that touch are an [`Error::OverlappingTerminals`] instead,
+    /// reported before the solve.
     UncoupledTerminals,
     /// The raw Schur complement has `G[row][column] = value` positive,
     /// beyond the solver `tolerance`.
@@ -345,7 +353,10 @@ impl fmt::Display for Error {
                 write!(f, "rectangle of terminal {i} contains no conducting cell")
             }
             Self::OverlappingTerminals(a, b) => {
-                write!(f, "terminals {a} and {b} touch the same cell")
+                write!(
+                    f,
+                    "terminals {a} and {b} touch the same cell or cells sharing a face"
+                )
             }
             Self::InvalidMesh => write!(
                 f,
@@ -723,6 +734,10 @@ impl BaseGrid {
         self.xs.len() - 1
     }
 
+    fn rows(&self) -> usize {
+        self.ys.len() - 1
+    }
+
     fn cell(&self, i: usize, j: usize) -> usize {
         j * self.columns() + i
     }
@@ -930,9 +945,12 @@ fn base_intervals(lines: &[i64], lo: i64, hi: i64) -> std::ops::Range<usize> {
 /// touches the conductor; empty for a rectangle terminal.
 ///
 /// Two terminals conflict when they impose two potentials on one place: the
-/// same cell face, or an edge face of a cell inside the other's rectangle.
-/// Two edge terminals on different faces of one cell are a valid direct
-/// coupling and are kept.
+/// same cell face, an edge face of a cell inside the other's rectangle, or
+/// two cells of different rectangles sharing a face, since touching
+/// patches of contact metal are one node. The shared-face rule runs on the
+/// base grid, whose lines include every rectangle edge, so refinement
+/// never changes its verdict. Two edge terminals on different faces of one
+/// cell are a valid direct coupling and are kept.
 fn assign_terminals(conductor: &Conductor, base: &mut BaseGrid) -> Result<Vec<Vec<Face>>, Error> {
     let conflict = |s: u32, t: u32| {
         Err(Error::OverlappingTerminals(
@@ -1017,6 +1035,23 @@ fn assign_terminals(conductor: &Conductor, base: &mut BaseGrid) -> Result<Vec<Ve
         }
         if count == 0 {
             return Err(Error::TerminalOutsideConductor(index));
+        }
+    }
+    let (columns, rows) = (base.columns(), base.rows());
+    for j in 0..rows {
+        for i in 0..columns {
+            let Some(s) = base.rect[base.cell(i, j)] else {
+                continue;
+            };
+            for (u, v) in [(i + 1, j), (i, j + 1)] {
+                if u == columns || v == rows {
+                    continue;
+                }
+                match base.rect[base.cell(u, v)] {
+                    Some(t) if t != s => return conflict(s, t),
+                    _ => {}
+                }
+            }
         }
     }
     Ok(faces)

@@ -127,6 +127,27 @@ fn three_terminal_plate() -> Conductor {
     )
 }
 
+/// A 20 µm square plate carrying two 5 µm by 5 µm contact rectangles in
+/// its bottom left corner, abutting along `x = 5` for `y` in [0, 5].
+fn abutting_plate() -> Conductor {
+    conductor(
+        rect(0, 0, 20, 20),
+        vec![
+            Terminal::rect("a", Point::new(0, 0), Point::new(5, 5)),
+            Terminal::rect("b", Point::new(5, 0), Point::new(10, 5)),
+        ],
+    )
+}
+
+/// Panics unless extracting `conductor` on `mesh` reports
+/// `Error::OverlappingTerminals(expected)`.
+fn assert_overlap(conductor: &Conductor, mesh: &MeshControl, expected: (usize, usize)) {
+    match extract(conductor, mesh, &Solver::default()) {
+        Err(Error::OverlappingTerminals(a, b)) => assert_eq!((a, b), expected),
+        other => panic!("expected OverlappingTerminals{expected:?}, got {other:?}"),
+    }
+}
+
 #[test]
 fn straight_bar_full_end_contacts_matches_rsq_l_over_w() {
     // 100 µm by 5 µm bar: 20 squares, expected 0.6 ohm at 0.03 ohm per
@@ -724,7 +745,7 @@ fn rejects_geometry_and_mesh_faults() {
 }
 
 #[test]
-fn rejects_terminals_out_of_range_or_uncoupled() {
+fn rejects_out_of_range_or_overlapping_terminals() {
     let mut far = plain_strap();
     far.terminals[1] = edge_terminal("b", (1 << 60, 10), (1 << 60, 0));
     assert!(matches!(
@@ -733,7 +754,7 @@ fn rejects_terminals_out_of_range_or_uncoupled() {
     ));
 
     // Two contact rectangles covering the 10 µm by 10 µm plate between them
-    // leave no cell to carry current from one to the other.
+    // abut along x = 4: one node, reported before any solve.
     let covered = Conductor {
         sheet_resistance: R_SQ,
         outline: rect(0, 0, 10, 10),
@@ -745,8 +766,72 @@ fn rejects_terminals_out_of_range_or_uncoupled() {
     };
     assert!(matches!(
         extract(&covered, &base_mesh(), &Solver::default()),
-        Err(Error::UncoupledTerminals)
+        Err(Error::OverlappingTerminals(0, 1))
     ));
+}
+
+#[test]
+fn rejects_abutting_rectangle_terminals() {
+    // Two patches of contact metal that touch are one node, so a finite
+    // conductance between their cells would model two potentials where
+    // there is one. Before this rule the plate extracted R_ab = 0.0254 ohm
+    // through the metal above the patches (1 µm cells, default solver). The
+    // rule is applied on the base grid, whose lines include every rectangle
+    // edge, so refining the mesh never changes the verdict.
+    for mesh in [base_mesh(), cells(1.0), cells(0.25)] {
+        assert_overlap(&abutting_plate(), &mesh, (0, 1));
+    }
+
+    // The indices are in ascending order whatever the terminal order.
+    let mut swapped = abutting_plate();
+    swapped.terminals.swap(0, 1);
+    assert_overlap(&swapped, &base_mesh(), (0, 1));
+
+    // Stacked patches abut along y = 5 instead of x = 5.
+    let stacked = conductor(
+        rect(0, 0, 20, 20),
+        vec![
+            Terminal::rect("a", Point::new(0, 0), Point::new(5, 5)),
+            Terminal::rect("b", Point::new(0, 5), Point::new(5, 10)),
+        ],
+    );
+    assert_overlap(&stacked, &base_mesh(), (0, 1));
+
+    // The abutting pair is reported by its own indices, not the first pair.
+    let bar = conductor(
+        rect(0, 0, 100, 5),
+        vec![
+            Terminal::rect("a", Point::new(0, 0), Point::new(5, 5)),
+            Terminal::rect("c", Point::new(30, 0), Point::new(35, 5)),
+            Terminal::rect("b", Point::new(5, 0), Point::new(10, 5)),
+        ],
+    );
+    assert_overlap(&bar, &base_mesh(), (0, 2));
+}
+
+#[test]
+fn consecutive_edge_terminals_sharing_an_endpoint_extract() {
+    // Two edge terminals meeting at the point (5, 0) share no cell face:
+    // each contacts its own cells and the plate couples them. With 1 µm
+    // cells and the default solver this extracted R_ab = 0.026184391 ohm
+    // before the rectangle shared-face rule existed; the rule must leave
+    // it unchanged. The value is a regression anchor, not an accuracy
+    // reference.
+    let plate = conductor(
+        rect(0, 0, 20, 20),
+        vec![
+            edge_terminal("a", (0, 0), (5, 0)),
+            edge_terminal("b", (5, 0), (10, 0)),
+        ],
+    );
+    let result = extract(&plate, &cells(1.0), &Solver::default()).unwrap();
+    let r = result.effective_resistance_at(0, 1);
+    assert!(r.is_finite() && r > 0.0, "R_ab = {r}");
+    let measured = 0.026184391;
+    assert!(
+        (r - measured).abs() <= 1e-6 * measured,
+        "R_ab = {r}, expected {measured}"
+    );
 }
 
 #[test]
