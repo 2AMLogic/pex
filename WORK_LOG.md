@@ -8,6 +8,10 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-17
 
+- **PR #18**: fix: reject face-sharing rectangle terminals as overlapping
+- **PR #17**: docs: describe the Manhattan sheet-resistance solver
+- **Issue #14** (closed): Abutting rectangle terminals get no direct face conductance in pex::resistance
+- **Issue #15** (closed): Update README when the Manhattan sheet-resistance solver lands
 - **PR #13**: feat: add multi-terminal sheet-resistance solver for Manhattan conductors
 - **Issue #5** (closed): Extract multi-terminal sheet resistance from Manhattan polygons
 
