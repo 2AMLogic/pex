@@ -692,6 +692,27 @@ fn rejects_geometry_and_mesh_faults() {
         Err(Error::HoleTouchesBoundary { hole: 1 })
     ));
 
+    let mut outer_first = plain_strap();
+    outer_first.holes = vec![rect(10, 1, 30, 9), rect(15, 3, 20, 7)];
+    assert!(matches!(
+        extract(&outer_first, &base_mesh(), &Solver::default()),
+        Err(Error::HoleTouchesBoundary { hole: 1 })
+    ));
+
+    let mut inner_first = plain_strap();
+    inner_first.holes = vec![rect(15, 3, 20, 7), rect(10, 1, 30, 9)];
+    assert!(matches!(
+        extract(&inner_first, &base_mesh(), &Solver::default()),
+        Err(Error::HoleTouchesBoundary { hole: 1 })
+    ));
+
+    let mut exterior = plain_strap();
+    exterior.holes = vec![rect(50, 2, 60, 8)];
+    assert!(matches!(
+        extract(&exterior, &base_mesh(), &Solver::default()),
+        Err(Error::HoleTouchesBoundary { hole: 0 })
+    ));
+
     // A non-manhattan hole.
     let mut skew = plain_strap();
     skew.holes = vec![vec![
