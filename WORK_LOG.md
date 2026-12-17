@@ -8,6 +8,12 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-17
 
+- **PR #25**: perf: resolve bands per slab row and assemble whole cells directly
+- **PR #24**: refactor: test one vertex per polygon for hole containment
+- **PR #19**: feat: mesh 45-degree sheet boundaries and contacts
+- **Issue #21** (closed): Reduce sheet-resistance extraction slowdown on Manhattan plates with many slots
+- **Issue #22** (closed): Simplify polygon hole containment checks
+- **Issue #6** (closed): Handle 45-degree edges in the sheet-resistance mesh
 - **PR #18**: fix: reject face-sharing rectangle terminals as overlapping
 - **PR #17**: docs: describe the Manhattan sheet-resistance solver
 - **Issue #14** (closed): Abutting rectangle terminals get no direct face conductance in pex::resistance
