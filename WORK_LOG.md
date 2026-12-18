@@ -8,6 +8,8 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-17
 
+- **PR #28**: perf: skip segment tests for hole pairs whose extents are disjoint
+- **Issue #26** (closed): Hole validation is quadratic in the hole count on plates with many slots
 - **PR #25**: perf: resolve bands per slab row and assemble whole cells directly
 - **PR #24**: refactor: test one vertex per polygon for hole containment
 - **PR #19**: feat: mesh 45-degree sheet boundaries and contacts
