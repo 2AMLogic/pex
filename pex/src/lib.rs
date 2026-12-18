@@ -1,6 +1,7 @@
 //! `pex` — from-scratch mit rust 2.5d and 3d layout parasitic rc extraction engine.
 //! Seed crate skeleton; implementation follows the workspace plan.
 
+pub mod resistance;
 pub mod stackup;
 
 #[cfg(test)]
