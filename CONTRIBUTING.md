@@ -22,4 +22,5 @@ interchange specifications.
 ## Standards
 
 - Rust stable; `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` green.
-- Permissive crates.io dependencies only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0).
+- Permissive crates.io dependencies only (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unlicense); `deny.toml` is the list CI enforces with `cargo deny check licenses sources`.
+- The licence gate runs in CI (`scripts/check-licence-gate.sh`; `--self-test` exercises it). `notice` fails on a GPL, AGPL or LGPL notice in a tracked file, outside the vendored toolkit trees and the files that name the licences without being under them: `CONTRIBUTING.md`, `CLAUDE.md`, `docs/sources.md`, and the `Licence:` header field of a specification. `spec-route` fails a pull request that changes `docs/specs/` together with anything outside `docs/specs/` and `docs/sources.md`.
