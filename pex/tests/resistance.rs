@@ -529,21 +529,7 @@ fn rejects_non_positive_sheet_resistance() {
 }
 
 #[test]
-fn rejects_non_manhattan_and_self_intersecting_outlines() {
-    let diagonal = conductor(
-        vec![
-            Point::new(0, 0),
-            Point::new(10, 0),
-            Point::new(10, 5),
-            Point::new(0, 10),
-        ],
-        plain_strap().terminals,
-    );
-    assert!(matches!(
-        extract(&diagonal, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanEdge { index: 2, .. })
-    ));
-
+fn rejects_self_intersecting_and_degenerate_outlines() {
     let ends = vec![
         edge_terminal("a", (0, 20), (0, 0)),
         edge_terminal("b", (20, 20), (20, 12)),
@@ -597,13 +583,68 @@ fn rejects_non_manhattan_and_self_intersecting_outlines() {
             Point::new(8, 20),
             Point::new(0, 20),
         ],
-        ends,
+        ends.clone(),
     );
     assert!(matches!(
         extract(&pinched, &base_mesh(), &Solver::default()),
         Err(Error::SelfIntersecting {
             first: 0,
             second: 3
+        })
+    ));
+
+    // A bow tie whose crossing edges have slope -1/2 and 1/2: they meet at
+    // (5, 2.5), inside both.
+    let bow_tie = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(0, 5),
+            Point::new(10, 5),
+        ],
+        ends.clone(),
+    );
+    assert!(matches!(
+        extract(&bow_tie, &base_mesh(), &Solver::default()),
+        Err(Error::SelfIntersecting {
+            first: 1,
+            second: 3
+        })
+    ));
+
+    // A zero-length edge.
+    let repeated = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(10, 0),
+            Point::new(4, 6),
+        ],
+        ends.clone(),
+    );
+    assert!(matches!(
+        extract(&repeated, &base_mesh(), &Solver::default()),
+        Err(Error::DegeneratePolygon {
+            hole: None,
+            index: 1
+        })
+    ));
+
+    // An edge of slope 1/2 folding back onto its predecessor.
+    let folded = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 5),
+            Point::new(0, 0),
+            Point::new(10, 0),
+        ],
+        ends,
+    );
+    assert!(matches!(
+        extract(&folded, &base_mesh(), &Solver::default()),
+        Err(Error::DegeneratePolygon {
+            hole: None,
+            index: 1
         })
     ));
 }
@@ -634,11 +675,20 @@ fn rejects_bad_terminal_sets() {
         Err(Error::BlankTerminalName(0))
     ));
 
+    let mut zero_length = base.clone();
+    zero_length.terminals[0] = edge_terminal("a", (0, 5), (0, 5));
+    assert!(matches!(
+        extract(&zero_length, &base_mesh(), &Solver::default()),
+        Err(Error::DegenerateTerminal(0))
+    ));
+
+    // An edge terminal of any slope must lie on the boundary: this one
+    // leaves the corner at slope 2, into the strap.
     let mut diagonal_edge = base.clone();
     diagonal_edge.terminals[0] = edge_terminal("a", (0, 0), (1, 2));
     assert!(matches!(
         extract(&diagonal_edge, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanTerminal(0))
+        Err(Error::TerminalOffBoundary(0))
     ));
 
     // A terminal edge in the strap's interior carries no boundary cells.
@@ -730,17 +780,18 @@ fn rejects_geometry_and_mesh_faults() {
         Err(Error::HoleTouchesBoundary { hole: 0 })
     ));
 
-    // A non-manhattan hole.
+    // A hole with a zero-length edge.
     let mut skew = plain_strap();
     skew.holes = vec![vec![
         Point::new(10, 2),
+        Point::new(20, 2),
         Point::new(20, 2),
         Point::new(15, 8),
         Point::new(10, 8),
     ]];
     assert!(matches!(
         extract(&skew, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanEdge {
+        Err(Error::DegeneratePolygon {
             hole: Some(0),
             index: 1
         })
@@ -937,6 +988,437 @@ fn rotated_strip_converges_to_physical_aspect_ratio() {
             previous = error;
         }
         assert!(previous < 0.015);
+    }
+}
+
+/// A strip along `(run, rise)`: L = a·|(run, rise)| between its full-width
+/// ends and W = b·|(run, rise)|, so `a / b` squares. Its long edges have
+/// slope `rise / run` and its ends `-run / rise`.
+fn oblique_strip(run: i64, rise: i64, a: i64, b: i64) -> Conductor {
+    conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(a * run, a * rise),
+            Point::new(a * run - b * rise, a * rise + b * run),
+            Point::new(-b * rise, b * run),
+        ],
+        vec![
+            edge_terminal("a", (-b * rise, b * run), (0, 0)),
+            edge_terminal(
+                "b",
+                (a * run - b * rise, a * rise + b * run),
+                (a * run, a * rise),
+            ),
+        ],
+    )
+}
+
+/// A trace tapering linearly from 4 µm wide at `x = 0` to 10 µm at `x = 24`,
+/// each side at slope 1/8, with full-width end contacts.
+fn tapered_trace() -> Conductor {
+    conductor(
+        vec![
+            Point::new(0, -2),
+            Point::new(24, -5),
+            Point::new(24, 5),
+            Point::new(0, 2),
+        ],
+        vec![
+            edge_terminal("a", (0, 2), (0, -2)),
+            edge_terminal("b", (24, -5), (24, 5)),
+        ],
+    )
+}
+
+#[test]
+fn oblique_strip_converges_to_physical_aspect_ratio() {
+    // Slopes 3/4 and 4/3: neither a grid direction nor 45 degrees, L = 20 µm
+    // and W = 5 µm. The error is that of the two-point flux (1) in the
+    // cells cut by the oblique side walls, where the centroid connections
+    // are skew to the openings. That layer carries a share of the current
+    // path proportional to the cell edge, so each halving of the mesh takes
+    // the error down by at least a quarter (measured: to 0.61, 0.54, 0.52
+    // and 0.51 of it).
+    for (run, rise) in [(4, 3), (3, 4)] {
+        let bar = oblique_strip(run, rise, 4, 1);
+        let mut previous = f64::INFINITY;
+        for h in [3.0, 1.5, 0.75, 0.375, 0.1875] {
+            let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
+            let error = (r.effective_resistance_at(0, 1) / (4.0 * R_SQ) - 1.0).abs();
+            eprintln!("oblique strip slope {rise}/{run}, h={h} µm, relative error {error:.6e}");
+            assert!(
+                error < previous || error < 1e-10,
+                "h {h}: error {error} not below {previous}"
+            );
+            assert!(
+                error <= 0.75 * previous,
+                "h {h}: error {error} is more than three quarters of {previous}"
+            );
+            previous = error;
+        }
+        assert!(previous < 0.012, "finest mesh: error {previous}");
+    }
+}
+
+#[test]
+fn strips_of_many_slopes_converge_from_below() {
+    // Directions from near axial to steep, either way up, on meshes of
+    // W / 2 and W / 4 cells. Halving the mesh takes every error down by at
+    // least a quarter, and the coarse error stays within 12 % (measured:
+    // 1.3 % to 9.1 %, ratios 0.53 to 0.62).
+    let directions = [
+        (2, 1),
+        (1, 2),
+        (3, 1),
+        (1, 3),
+        (3, 2),
+        (2, 3),
+        (5, 1),
+        (1, 5),
+        (5, 2),
+        (2, 5),
+        (5, 4),
+        (4, 5),
+        (7, 3),
+        (3, 7),
+        (11, 2),
+        (2, 11),
+    ];
+    let mut worst = [0.0f64; 2];
+    for (run, rise) in directions {
+        for sign in [-1, 1] {
+            let bar = oblique_strip(run, sign * rise, 4, 1);
+            let width = ((run * run + rise * rise) as f64).sqrt();
+            let mut errors = [0.0f64; 2];
+            for (k, error) in errors.iter_mut().enumerate() {
+                let h = width / (2.0 * (k as f64 + 1.0));
+                let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
+                *error = (r.effective_resistance_at(0, 1) / (4.0 * R_SQ) - 1.0).abs();
+            }
+            eprintln!(
+                "strip slope {sign}{rise}/{run}, W/2 and W/4 cells: relative errors {:.5}, {:.5}",
+                errors[0], errors[1]
+            );
+            assert!(
+                errors[1] <= 0.75 * errors[0],
+                "slope {sign}{rise}/{run}: {errors:?}"
+            );
+            worst[0] = worst[0].max(errors[0]);
+            worst[1] = worst[1].max(errors[1] / errors[0]);
+        }
+    }
+    eprintln!(
+        "worst coarse error {:.5}, worst ratio {:.4}",
+        worst[0], worst[1]
+    );
+    assert!(worst[0] < 0.12, "coarse error {}", worst[0]);
+}
+
+#[test]
+fn tapered_trace_is_bracketed_and_converges_to_the_wedge_value() {
+    // The sides of a linear taper meet in an apex, and the ends are
+    // perpendicular to the axis through it: the taper is the sector
+    // `16 <= r <= 40`, `|theta| <= alpha` about the apex (-16, 0), with
+    // `tan(alpha) = 1/8`. The potential is `A + B ln r`, the current is
+    // radial, and
+    //
+    //     R = R_sq ln(40 / 16) / (2 alpha) = 3.6842 squares.
+    //
+    // With equipotential ends, adding metal can only lower a resistance, so
+    // the taper lies between the bars of its narrowest and widest widths,
+    // 24 / 4 = 6 and 24 / 10 = 2.4 squares.
+    let alpha = (1.0_f64 / 8.0).atan();
+    let exact = (40.0_f64 / 16.0).ln() / (2.0 * alpha) * R_SQ;
+    let mut previous = f64::INFINITY;
+    for h in [2.0, 1.0, 0.5, 0.25] {
+        let r = extract(&tapered_trace(), &cells(h), &Solver::default()).unwrap();
+        let r_ab = r.effective_resistance_at(0, 1);
+        eprintln!(
+            "tapered trace h={h} µm: R_ab = {r_ab} ohm, {} squares",
+            r_ab / R_SQ
+        );
+        assert!(
+            2.4 * R_SQ < r_ab && r_ab < 6.0 * R_SQ,
+            "h {h}: R_ab = {r_ab}"
+        );
+        let error = (r_ab - exact).abs();
+        eprintln!("tapered trace h={h} µm: relative error {}", error / exact);
+        assert!(
+            error < previous,
+            "h {h}: error {error} not below {previous}"
+        );
+        previous = error;
+    }
+    assert!(
+        previous <= 0.002 * exact,
+        "finest mesh: relative error {}",
+        previous / exact
+    );
+}
+
+/// A triangle whose sides have slopes 1/6, -8/9 and 10/3, each one a
+/// full-edge terminal.
+fn oblique_triangle() -> Conductor {
+    conductor(
+        vec![Point::new(0, 0), Point::new(12, 2), Point::new(3, 10)],
+        vec![
+            edge_terminal("a", (0, 0), (12, 2)),
+            edge_terminal("b", (12, 2), (3, 10)),
+            edge_terminal("c", (3, 10), (0, 0)),
+        ],
+    )
+}
+
+#[test]
+fn three_terminal_oblique_polygon_is_reciprocal_passive_and_conserving() {
+    // Tolerances relative to the largest diagonal of the nodal conductance
+    // matrix: reciprocity and zero row sums to 1e-9, no positive branch
+    // conductance, as for the Manhattan plate.
+    for h in [f64::INFINITY, 0.5] {
+        let result = extract(&oblique_triangle(), &cells(h), &Solver::default()).unwrap();
+        let n = result.terminal_count();
+        let scale = (0..n)
+            .map(|i| result.conductance_at(i, i))
+            .fold(0.0, f64::max);
+        assert!(scale > 0.0);
+        eprintln!("triangle h={h}: {:?}", result.diagnostics);
+
+        for i in 0..n {
+            for j in 0..n {
+                let y_ij = result.conductance_at(i, j);
+                let y_ji = result.conductance_at(j, i);
+                assert!(
+                    (y_ij - y_ji).abs() <= 1e-9 * scale,
+                    "G[{i}][{j}] = {y_ij}, G[{j}][{i}] = {y_ji}"
+                );
+                if i != j {
+                    assert!(
+                        y_ij <= 0.0,
+                        "G[{i}][{j}] = {y_ij} is a positive branch conductance"
+                    );
+                } else {
+                    assert!(y_ij >= 0.0, "G[{i}][{i}] = {y_ij}");
+                }
+            }
+            let row_sum: f64 = (0..n).map(|j| result.conductance_at(i, j)).sum();
+            assert!(row_sum.abs() <= 1e-9 * scale, "row {i} sums to {row_sum}");
+        }
+        assert!(result.diagnostics.symmetry_error <= 1e-9 * scale);
+        assert!(result.diagnostics.passivity_correction <= 1e-9 * scale);
+
+        // Every pair is joined through the metal, so the SPICE network is
+        // the complete triangle on the terminals.
+        assert_eq!(result.edges.len(), 3);
+        for edge in &result.edges {
+            assert!(edge.conductance > 0.0, "{edge:?}");
+        }
+
+        // Effective resistances are a metric on the terminals.
+        for i in 0..n {
+            assert_eq!(result.effective_resistance_at(i, i), 0.0);
+            for j in i + 1..n {
+                let r_ij = result.effective_resistance_at(i, j);
+                assert!(r_ij > 0.0, "R[{i}][{j}] = {r_ij}");
+                for k in 0..n {
+                    let (r_ik, r_jk) = (
+                        result.effective_resistance_at(i, k),
+                        result.effective_resistance_at(j, k),
+                    );
+                    assert!(
+                        r_ik <= r_ij + r_jk + 1e-9 * r_ij,
+                        "{r_ik} > {r_ij} + {r_jk}"
+                    );
+                }
+            }
+        }
+
+        // The matrix is the response of the solved field: with `a` at 1 V
+        // and the others at 0 V, the current into each terminal is its
+        // row of column `a`, so `b` and `c` draw the same current when
+        // `a` is driven as `a` draws when each of them is.
+        let driven = |driven: usize| {
+            let mut voltages = vec![0.0; n];
+            voltages[driven] = 1.0;
+            let field = result.field(&voltages).unwrap();
+            field.terminal_current.clone()
+        };
+        let currents = (0..n).map(driven).collect::<Vec<_>>();
+        for (i, row) in currents.iter().enumerate() {
+            for (j, current) in row.iter().enumerate() {
+                let want = result.conductance_at(j, i);
+                assert!(
+                    (current - want).abs() <= 1e-9 * scale,
+                    "driving {i}: terminal {j} draws {current}, G[{j}][{i}] = {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oblique_end_contact_uses_its_physical_length_and_normal_distance() {
+    // One triangle with centroid (8/3, 2). The horizontal contact has
+    // length/depth = 8/2, the hypotenuse, of slope -3/4, has 10/(8/5); the
+    // two meet only through the one node, in series.
+    let p = Point::new;
+    let mut triangle = conductor(
+        vec![p(0, 0), p(8, 0), p(0, 6)],
+        vec![
+            Terminal::edge("a", p(0, 0), p(8, 0)),
+            Terminal::edge("b", p(0, 6), p(8, 0)),
+        ],
+    );
+    let r = extract(&triangle, &base_mesh(), &Solver::default()).unwrap();
+    assert_eq!(r.diagnostics.unknowns, 1);
+    let (x, y) = r.cell_centre(0);
+    assert!(
+        (x - 8.0 / 3.0).abs() < 1e-12 && y == 2.0,
+        "centre ({x}, {y})"
+    );
+    let series = 1.0 / (8.0 / 2.0) + 1.0 / (10.0 / (8.0 / 5.0));
+    assert!((r.effective_resistance_at(0, 1) / R_SQ - series).abs() < 1e-12);
+
+    // A contact along part of the hypotenuse lies on the boundary.
+    triangle.terminals[1] = Terminal::edge("b", p(4, 3), p(8, 0));
+    assert!(extract(&triangle, &cells(1.0), &Solver::default()).is_ok());
+
+    // A general-slope contact is still checked against the boundary: this
+    // one has slope -1/2 and leaves the hypotenuse.
+    triangle.terminals[1] = Terminal::edge("b", p(2, 4), p(4, 3));
+    assert!(matches!(
+        extract(&triangle, &cells(1.0), &Solver::default()),
+        Err(Error::TerminalOffBoundary(1))
+    ));
+}
+
+#[test]
+fn oblique_slots_are_insulated() {
+    // A slot whose walls have slope 3/4 runs from the left contact to the
+    // right one between the rails of a 16 µm plate: (4, 1), (12, 7), (9, 11),
+    // (1, 5), its short ends perpendicular to the walls. Inside it
+    //
+    //     -17 <= 3x - 4y <= 8   and   19 <= 4x + 3y <= 69.
+    //
+    // Nothing can pass from the top rail to the bottom rail except through
+    // the rectangle contacts, so with the top edge driven the bottom edge
+    // terminal draws exactly no current.
+    let mut plate = conductor(
+        rect(0, 0, 16, 16),
+        vec![
+            edge_terminal("top", (4, 16), (12, 16)),
+            edge_terminal("bottom", (4, 0), (12, 0)),
+            Terminal::rect("left", Point::new(0, 0), Point::new(4, 16)),
+            Terminal::rect("right", Point::new(12, 0), Point::new(16, 16)),
+        ],
+    );
+    plate.holes.push(vec![
+        Point::new(4, 1),
+        Point::new(12, 7),
+        Point::new(9, 11),
+        Point::new(1, 5),
+    ]);
+    let inside = |x: f64, y: f64| {
+        let (wall, end) = (3.0 * x - 4.0 * y, 4.0 * x + 3.0 * y);
+        wall > -17.0 + 1e-9 && wall < 8.0 - 1e-9 && end > 19.0 + 1e-9 && end < 69.0 - 1e-9
+    };
+    for h in [f64::INFINITY, 1.7, 0.75] {
+        let r = extract(&plate, &cells(h), &Solver::default()).unwrap();
+        let scale = (0..4).map(|i| r.conductance_at(i, i)).fold(0.0, f64::max);
+        assert!(r.diagnostics.symmetry_error < scale * 1e-9);
+        let field = r.field(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(field.terminal_current[1], 0.0);
+        assert!(field.terminal_current[2] < 0.0 && field.terminal_current[3] < 0.0);
+        assert!(field.terminal_current.iter().sum::<f64>().abs() < scale * 1e-9);
+        // The nodal matrix has no top-to-bottom branch either.
+        assert_eq!(r.conductance_at(0, 1), 0.0);
+        assert!(r.edges.iter().all(|e| e.a != 0 || e.b != 1));
+
+        // No control volume lies in the slot, and both rails carry cells.
+        let (mut below, mut above) = (0usize, 0usize);
+        for k in 0..r.diagnostics.unknowns {
+            let (x, y) = r.cell_centre(k);
+            assert!(
+                (4.0..12.0).contains(&x),
+                "cell centre ({x}, {y}) in a contact"
+            );
+            assert!(!inside(x, y), "cell centre ({x}, {y}) inside the slot");
+            below += usize::from(3.0 * x - 4.0 * y > 8.0);
+            above += usize::from(3.0 * x - 4.0 * y < -17.0);
+        }
+        eprintln!("separating slot h={h}: {below} cells below the slot, {above} above");
+        assert!(
+            below > 0 && above > 0,
+            "h {h}: {below} below, {above} above"
+        );
+    }
+
+    // An enclosed slot of general slope keeps its shape and its cells out
+    // of the mesh: a 40 µm by 10 µm strap with the slot (10, 2), (20, 2),
+    // (15, 8), (10, 8), whose right wall has slope -6/5. Removing metal
+    // can only raise the resistance above the plain strap's 4 squares.
+    let mut strap = plain_strap();
+    strap.holes.push(vec![
+        Point::new(10, 2),
+        Point::new(20, 2),
+        Point::new(15, 8),
+        Point::new(10, 8),
+    ]);
+    for h in [f64::INFINITY, 1.0, 0.5] {
+        let r = extract(&strap, &cells(h), &Solver::default()).unwrap();
+        let r_ab = r.effective_resistance_at(0, 1);
+        eprintln!("enclosed slot h={h}: R_ab = {} squares", r_ab / R_SQ);
+        assert!(
+            r_ab > 4.0 * R_SQ,
+            "h {h}: R_ab = {r_ab}, not above the plain strap"
+        );
+        for k in 0..r.diagnostics.unknowns {
+            let (x, y) = r.cell_centre(k);
+            assert!(
+                !(x > 10.0 + 1e-9
+                    && 6.0 * x + 5.0 * y < 130.0 - 1e-9
+                    && y > 2.0 + 1e-9
+                    && y < 8.0 - 1e-9),
+                "h {h}: cell centre ({x}, {y}) inside the slot"
+            );
+        }
+    }
+}
+
+#[test]
+fn reports_an_overflow_of_the_exact_geometry_instead_of_rounding() {
+    // A strip 4 units long and 2 wide along (16000057, 32000003), whose
+    // reduced direction components are both above 1.6e7. Magnified 30 times
+    // it extends over 4.8e9 units, where its fractions on cells of 3e6 units
+    // exceed the 128-bit exact arithmetic: the extraction is refused, not
+    // rounded. On cells of 3e7 units it extracts, as does the strip itself
+    // on cells of 1.5e6 units, to 2 squares (measured 1.9965 and 1.9947).
+    let p = Point::new;
+    let strip = |m: i64| Conductor {
+        sheet_resistance: R_SQ,
+        outline: vec![
+            p(0, 0),
+            p(m * 64000228, m * 128000012),
+            p(m * 222, m * 160000126),
+            p(m * -64000006, m * 32000114),
+        ],
+        holes: Vec::new(),
+        terminals: vec![
+            edge_terminal("a", (m * -64000006, m * 32000114), (0, 0)),
+            edge_terminal("b", (m * 222, m * 160000126), (m * 64000228, m * 128000012)),
+        ],
+    };
+    assert!(matches!(
+        extract(&strip(30), &cells(3e6), &Solver::default()),
+        Err(Error::GeometryOverflow)
+    ));
+    for (m, cell) in [(1, 1.5e6), (30, 3e7)] {
+        let r = extract(&strip(m), &cells(cell), &Solver::default()).unwrap();
+        let squares = r.effective_resistance_at(0, 1) / R_SQ;
+        eprintln!("oblique strip x{m}, cells of {cell} units: R_ab = {squares} squares");
+        assert!(
+            (squares - 2.0).abs() < 0.005 * 2.0,
+            "m {m}: {squares} squares"
+        );
     }
 }
 

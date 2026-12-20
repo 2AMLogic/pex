@@ -5,7 +5,8 @@ A from-scratch, MIT-licensed Rust layout parasitic resistance and capacitance
 stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 
 **Current status.** The `pex::resistance` sheet-resistance solver accepts one
-conductor layer with horizontal, vertical, and 45° edges, including slots. It
+conductor layer outlined and slotted by polygons with integer vertices and
+edges of any slope, not only horizontal, vertical, and 45°. It
 returns a multi-terminal conductance matrix and pairwise effective resistances.
 End-to-end layout extraction, capacitance extraction, via arrays, and netlist
 writers are still planned.
@@ -43,8 +44,8 @@ geometry, dielectric stackup descriptions, and
    thickness/resistivity/etch bias, and GDS/OASIS polygon + connectivity
    ingestion.
 3. **Resistance network extractor (partially implemented).** Finite-volume
-   meshing handles Manhattan and 45° traces, bends, and slots. Polygon decomposition
-   for general traces and resistance extraction for multi-cut via arrays remain.
+   meshing handles traces, bends, tapers, and slots whose edges have any
+   slope. Resistance extraction for multi-cut via arrays remains.
 4. **2.5D and 3D capacitance extractor.** Windowed coupling + ground
    capacitance extraction with shield/fill awareness and symmetry/reciprocity
    invariants (`C_ij == C_ji`, positive definiteness).
@@ -56,8 +57,10 @@ geometry, dielectric stackup descriptions, and
 ## Correctness
 
 Run `cargo test --test resistance -- --nocapture` to reproduce the straight-bar,
-rotated-strip, 90-degree bend, and slotted-strap checks. The geometries, solver settings,
-references, and results are in the [sheet-resistance benchmarks](pex/src/resistance.rs#L79-L105).
+rotated-strip, tapered-trace, 90-degree bend, and slotted-strap checks, and to
+read off the first-order convergence of the resistance near oblique edges. The
+geometries, solver settings, references, and results are in the
+[sheet-resistance benchmarks](pex/src/resistance.rs#L87-L132).
 
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
