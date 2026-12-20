@@ -1,4 +1,8 @@
-//! Finite-volume assembly for polygons with horizontal, vertical and 45° edges.
+//! Finite-volume assembly for polygons with edges of any slope.
+
+use std::cell::Cell;
+use std::cmp::{Ord, Ordering, PartialEq, PartialOrd};
+use std::ops::{Add, Div, Mul, Sub};
 
 use super::{
     divisions, Conductor, Contact, Error, Mesh, MeshControl, Point, Segment, TerminalShape, EAST,
@@ -127,25 +131,239 @@ impl Interval {
     }
 }
 
-type Vertex = [i128; 2];
+/// Exact rational `num / den` with `den > 0`, in lowest terms.
+///
+/// A boundary meets the grid lines of its column at a rational height and
+/// clipping a band to a cell row cuts its edges at rational points. Keeping
+/// both exact makes every comparison in the assembly exact, whatever the
+/// slope: a vertex on a face, a band that just fills a row and the openings
+/// on the two sides of a face are all decided without rounding. For
+/// horizontal, vertical and 45 degree edges every value is an integer, and
+/// the arithmetic on integers is the plain `i128` one.
+///
+/// Otherwise the arithmetic divides common factors out before multiplying,
+/// which keeps every product as small as the reduced result, and checks the
+/// `i128` range: a value that does not fit notes an overflow for
+/// [`build_mesh`] to report, never a rounded or wrapped geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rational {
+    num: i128,
+    den: i128,
+}
 
-/// Both axes in units of 1/(x.den * y.den). With allowed slopes every
-/// intersection with a grid line is integral in these units. In particular a
-/// vertex on a face has exactly zero opening, even on a fractional mesh.
+impl Rational {
+    const ZERO: Self = Self { num: 0, den: 1 };
+
+    const fn integer(num: i128) -> Self {
+        Self { num, den: 1 }
+    }
+
+    /// `num / den`, reduced to lowest terms with a positive denominator.
+    /// A zero `den` is the sign of an overflowed product, already noted.
+    fn new(num: i128, den: i128) -> Self {
+        debug_assert!(den != 0 || overflowed(), "zero denominator");
+        if den == 1 {
+            return Self { num, den };
+        }
+        if den == 0 {
+            return Self::ZERO;
+        }
+        let negative = (num < 0) != (den < 0);
+        let (num, den) = (num.unsigned_abs(), den.unsigned_abs());
+        let common = gcd(num, den);
+        let num = (num / common) as i128;
+        Self {
+            num: if negative { -num } else { num },
+            den: (den / common) as i128,
+        }
+    }
+
+    fn to_f64(self) -> f64 {
+        if self.den == 1 {
+            float(self.num)
+        } else {
+            float(self.num) / float(self.den)
+        }
+    }
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+thread_local! {
+    /// Set when the exact geometry of an edge exceeds `i128`. An edge whose
+    /// direction has two large coprime components meets a fine grid at
+    /// fractions with numerators of the order of the cell size times both.
+    /// One assembly, [`build_mesh`], reads it and reports the error.
+    static OVERFLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn overflowed() -> bool {
+    OVERFLOWED.with(|flag| flag.get())
+}
+
+fn note_overflow() -> i128 {
+    OVERFLOWED.with(|flag| flag.set(true));
+    0
+}
+
+/// The exact result, or zero once it does not fit in `i128`.
+fn product(a: i128, b: i128) -> i128 {
+    a.checked_mul(b).unwrap_or_else(note_overflow)
+}
+
+/// The exact result, or zero once it does not fit in `i128`.
+fn total(a: i128, b: i128) -> i128 {
+    a.checked_add(b).unwrap_or_else(note_overflow)
+}
+
+/// The exact result, or zero once it does not fit in `i128`.
+fn difference(a: i128, b: i128) -> i128 {
+    a.checked_sub(b).unwrap_or_else(note_overflow)
+}
+
+/// Greatest common divisor of the magnitudes of `a` and `b`, at least 1.
+fn common(a: i128, b: i128) -> i128 {
+    gcd(a.unsigned_abs(), b.unsigned_abs()).max(1) as i128
+}
+
+impl Add for Rational {
+    type Output = Self;
+
+    /// Over the least common denominator, which keeps each product as small
+    /// as the reduced sum allows.
+    fn add(self, rhs: Self) -> Self {
+        if self.den == 1 && rhs.den == 1 {
+            return Self::integer(self.num + rhs.num);
+        }
+        let shared = common(self.den, rhs.den);
+        let (own, other) = (self.den / shared, rhs.den / shared);
+        Self::new(
+            total(product(self.num, other), product(rhs.num, own)),
+            product(self.den, other),
+        )
+    }
+}
+
+impl Sub for Rational {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        if self.den == 1 && rhs.den == 1 {
+            return Self::integer(self.num - rhs.num);
+        }
+        let shared = common(self.den, rhs.den);
+        let (own, other) = (self.den / shared, rhs.den / shared);
+        Self::new(
+            difference(product(self.num, other), product(rhs.num, own)),
+            product(self.den, other),
+        )
+    }
+}
+
+impl Mul for Rational {
+    type Output = Self;
+
+    /// Factors shared across the fraction line are divided out first, so
+    /// the products are those of the reduced result.
+    fn mul(self, rhs: Self) -> Self {
+        if self.den == 1 && rhs.den == 1 {
+            return Self::integer(self.num * rhs.num);
+        }
+        let (num, own_den) = (common(self.num, rhs.den), common(rhs.num, self.den));
+        Self::new(
+            product(self.num / num, rhs.num / own_den),
+            product(self.den / own_den, rhs.den / num),
+        )
+    }
+}
+
+impl Div for Rational {
+    type Output = Self;
+
+    /// `rhs` is nonzero: a clipped edge crosses the row strictly. Factors
+    /// shared on either side of the fraction line are divided out first.
+    fn div(self, rhs: Self) -> Self {
+        let (num, den) = (common(self.num, rhs.num), common(self.den, rhs.den));
+        Self::new(
+            product(self.num / num, rhs.den / den),
+            product(self.den / den, rhs.num / num),
+        )
+    }
+}
+
+impl PartialOrd for Rational {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Rational {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
+        product(self.num, other.den).cmp(&product(other.num, self.den))
+    }
+}
+
+impl PartialEq<i128> for Rational {
+    fn eq(&self, other: &i128) -> bool {
+        self.den == 1 && self.num == *other
+    }
+}
+
+impl PartialOrd<i128> for Rational {
+    fn partial_cmp(&self, other: &i128) -> Option<Ordering> {
+        self.partial_cmp(&Self::integer(*other))
+    }
+}
+
+/// A point of a clipped control volume, in scaled cell units.
+type Vertex = [Rational; 2];
+
+/// Both axes in units of 1/(x.den * y.den). A boundary of any slope meets a
+/// grid line at a rational height in these units, kept exact, so a vertex
+/// on a face has exactly zero opening, even on a fractional mesh.
 struct GridCell {
-    origin: Vertex,
-    size: Vertex,
+    origin: [i128; 2],
+    size: [i128; 2],
     scale: i128,
+}
+
+/// Height after a horizontal displacement of `run` from `y` along a
+/// nonvertical edge. Slopes 0 and ±1 stay integral in any grid scale.
+fn height(y: i128, run: i128, dx: i128, dy: i128) -> Rational {
+    if dy == 0 {
+        Rational::integer(y)
+    } else if dy == dx {
+        Rational::integer(y + run)
+    } else if dy == -dx {
+        Rational::integer(y - run)
+    } else {
+        Rational::new(total(product(y, dx), product(dy, run)), dx)
+    }
+}
+
+/// Twice the height of `s` at the slab midpoint `x / 2`. Doubling both
+/// coordinates keeps the sort key integral for slopes 0 and ±1.
+fn twice_midpoint_height(s: Segment, x: i128) -> Rational {
+    let (dx, dy) = s.direction();
+    height(2 * i128::from(s.a.y), x - 2 * i128::from(s.a.x), dx, dy)
 }
 
 /// Heights of the two boundaries of a band at the left and right column
 /// edges of a cell, in cell units.
 #[derive(Clone, Copy)]
 struct Heights {
-    bl: i128,
-    br: i128,
-    tl: i128,
-    tr: i128,
+    bl: Rational,
+    br: Rational,
+    tl: Rational,
+    tr: Rational,
 }
 
 impl Heights {
@@ -188,18 +406,30 @@ impl GridCell {
         }
     }
 
-    fn local(&self, p: Point) -> Vertex {
+    fn local(&self, p: Point) -> [i128; 2] {
         [
             i128::from(p.x) * self.scale - self.origin[0],
             i128::from(p.y) * self.scale - self.origin[1],
         ]
     }
 
-    /// Heights of a boundary at the left and right column edges, in cell units.
-    fn heights(&self, s: Segment) -> (i128, i128) {
+    /// Heights of a nonvertical boundary at the left and right column edges,
+    /// in cell units. The line through `s.a` with direction `(dx, dy)` is at
+    /// `y_a + (dy / dx) (x - x_a)`, a rational number for any slope.
+    fn heights(&self, s: Segment) -> (Rational, Rational) {
         let [x, y] = self.local(s.a);
-        let left = y - s.slope() * x;
-        (left, left + s.slope() * self.size[0])
+        let (dx, dy) = s.direction();
+        (height(y, -x, dx, dy), height(y, self.size[0] - x, dx, dy))
+    }
+
+    /// A straight boundary reaches its maximum at the right column edge
+    /// when it rises, and its minimum there when it falls.
+    fn extreme_height(&self, s: Segment, maximum: bool) -> Rational {
+        let [x, y] = self.local(s.a);
+        let (dx, dy) = s.direction();
+        let rises = (dx > 0) == (dy > 0);
+        let line = if rises == maximum { self.size[0] } else { 0 };
+        height(y, line - x, dx, dy)
     }
 
     /// Heights of `band` in this cell.
@@ -215,28 +445,23 @@ impl GridCell {
     /// at or below the row come first, those whose bottom is at or above it last.
     fn reachable<'a>(&self, bands: &'a [[Segment; 2]]) -> &'a [[Segment; 2]] {
         let h = self.size[1];
-        let first = bands.partition_point(|b| {
-            let (l, r) = self.heights(b[1]);
-            l.max(r) <= 0
-        });
+        let first = bands.partition_point(|b| self.extreme_height(b[1], true) <= 0);
         let bands = &bands[first..];
-        let end = bands.partition_point(|b| {
-            let (l, r) = self.heights(b[0]);
-            l.min(r) < h
-        });
+        let end = bands.partition_point(|b| self.extreme_height(b[0], false) < h);
         &bands[..end]
     }
 
     /// The metal of a band that reaches this cell but does not
     /// [`fill`](Heights::fills) it, clipped to the row.
     fn polygon(&self, band: Heights, polygon: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>) {
-        let [w, h] = self.size;
+        let [width, h] = self.size;
         let Heights { bl, br, tl, tr } = band;
+        let (zero, width) = (Rational::ZERO, Rational::integer(width));
         polygon.clear();
         if band.misses(h) {
             return;
         }
-        polygon.extend([[0, bl], [w, br], [w, tr], [0, tl]]);
+        polygon.extend([[zero, bl], [width, br], [width, tr], [zero, tl]]);
         clip_row(polygon, scratch, 0, true);
         clip_row(scratch, polygon, h, false);
     }
@@ -247,11 +472,12 @@ fn clip_row(input: &[Vertex], output: &mut Vec<Vertex>, y: i128, above: bool) {
     let Some(mut a) = input.last().copied() else {
         return;
     };
+    let y = Rational::integer(y);
     for &b in input {
         if (a[1] < y && y < b[1]) || (b[1] < y && y < a[1]) {
-            // A crossing edge here is vertical or at 45 degrees.
-            let slope = (b[0] - a[0]) / (b[1] - a[1]);
-            output.push([a[0] + slope * (y - a[1]), y]);
+            // The crossing of a straight edge with the row line, exact for
+            // any slope.
+            output.push([a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]), y]);
         }
         let inside = if above { b[1] >= y } else { b[1] <= y };
         if inside {
@@ -288,21 +514,46 @@ fn side_length(normal: [f64; 2]) -> f64 {
     }
 }
 
-/// Area centroid relative to the first vertex, in scaled coordinates.
-/// Triangulating about a vertex keeps the moments local even for slivers.
-fn centroid(polygon: &[Vertex]) -> Option<[f64; 2]> {
-    let &a = polygon.first()?;
-    let mut area = 0.0;
-    let mut moment = [0.0; 2];
-    for pair in polygon[1..].windows(2) {
-        let [b, c] = [pair[0], pair[1]].map(|p| [p[0] - a[0], p[1] - a[1]]);
-        let cross = float(b[0] * c[1] - b[1] * c[0]);
-        area += cross;
-        for d in 0..2 {
-            moment[d] += cross * float(b[d] + c[d]);
+/// Barycentric weights of the area centroid. A four-vertex band clipped by
+/// two row boundaries gains at most one vertex per cut.
+struct Centroid {
+    weights: [f64; 6],
+}
+
+fn displacement(a: Vertex, b: Vertex) -> Vertex {
+    [b[0] - a[0], b[1] - a[1]]
+}
+
+fn cross(a: Vertex, b: Vertex) -> Rational {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+impl Centroid {
+    fn of(polygon: &[Vertex]) -> Option<Self> {
+        let &a = polygon.first()?;
+        let mut total_twice_area = 0.0;
+        let mut weights = [0.0; 6];
+        for (i, pair) in polygon[1..].windows(2).enumerate() {
+            let twice_area = cross(displacement(a, pair[0]), displacement(a, pair[1])).to_f64();
+            // Each triangle puts one third of its area on each vertex.
+            total_twice_area += twice_area;
+            weights[i + 1] += twice_area;
+            weights[i + 2] += twice_area;
         }
+        weights[0] = total_twice_area;
+        (total_twice_area > 0.0).then(|| Self {
+            weights: weights.map(|w| w / (3.0 * total_twice_area)),
+        })
     }
-    (area > 0.0).then(|| moment.map(|v| v / (3.0 * area)))
+
+    /// An affine function at the centroid is its weighted sum over the vertices.
+    fn mean(&self, polygon: &[Vertex], value: impl Fn(Vertex) -> f64) -> f64 {
+        polygon
+            .iter()
+            .zip(self.weights)
+            .map(|(&p, w)| w * value(p))
+            .sum()
+    }
 }
 
 struct EdgePort {
@@ -311,11 +562,29 @@ struct EdgePort {
 }
 
 impl EdgePort {
+    /// A whole cell has only axis-aligned faces. Test the fixed coordinate
+    /// and the span directly in grid units.
+    fn covers_whole_face(&self, grid: &GridCell, face: usize) -> bool {
+        let Segment { a, b } = self.segment;
+        let (axis, fixed, start, end) = match face {
+            WEST | EAST if a.x == b.x => (0, a.x, a.y, b.y),
+            SOUTH | NORTH if a.y == b.y => (1, a.y, a.x, b.x),
+            _ => return false,
+        };
+        let mut line = grid.origin[axis];
+        if face == EAST || face == NORTH {
+            line += grid.size[axis];
+        }
+        let along = 1 - axis;
+        i128::from(fixed) * grid.scale == line
+            && i128::from(start.min(end)) * grid.scale <= grid.origin[along]
+            && grid.origin[along] + grid.size[along] <= i128::from(start.max(end)) * grid.scale
+    }
+
     /// All terminal endpoints are grid vertices, so a positive-length face
     /// with its midpoint on this segment lies entirely on the contact.
     fn covers(&self, grid: &GridCell, a: Vertex, b: Vertex) -> bool {
-        let start = grid.local(self.segment.a);
-        let end = grid.local(self.segment.b);
+        let (start, end) = (grid.local(self.segment.a), grid.local(self.segment.b));
         for d in 0..2 {
             let mid = a[d] + b[d];
             if mid < 2 * start[d].min(end[d]) || mid > 2 * start[d].max(end[d]) {
@@ -325,10 +594,17 @@ impl EdgePort {
         if start[0] == end[0] {
             return a[0] == start[0] && b[0] == start[0];
         }
-        let slope = self.segment.slope();
+        // On the line of the contact: the cross product with its direction
+        // vanishes at both ends of the face.
+        let (dx, dy) = self.segment.direction();
+        let (start, dx, dy) = (
+            start.map(Rational::integer),
+            Rational::integer(dx),
+            Rational::integer(dy),
+        );
         [a, b]
             .iter()
-            .all(|p| p[1] - start[1] == slope * (p[0] - start[0]))
+            .all(|p| ((p[0] - start[0]) * dy - (p[1] - start[1]) * dx).num == 0)
     }
 }
 
@@ -339,8 +615,8 @@ fn edge_ports(conductor: &Conductor, boundaries: &[Segment]) -> Result<Vec<EdgeP
             continue;
         };
         let segment = Segment { a, b };
-        if !segment.supported() {
-            return Err(Error::NonManhattanTerminal(t));
+        if a == b {
+            return Err(Error::DegenerateTerminal(t));
         }
         let covered: i64 = boundaries.iter().map(|&s| segment.overlap(s)).sum();
         if covered != segment.overlap(segment) {
@@ -391,8 +667,15 @@ impl Whole {
     }
 }
 
+/// The conflict of terminals `a` and `b`. Once the exact geometry has
+/// overflowed the cells are arbitrary, so that is reported instead of a
+/// conflict their garbage may fake.
 fn conflict(a: usize, b: usize) -> Error {
-    Error::OverlappingTerminals(a.min(b), a.max(b))
+    if overflowed() {
+        Error::GeometryOverflow
+    } else {
+        Error::OverlappingTerminals(a.min(b), a.max(b))
+    }
 }
 
 impl Mesh {
@@ -497,8 +780,8 @@ impl Mesh {
                 let centre = centre();
                 let units = float(grid.scale);
                 self.unknown((
-                    (float(grid.origin[0] + anchor[0]) + centre[0]) / units,
-                    (float(grid.origin[1] + anchor[1]) + centre[1]) / units,
+                    ((Rational::integer(grid.origin[0]) + anchor[0]).to_f64() + centre[0]) / units,
+                    ((Rational::integer(grid.origin[1]) + anchor[1]).to_f64() + centre[1]) / units,
                 ))
             }
         })
@@ -515,21 +798,16 @@ impl Mesh {
         faces: &mut [Vec<Opening>; 4],
     ) -> Result<(), Error> {
         let [w, h] = grid.size;
-        let node = self.node(grid, [0, 0], port, || [float(w) / 2.0, float(h) / 2.0])?;
+        let anchor = [Rational::ZERO; 2];
+        let node = self.node(grid, anchor, port, || [float(w) / 2.0, float(h) / 2.0])?;
         if let Node::Unknown(k) = node {
             let (west, south) = (whole.sides[WEST], whole.sides[SOUTH]);
             let (xx, yy) = (west[0] * west[1], south[0] * south[1]);
             self.metric[k] = [xx + xx, 0.0, yy + yy];
         }
         for face in [WEST, SOUTH, EAST, NORTH] {
-            let (a, b) = match face {
-                WEST => ([0, h], [0, 0]),
-                SOUTH => ([0, 0], [w, 0]),
-                EAST => ([w, 0], [w, h]),
-                _ => ([w, h], [0, h]),
-            };
             let [length, depth] = whole.sides[face];
-            if let Some(p) = edges.iter().find(|p| p.covers(grid, a, b)) {
+            if let Some(p) = edges.iter().find(|p| p.covers_whole_face(grid, face)) {
                 let unit = match face {
                     WEST => [-1.0, 0.0],
                     EAST => [1.0, 0.0],
@@ -552,27 +830,30 @@ impl Mesh {
         &mut self,
         polygon: &[Vertex],
         grid: &GridCell,
-        centre: [f64; 2],
+        centroid: Centroid,
         port: Option<usize>,
         edges: &[EdgePort],
         faces: &mut [Vec<Opening>; 4],
     ) -> Result<(), Error> {
         let anchor = polygon[0];
-        let node = self.node(grid, anchor, port, || centre)?;
+        let node = self.node(grid, anchor, port, || {
+            [0, 1].map(|d| centroid.mean(polygon, |p| (p[d] - anchor[d]).to_f64()))
+        })?;
         let units = float(grid.scale);
         let mut a = *polygon.last().unwrap();
         for &b in polygon {
             if a != b {
-                let normal = [float(b[1] - a[1]) / units, float(a[0] - b[0]) / units];
+                let edge = displacement(a, b);
+                let normal = [edge[1].to_f64() / units, -edge[0].to_f64() / units];
                 let length = side_length(normal);
                 let unit = normal.map(|v| v / length);
-                let offset = [
-                    float(a[0] - anchor[0]) - centre[0],
-                    float(a[1] - anchor[1]) - centre[1],
-                ];
-                let depth = (offset[0] * unit[0] + offset[1] * unit[1]) / units;
+                // For a CCW convex cell each cross product is nonnegative and
+                // equals face length times the vertex's inward distance.
+                // Project exactly before averaging to retain thin dimensions.
+                let weight = centroid.mean(polygon, |p| cross(edge, displacement(a, p)).to_f64())
+                    / (units * units);
+                let depth = weight / length;
                 if let Node::Unknown(k) = node {
-                    let weight = length * depth;
                     self.metric[k][0] += weight * unit[0] * unit[0];
                     self.metric[k][1] += weight * unit[0] * unit[1];
                     self.metric[k][2] += weight * unit[1] * unit[1];
@@ -643,6 +924,7 @@ pub(super) fn build_mesh(
     boundaries: &[Segment],
     control: &MeshControl,
 ) -> Result<Mesh, Error> {
+    OVERFLOWED.with(|flag| flag.set(false));
     let [xs, ys] = grid_axes(conductor, control)?;
     let edges = edge_ports(conductor, boundaries)?;
     // A slab contains no input vertex. From bottom to top, alternate
@@ -655,9 +937,8 @@ pub(super) fn build_mesh(
                 .copied()
                 .filter(|s| s.a.x.min(s.b.x) <= x.lo && s.a.x.max(s.b.x) >= x.hi)
                 .collect();
-            cuts.sort_unstable_by_key(|s| {
-                2 * i128::from(s.a.y) + s.slope() * i128::from(x.lo + x.hi - 2 * s.a.x)
-            });
+            let middle = i128::from(x.lo + x.hi);
+            cuts.sort_unstable_by_key(|s| twice_midpoint_height(*s, middle));
             cuts
         })
         .collect();
@@ -725,12 +1006,19 @@ pub(super) fn build_mesh(
                         match clipped {
                             Some(band) if !band.fills(grid.size[1]) => {
                                 grid.polygon(band, &mut polygon, &mut scratch);
-                                if let Some(c) = centroid(&polygon) {
+                                if overflowed() {
+                                    return Err(Error::GeometryOverflow);
+                                }
+                                if let Some(c) = Centroid::of(&polygon) {
                                     mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?;
                                 }
                             }
                             _ => mesh.add_whole_cell(&grid, whole, port, &edges, &mut faces)?,
                         }
+                    }
+                    // An overflowed cell is arbitrary: stop before stitching it.
+                    if overflowed() {
+                        return Err(Error::GeometryOverflow);
                     }
                     mesh.stitch(&east, &faces[WEST], EAST)?;
                     mesh.stitch(&north[i], &faces[SOUTH], NORTH)?;
@@ -741,6 +1029,9 @@ pub(super) fn build_mesh(
                 }
             }
         }
+    }
+    if overflowed() {
+        return Err(Error::GeometryOverflow);
     }
     for (t, p) in conductor.terminals.iter().enumerate() {
         if matches!(p.shape, TerminalShape::Rect { .. }) && !touched[t] {

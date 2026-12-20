@@ -1,4 +1,5 @@
-//! Multi-terminal sheet resistance of one conductor layer with Manhattan and 45° edges.
+//! Multi-terminal sheet resistance of one conductor layer whose outline and
+//! slots are polygons with integer vertices and edges of any slope.
 //!
 //! # Physics
 //!
@@ -26,6 +27,13 @@
 //! has its potential at its area centroid. Separate pieces in the same
 //! grid cell remain separate unknowns.
 //!
+//! An edge of any slope meets the grid lines of its column at heights that
+//! are not integers. The assembly keeps every height and clipped vertex as
+//! an exact rational number, so a vertex resting on a cell face still has
+//! exactly zero opening, whatever the mesh or the slope. An edge whose
+//! fractions outgrow the 128-bit arithmetic is an [`Error::GeometryOverflow`],
+//! never a rounded geometry.
+//!
 //! The cell-centred finite-volume scheme (Patankar, *Numerical Heat Transfer
 //! and Fluid Flow*, Hemisphere 1980, chapter 3) joins two volumes across a
 //! shared opening of length `f`. With perpendicular centroid-to-face
@@ -40,8 +48,10 @@
 //! intersection at one potential. Insulated faces and point contacts carry
 //! zero flux. Rectangle ports sharing a positive-length metal face are
 //! rejected as [`Error::OverlappingTerminals`]. For an axis-aligned bar, full-width end contacts give exactly
-//! `R_sq * L / W`. Near oblique edges the centroid connections can be skew
-//! to the face normal, and the resistance is approximate under (1).
+//! `R_sq * L / W`. Where an edge is not a grid line the centroid connections
+//! are skew to the face normal and the resistance is approximate under (1);
+//! the error falls in proportion to the cell edge (see Convergence near
+//! oblique edges).
 //!
 //! # Solve
 //!
@@ -96,6 +106,8 @@
 //! |------|---------------|-----------|--------|
 //! | Bar | 100 by 5, full-width edge ends | any | `R_sq * 20` to 1e-9 |
 //! | 45° bar | L = 24√2, W = 6√2, full-width ends | 3, 1.5, 0.75, 0.375 | relative errors 7.03%, 3.72%, 1.92%, 0.97% |
+//! | 3:4 bar | L = 20, W = 5 along (4, 3), full-width ends | 3, 1.5, 0.75, 0.375, 0.1875 | relative errors 10.45%, 6.32%, 3.38%, 1.77%, 0.90% |
+//! | Taper | 24 long, 4 to 10 wide, sides at slope 1/8 | 2, 1, 0.5, 0.25 | 3.6700, 3.6748, 3.6782, 3.6804 squares |
 //! | Bend | legs 50 by 10, see the tests | 1, 0.5, 0.25 | 0.5749, 0.5651, 0.5612 squares |
 //! | Slotted strap | 40 by 10, two 20 by 1 slots | 1, tips 1/2, 1/4, 1/8 | 4.5455, 4.5332, 4.5281, 4.5261 squares |
 //!
@@ -103,6 +115,37 @@
 //! strap with through slots (5 squares), and its peak sheet current density
 //! sits in the cells touching the slot tips, 1.23 and 1.49 times the largest
 //! density elsewhere on the last two meshes.
+//!
+//! Straight, full-width contacts hold each end of the taper at one potential.
+//! Uniform bars of length 24 and widths 10 and 4 bound its resistance at
+//! 2.4 and 6 squares. The changes between successive meshes shrink from
+//! 0.0048 to 0.0035 to 0.0022 squares.
+//!
+//! # Convergence near oblique edges
+//!
+//! Along an oblique wall the centroid connections are skew to the openings.
+//! The affected layer of cells narrows with the cell edge. The rotated bars
+//! show first-order convergence from below to their known aspect ratios.
+//! Each mesh halving leaves 0.61, 0.54, 0.52 and 0.51 of the previous
+//! error on the 3:4 bar, and 0.53, 0.52 and 0.51 on the 45 degree bar.
+//!
+//! # Resolution
+//!
+//! Conjugate gradient stops at a relative residual taken against the
+//! terminal excitation, so a current smaller than about `tolerance` times
+//! that excitation is left in the residual. The needle one unit wide and `k`
+//! units long between `y = x` and `y = x - 1`, with unit end contacts, has a
+//! base mesh that conducts `1 / (k + 1/3)` siemens between its terminals at
+//! one ohm per square, against an excitation of norm 3: at
+//! `k = 512 000 000 000` the default solver stops after two iterations with
+//! the far end at 0 V and no coupling, where at `k = 200 000 000 000` it
+//! takes three and resolves it. Since a terminal no branch reaches has no
+//! finite resistance to any other, [`extract`] returns an [`Extraction`]
+//! only when the SPICE network joins every terminal, and
+//! [`Error::UncoupledTerminals`] otherwise. With `tolerance` 1e-13 the long
+//! needle extracts: one edge of 5.120000000003334e11 ohm, the `k + 1/3`
+//! squares of its base mesh. `cargo test --test resistance -- --nocapture`
+//! runs these cases.
 
 use std::fmt;
 
@@ -161,9 +204,11 @@ impl Terminal {
 pub struct Conductor {
     /// Sheet resistance in ohms per square.
     pub sheet_resistance: f64,
-    /// Closed axis-aligned or 45°-edged polygon of the conductor, either orientation.
+    /// Closed simple polygon of the conductor with integer vertices and
+    /// edges of any slope, either orientation.
     pub outline: Vec<Point>,
-    /// Polygons of the same allowed slopes strictly inside the outline, cut out of it.
+    /// Simple polygons strictly inside the outline, cut out of it, with
+    /// edges of any slope as for the outline.
     pub holes: Vec<Vec<Point>>,
     /// At least two, in the order the results are indexed by.
     pub terminals: Vec<Terminal>,
@@ -210,7 +255,9 @@ impl Default for MeshControl {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Solver {
     /// Conjugate gradient stop: relative residual norm, against the initial
-    /// residual.
+    /// residual. A current smaller than about this fraction of the
+    /// excitation is left in the residual, so a coupling that weak is an
+    /// [`Error::UncoupledTerminals`] until the tolerance is tightened.
     pub tolerance: f64,
     /// Iteration cap; `None` allows 100 plus twenty per unknown cell.
     pub max_iterations: Option<usize>,
@@ -244,11 +291,6 @@ pub enum Error {
         hole: Option<usize>,
         index: usize,
     },
-    /// Edge `index` of the outline, or of hole `hole`, has an unsupported slope.
-    NonManhattanEdge {
-        hole: Option<usize>,
-        index: usize,
-    },
     /// Two outline edges that are not neighbours meet; `first` and `second`
     /// are their indices.
     SelfIntersecting {
@@ -264,9 +306,8 @@ pub enum Error {
         index: usize,
     },
     TooFewTerminals(usize),
-    /// The edge of terminal `0` is not a horizontal, vertical or 45° segment of
-    /// positive length.
-    NonManhattanTerminal(usize),
+    /// The edge of terminal `0` has zero length.
+    DegenerateTerminal(usize),
     /// The edge of terminal `0` is not on the conductor boundary.
     TerminalOffBoundary(usize),
     /// The rectangle of terminal `0` contains no conducting cell.
@@ -282,6 +323,15 @@ pub enum Error {
     InvalidMesh,
     /// The refined mesh has `0` cells, above what this build assembles.
     MeshTooLarge(usize),
+    /// The exact geometry of an edge exceeded the `i128` rational
+    /// arithmetic of the assembly. The fractions of an edge grow with the
+    /// components of its reduced direction and the extent of the conductor:
+    /// a strip along (16000057, 32000003) extracts up to an extent of 4.8e8
+    /// units and overflows at 4.8e9 units on cells of 3e6 units, and of 258
+    /// random strips with coprime directions the only six to overflow all
+    /// had a component of 1e9 or more. The extraction is refused, not
+    /// rounded.
+    GeometryOverflow,
     /// Conjugate gradient used `iterations` for terminal `terminal` and
     /// stopped at relative residual `residual`.
     NoConvergence {
@@ -289,10 +339,14 @@ pub enum Error {
         iterations: usize,
         residual: f64,
     },
-    /// No conducting cell joins two groups of terminals, so the nodal
-    /// conductance matrix has no inverse on the terminals. Rectangle
-    /// terminals that touch are an [`Error::OverlappingTerminals`] instead,
-    /// reported before the solve.
+    /// No branch of the extracted network joins two groups of terminals, so
+    /// the nodal conductance matrix has no inverse on the terminals and no
+    /// pair across the groups has a finite effective resistance. Either no
+    /// conducting cell joins them, or the solve stopped before it resolved a
+    /// coupling far below the solver `tolerance` times the terminal
+    /// excitation, which a smaller `tolerance` resolves; see
+    /// [Resolution](#resolution). Rectangle terminals that touch are an
+    /// [`Error::OverlappingTerminals`] instead, reported before the solve.
     UncoupledTerminals,
     /// The raw Schur complement has `G[row][column] = value` positive,
     /// beyond the solver `tolerance`.
@@ -320,12 +374,6 @@ impl fmt::Display for Error {
                 hole.map(|h| format!("of hole {h}"))
                     .unwrap_or_else(|| "outline".into())
             ),
-            Self::NonManhattanEdge { hole, index } => write!(
-                f,
-                "edge {index} of the {} has an unsupported slope",
-                hole.map(|h| format!("hole {h}"))
-                    .unwrap_or_else(|| "outline".into())
-            ),
             Self::SelfIntersecting { first, second } => {
                 write!(f, "outline edges {first} and {second} cross or touch")
             }
@@ -337,11 +385,8 @@ impl fmt::Display for Error {
                 write!(f, "terminal {index} repeats an earlier name")
             }
             Self::TooFewTerminals(n) => write!(f, "{n} terminals, at least two are needed"),
-            Self::NonManhattanTerminal(i) => {
-                write!(
-                    f,
-                    "edge of terminal {i} must be horizontal, vertical or at 45 degrees"
-                )
+            Self::DegenerateTerminal(i) => {
+                write!(f, "edge of terminal {i} must have positive length")
             }
             Self::TerminalOffBoundary(i) => {
                 write!(f, "edge of terminal {i} is not on the conductor boundary")
@@ -366,6 +411,10 @@ impl fmt::Display for Error {
                     "the refined mesh has {cells} cells, above the limit of {MAX_CELLS}"
                 )
             }
+            Self::GeometryOverflow => write!(
+                f,
+                "the exact geometry of an oblique edge exceeds the 128-bit arithmetic"
+            ),
             Self::NoConvergence {
                 terminal,
                 iterations,
@@ -375,9 +424,11 @@ impl fmt::Display for Error {
                 "conjugate gradient stopped after {iterations} iterations for terminal \
                  `{terminal}` with relative residual {residual:e}"
             ),
-            Self::UncoupledTerminals => {
-                write!(f, "no conducting cell joins the terminals")
-            }
+            Self::UncoupledTerminals => write!(
+                f,
+                "no branch joins the terminals: no conducting cell does, or the solver \
+                 stopped before resolving their coupling"
+            ),
             Self::PassivityViolation {
                 row,
                 column,
@@ -447,9 +498,11 @@ pub struct Extraction {
     /// Effective resistance between each pair of terminals with the others
     /// floating, row-major, in ohms; the diagonal is zero.
     pub effective_resistance: Vec<f64>,
-    /// SPICE resistor network, one edge per positive branch conductance.
+    /// SPICE resistor network, one edge per positive branch conductance. It
+    /// joins every terminal.
     pub edges: Vec<ResistorEdge>,
     pub diagnostics: Diagnostics,
+    sheet_resistance: f64,
     mesh: Mesh,
     solver: Solver,
 }
@@ -457,6 +510,12 @@ pub struct Extraction {
 impl Extraction {
     pub fn terminal_count(&self) -> usize {
         self.terminals.len()
+    }
+
+    /// Sheet resistance of the conductor, in ohms per square, that every
+    /// conductance and resistance above is scaled to.
+    pub fn sheet_resistance(&self) -> f64 {
+        self.sheet_resistance
     }
 
     pub fn conductance_at(&self, row: usize, column: usize) -> f64 {
@@ -543,12 +602,6 @@ struct Segment {
 }
 
 impl Segment {
-    fn supported(self) -> bool {
-        let dx = self.a.x.abs_diff(self.b.x);
-        let dy = self.a.y.abs_diff(self.b.y);
-        self.a != self.b && (dx == 0 || dy == 0 || dx == dy)
-    }
-
     fn side(self, p: Point) -> i128 {
         i128::from(self.b.x - self.a.x) * i128::from(p.y - self.a.y)
             - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
@@ -578,9 +631,12 @@ impl Segment {
         (a.max(b).min(c.max(d)) - a.min(b).max(c.min(d))).max(0)
     }
 
-    /// Slope of a validated, nonvertical band boundary: -1, 0 or 1.
-    fn slope(self) -> i128 {
-        i128::from((self.b.y - self.a.y).signum() * (self.b.x - self.a.x).signum())
+    /// Integer direction `(dx, dy)` of a validated segment, never `(0, 0)`.
+    fn direction(self) -> (i128, i128) {
+        (
+            i128::from(self.b.x - self.a.x),
+            i128::from(self.b.y - self.a.y),
+        )
     }
 }
 
@@ -653,11 +709,7 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
         if a == b {
             return degenerate(index);
         }
-        let segment = Segment { a, b };
-        if !segment.supported() {
-            return Err(Error::NonManhattanEdge { hole, index });
-        }
-        segments.push(segment);
+        segments.push(Segment { a, b });
     }
     let count = segments.len();
     for first in 0..count {
@@ -958,13 +1010,32 @@ fn solve_interior(
     })
 }
 
+/// Whether the branches `edges` join every one of the `n_t` terminals, at
+/// least one, so that each pair has a finite effective resistance.
+fn joins_terminals(n_t: usize, edges: &[ResistorEdge]) -> bool {
+    let mut reached = vec![false; n_t];
+    let mut frontier = vec![0];
+    reached[0] = true;
+    while let Some(a) = frontier.pop() {
+        for edge in edges.iter().filter(|e| e.a == a || e.b == a) {
+            let other = if edge.a == a { edge.b } else { edge.a };
+            if !reached[other] {
+                reached[other] = true;
+                frontier.push(other);
+            }
+        }
+    }
+    reached.iter().all(|&r| r)
+}
+
 /// Extracts the terminal conductance matrix of `conductor`.
 ///
 /// # Errors
 ///
 /// Every geometric, mesh and solver fault is an [`Error`]; nothing is
 /// returned for a conductor that is not one connected region, a terminal off
-/// its boundary or a solve that does not converge.
+/// its boundary, a solve that does not converge or a network that leaves a
+/// terminal without a branch to any other.
 pub fn extract(
     conductor: &Conductor,
     mesh: &MeshControl,
@@ -1033,6 +1104,25 @@ pub fn extract(
         conductance[s * n_t + s] = -conductance[s * n_t..s * n_t + n_t].iter().sum::<f64>();
     }
 
+    let sheet_resistance = conductor.sheet_resistance;
+    let mut edges = Vec::new();
+    for a in 0..n_t {
+        for b in a + 1..n_t {
+            let g = -conductance[a * n_t + b] / sheet_resistance;
+            if g > 0.0 {
+                edges.push(ResistorEdge {
+                    a,
+                    b,
+                    conductance: g,
+                    resistance: 1.0 / g,
+                });
+            }
+        }
+    }
+    if !joins_terminals(n_t, &edges) {
+        return Err(Error::UncoupledTerminals);
+    }
+
     let mut effective_resistance = vec![0.0; n_t * n_t];
     let mut ground = conductance.clone();
     let shift = scale / n_t as f64;
@@ -1055,21 +1145,6 @@ pub fn extract(
                 inverse_y[i * n_t + i] + inverse_y[j * n_t + j] - 2.0 * inverse_y[i * n_t + j];
         }
     }
-    let sheet_resistance = conductor.sheet_resistance;
-    let mut edges = Vec::new();
-    for a in 0..n_t {
-        for b in a + 1..n_t {
-            let g = -conductance[a * n_t + b] / sheet_resistance;
-            if g > 0.0 {
-                edges.push(ResistorEdge {
-                    a,
-                    b,
-                    conductance: g,
-                    resistance: 1.0 / g,
-                });
-            }
-        }
-    }
     Ok(Extraction {
         terminals: conductor.terminals.iter().map(|t| t.name.clone()).collect(),
         conductance: conductance.iter().map(|y| y / sheet_resistance).collect(),
@@ -1087,6 +1162,7 @@ pub fn extract(
             passivity_correction: passivity_correction / sheet_resistance,
             row_sum_error: row_sum_error / sheet_resistance,
         },
+        sheet_resistance,
         mesh,
         solver: *solver,
     })

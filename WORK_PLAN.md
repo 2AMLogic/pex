@@ -7,13 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T18:43:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T15:13:21Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#8**: feat: add analytic RC benchmarks and matrix validators *(held: champion critical-file hold)*
-- **#9**: feat: add pex::stackup loader for TOML and JSON process stackups *(held: champion critical-file hold)*
+_None._
 
 ## Very Important
 
@@ -56,8 +55,8 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#8**: feat: add analytic RC benchmarks and matrix validators — closes #2 *(held: champion critical-file hold)*
-- **#9**: feat: add pex::stackup loader for TOML and JSON process stackups — closes #4 *(held: champion critical-file hold)*
+- **#8**: feat: add analytic RC benchmarks and matrix validators — closes #2
+- **#9**: feat: add pex::stackup loader for TOML and JSON process stackups — closes #4
 
 ## Proposed
 
@@ -78,7 +77,7 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
