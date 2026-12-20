@@ -5,7 +5,7 @@
 //! test cites and for the sheet current density, never for the ohms.
 
 use pex::resistance::{
-    extract, Conductor, Error, MeshControl, Point, RefineRegion, Solver, Terminal,
+    extract, Conductor, Error, Extraction, MeshControl, Point, RefineRegion, Solver, Terminal,
 };
 
 const R_SQ: f64 = 0.03;
@@ -1561,5 +1561,152 @@ fn stacked_slots_keep_the_manhattan_resistance() {
             (r - expected).abs() <= 1e-6 * expected,
             "{slots} slots: R = {r}, expected {expected}"
         );
+    }
+}
+
+/// A 45-degree needle one unit wide between the lines `y = x` and
+/// `y = x - 1`, with unit end contacts `a` at the origin and `b` at the far
+/// end. The base mesh is two triangles and a parallelogram `k - 1` units
+/// long in series; by the centroid distances of the scheme, `1 / 3` at each
+/// contact and `(k - 1) / 2 + 1 / 3` at each join, that network is
+/// `k + 1 / 3` squares. The value is a regression anchor for the base mesh,
+/// not an accuracy reference for the needle.
+fn needle(k: i64) -> Conductor {
+    let (a, b, c, d) = (
+        Point::new(0, 0),
+        Point::new(k, k),
+        Point::new(k + 1, k),
+        Point::new(1, 0),
+    );
+    Conductor {
+        sheet_resistance: 1.0,
+        outline: vec![a, b, c, d],
+        holes: Vec::new(),
+        terminals: vec![Terminal::edge("a", a, d), Terminal::edge("b", b, c)],
+    }
+}
+
+/// The needle too long for the default solver to resolve, see
+/// `needle_beyond_the_solver_resolution_is_an_error_not_an_empty_network`.
+const UNRESOLVED_NEEDLE: i64 = 512_000_000_000;
+
+/// Panics unless the two-terminal extraction `result` is one joined network:
+/// `R_ab` is finite and positive, `G_ab` is negative, and the one SPICE edge
+/// is `a` to `b` with conductance `-G_ab` and resistance `R_ab`.
+fn assert_joined_two_terminal_network(result: &Extraction) {
+    assert_eq!(result.terminal_count(), 2);
+    let r_ab = result.effective_resistance_at(0, 1);
+    assert!(r_ab.is_finite() && r_ab > 0.0, "R_ab = {r_ab}");
+    let g_ab = result.conductance_at(0, 1);
+    assert!(g_ab < 0.0, "G_ab = {g_ab} with R_ab = {r_ab}");
+    assert_eq!(result.edges.len(), 1, "edges: {:?}", result.edges);
+    let edge = result.edges[0];
+    assert_eq!((edge.a, edge.b), (0, 1));
+    assert!((edge.conductance + g_ab).abs() <= 1e-12 * edge.conductance);
+    assert!(
+        (edge.resistance - r_ab).abs() <= 1e-9 * r_ab,
+        "edge resistance {} vs R_ab {r_ab}",
+        edge.resistance
+    );
+}
+
+#[test]
+fn needle_beyond_the_solver_resolution_is_an_error_not_an_empty_network() {
+    // At this length the needle couples its terminals by 1.95e-12 S. The
+    // default solver stops conjugate gradient at a relative residual of 1e-12
+    // against an excitation of norm 3: on the base mesh that is after two
+    // iterations, with the far triangle still at 0.0 V and the whole
+    // 1.95e-12 A left in the residual. The raw matrix is then diagonal with
+    // equal entries, so its projection is zero and no edge is emitted.
+    // Before the network had to join the terminals, that returned Ok with
+    // conductance [-0.0, 0.0, 0.0, -0.0], no edge and R_ab = 1.98e28 ohm
+    // (rustc 1.100.0); on 1e9-unit cells, 1536 unknowns and 474 iterations,
+    // no edge and R_ab = 9.9e27 ohm. On 2.56e11-unit cells the same zero
+    // network happened to fail the shift's Cholesky factorisation instead.
+    for mesh in [base_mesh(), cells(1e9), cells(2.56e11)] {
+        assert!(
+            matches!(
+                extract(&needle(UNRESOLVED_NEEDLE), &mesh, &Solver::default()),
+                Err(Error::UncoupledTerminals)
+            ),
+            "{mesh:?}: a network that joins no terminal is not an extraction"
+        );
+    }
+}
+
+#[test]
+fn needle_resolves_under_a_tighter_solver_tolerance() {
+    // The same needle with `tolerance` 1e-13 takes three iterations on the
+    // base mesh and couples the terminals by -1.9531249999987287e-12 S
+    // through one edge of 5.120000000003334e11 ohm, the `k + 1 / 3` squares
+    // of the base mesh to 1.2e-16. A volt on `a` then drives
+    // [1.9531043449205754e-12, -1.953124999998729e-12] A into the terminals.
+    // On 1e10-unit cells, 156 unknowns and 105 iterations, it gives
+    // 5.12000000014588e11 ohm.
+    let solver = Solver {
+        tolerance: 1e-13,
+        ..Solver::default()
+    };
+    let expected = UNRESOLVED_NEEDLE as f64 + 1.0 / 3.0;
+    for mesh in [base_mesh(), cells(1e10)] {
+        let result = extract(&needle(UNRESOLVED_NEEDLE), &mesh, &solver).unwrap();
+        assert_joined_two_terminal_network(&result);
+        let r_ab = result.effective_resistance_at(0, 1);
+        assert!(
+            (r_ab - expected).abs() <= 1e-9 * expected,
+            "{mesh:?}: R_ab = {r_ab}, expected {expected}"
+        );
+    }
+    let result = extract(&needle(UNRESOLVED_NEEDLE), &base_mesh(), &solver).unwrap();
+    let field = result.field(&[1.0, 0.0]).unwrap();
+    let [i_a, i_b] = [field.terminal_current[0], field.terminal_current[1]];
+    assert!(i_a > 0.0 && i_b < 0.0, "terminal currents {i_a}, {i_b}");
+    // The current into `a` is `3 (1 - x)` with `x` within 6.6e-13 V of one,
+    // so the rounding of `x` alone is a relative 2^-53 / 6.5e-13 = 1.7e-4 of
+    // it (measured 1.1e-5).
+    assert!(
+        (i_a + i_b).abs() <= 1e-3 * i_a,
+        "terminal currents {i_a} and {i_b} do not sum to zero"
+    );
+}
+
+#[test]
+fn a_two_terminal_extraction_is_a_joined_network_or_an_error() {
+    // Invariant: whenever `extract` returns Ok for a two-terminal conductor,
+    // the off-diagonal conductance is nonzero, the SPICE network is nonempty
+    // and both agree with the finite `R_ab`. Everything else is an error.
+    // The needle extracts its `k + 1 / 3` squares (measured to 4e-16) up to
+    // 2e11 units long with the default solver and is an error beyond.
+    let straps = [
+        (plain_strap(), base_mesh()),
+        (bend(), cells(1.0)),
+        (slotted_strap(), slot_end_mesh(2)),
+    ];
+    for (conductor, mesh) in &straps {
+        let result = extract(conductor, mesh, &Solver::default()).unwrap();
+        assert_joined_two_terminal_network(&result);
+    }
+    for k in [
+        1,
+        1_000,
+        10_000_000,
+        100_000_000,
+        10_000_000_000,
+        200_000_000_000,
+        UNRESOLVED_NEEDLE,
+    ] {
+        match extract(&needle(k), &base_mesh(), &Solver::default()) {
+            Ok(result) => {
+                assert_joined_two_terminal_network(&result);
+                let r_ab = result.effective_resistance_at(0, 1);
+                let expected = k as f64 + 1.0 / 3.0;
+                assert!(
+                    (r_ab - expected).abs() <= 1e-9 * expected,
+                    "k = {k}: R_ab = {r_ab}"
+                );
+            }
+            Err(Error::UncoupledTerminals) => assert_eq!(k, UNRESOLVED_NEEDLE),
+            other => panic!("k = {k}: {other:?}"),
+        }
     }
 }
