@@ -304,6 +304,9 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
         product(self.num, other.den).cmp(&product(other.num, self.den))
     }
 }
@@ -332,17 +335,25 @@ struct GridCell {
     scale: i128,
 }
 
-/// Height of the nonvertical `s` at the abscissa `x / 2`. Two lines that do
-/// not cross inside a slab have the same order there as at its middle.
-fn height_at_half(s: Segment, x: i128) -> Rational {
+/// Height after a horizontal displacement of `run` from `y` along a
+/// nonvertical edge. Slopes 0 and ±1 stay integral in any grid scale.
+fn height(y: i128, run: i128, dx: i128, dy: i128) -> Rational {
+    if dy == 0 {
+        Rational::integer(y)
+    } else if dy == dx {
+        Rational::integer(y + run)
+    } else if dy == -dx {
+        Rational::integer(y - run)
+    } else {
+        Rational::new(total(product(y, dx), product(dy, run)), dx)
+    }
+}
+
+/// Twice the height of `s` at the slab midpoint `x / 2`. Doubling both
+/// coordinates keeps the sort key integral for slopes 0 and ±1.
+fn twice_midpoint_height(s: Segment, x: i128) -> Rational {
     let (dx, dy) = s.direction();
-    Rational::new(
-        total(
-            product(2 * i128::from(s.a.y), dx),
-            product(dy, x - 2 * i128::from(s.a.x)),
-        ),
-        product(2, dx),
-    )
+    height(2 * i128::from(s.a.y), x - 2 * i128::from(s.a.x), dx, dy)
 }
 
 /// Heights of the two boundaries of a band at the left and right column
@@ -408,8 +419,17 @@ impl GridCell {
     fn heights(&self, s: Segment) -> (Rational, Rational) {
         let [x, y] = self.local(s.a);
         let (dx, dy) = s.direction();
-        let at = |line| Rational::new(total(product(y, dx), product(dy, line - x)), dx);
-        (at(0), at(self.size[0]))
+        (height(y, -x, dx, dy), height(y, self.size[0] - x, dx, dy))
+    }
+
+    /// A straight boundary reaches its maximum at the right column edge
+    /// when it rises, and its minimum there when it falls.
+    fn extreme_height(&self, s: Segment, maximum: bool) -> Rational {
+        let [x, y] = self.local(s.a);
+        let (dx, dy) = s.direction();
+        let rises = (dx > 0) == (dy > 0);
+        let line = if rises == maximum { self.size[0] } else { 0 };
+        height(y, line - x, dx, dy)
     }
 
     /// Heights of `band` in this cell.
@@ -425,15 +445,9 @@ impl GridCell {
     /// at or below the row come first, those whose bottom is at or above it last.
     fn reachable<'a>(&self, bands: &'a [[Segment; 2]]) -> &'a [[Segment; 2]] {
         let h = self.size[1];
-        let first = bands.partition_point(|b| {
-            let (l, r) = self.heights(b[1]);
-            l.max(r) <= 0
-        });
+        let first = bands.partition_point(|b| self.extreme_height(b[1], true) <= 0);
         let bands = &bands[first..];
-        let end = bands.partition_point(|b| {
-            let (l, r) = self.heights(b[0]);
-            l.min(r) < h
-        });
+        let end = bands.partition_point(|b| self.extreme_height(b[0], false) < h);
         &bands[..end]
     }
 
@@ -548,6 +562,25 @@ struct EdgePort {
 }
 
 impl EdgePort {
+    /// A whole cell has only axis-aligned faces. Test the fixed coordinate
+    /// and the span directly in grid units.
+    fn covers_whole_face(&self, grid: &GridCell, face: usize) -> bool {
+        let Segment { a, b } = self.segment;
+        let (axis, fixed, start, end) = match face {
+            WEST | EAST if a.x == b.x => (0, a.x, a.y, b.y),
+            SOUTH | NORTH if a.y == b.y => (1, a.y, a.x, b.x),
+            _ => return false,
+        };
+        let mut line = grid.origin[axis];
+        if face == EAST || face == NORTH {
+            line += grid.size[axis];
+        }
+        let along = 1 - axis;
+        i128::from(fixed) * grid.scale == line
+            && i128::from(start.min(end)) * grid.scale <= grid.origin[along]
+            && grid.origin[along] + grid.size[along] <= i128::from(start.max(end)) * grid.scale
+    }
+
     /// All terminal endpoints are grid vertices, so a positive-length face
     /// with its midpoint on this segment lies entirely on the contact.
     fn covers(&self, grid: &GridCell, a: Vertex, b: Vertex) -> bool {
@@ -773,15 +806,8 @@ impl Mesh {
             self.metric[k] = [xx + xx, 0.0, yy + yy];
         }
         for face in [WEST, SOUTH, EAST, NORTH] {
-            let (a, b) = match face {
-                WEST => ([0, h], [0, 0]),
-                SOUTH => ([0, 0], [w, 0]),
-                EAST => ([w, 0], [w, h]),
-                _ => ([w, h], [0, h]),
-            };
-            let [a, b] = [a, b].map(|p| p.map(Rational::integer));
             let [length, depth] = whole.sides[face];
-            if let Some(p) = edges.iter().find(|p| p.covers(grid, a, b)) {
+            if let Some(p) = edges.iter().find(|p| p.covers_whole_face(grid, face)) {
                 let unit = match face {
                     WEST => [-1.0, 0.0],
                     EAST => [1.0, 0.0],
@@ -912,9 +938,7 @@ pub(super) fn build_mesh(
                 .filter(|s| s.a.x.min(s.b.x) <= x.lo && s.a.x.max(s.b.x) >= x.hi)
                 .collect();
             let middle = i128::from(x.lo + x.hi);
-            cuts.sort_unstable_by(|s, t| {
-                height_at_half(*s, middle).cmp(&height_at_half(*t, middle))
-            });
+            cuts.sort_unstable_by_key(|s| twice_midpoint_height(*s, middle));
             cuts
         })
         .collect();
