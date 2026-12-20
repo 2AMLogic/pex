@@ -2,6 +2,7 @@
 //! Seed crate skeleton; implementation follows the workspace plan.
 
 pub mod resistance;
+pub mod spice;
 pub mod stackup;
 
 #[cfg(test)]

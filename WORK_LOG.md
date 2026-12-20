@@ -6,6 +6,13 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-20
+
+- **PR #31**: feat: extract sheet resistance from polygons of any edge slope
+- **PR #34**: fix: reject resistance extractions with an unjoined SPICE network
+- **Issue #30** (closed): Extract sheet resistance from polygons with edges of any slope
+- **Issue #32** (closed): Two-terminal extraction can return a finite resistance with an empty SPICE network
+
 ### 2026-12-17
 
 - **PR #28**: perf: skip segment tests for hole pairs whose extents are disjoint

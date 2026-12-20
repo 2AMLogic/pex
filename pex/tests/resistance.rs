@@ -1,12 +1,18 @@
-//! Acceptance tests for `pex::resistance`.
+//! Acceptance tests for `pex::resistance`, and for the `pex::spice` writers
+//! that turn its result into a SPICE subcircuit and a JSON report.
 //!
 //! Every coordinate in this file is a micrometre. The extracted resistances
 //! depend only on coordinate ratios, so the unit matters for the geometry a
 //! test cites and for the sheet current density, never for the ohms.
 
+use std::fmt::Write as _;
+use std::fs;
+use std::process::Command;
+
 use pex::resistance::{
-    extract, Conductor, Error, MeshControl, Point, RefineRegion, Solver, Terminal,
+    extract, Conductor, Error, Extraction, MeshControl, Point, RefineRegion, Solver, Terminal,
 };
+use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError};
 
 const R_SQ: f64 = 0.03;
 
@@ -529,21 +535,7 @@ fn rejects_non_positive_sheet_resistance() {
 }
 
 #[test]
-fn rejects_non_manhattan_and_self_intersecting_outlines() {
-    let diagonal = conductor(
-        vec![
-            Point::new(0, 0),
-            Point::new(10, 0),
-            Point::new(10, 5),
-            Point::new(0, 10),
-        ],
-        plain_strap().terminals,
-    );
-    assert!(matches!(
-        extract(&diagonal, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanEdge { index: 2, .. })
-    ));
-
+fn rejects_self_intersecting_and_degenerate_outlines() {
     let ends = vec![
         edge_terminal("a", (0, 20), (0, 0)),
         edge_terminal("b", (20, 20), (20, 12)),
@@ -597,13 +589,68 @@ fn rejects_non_manhattan_and_self_intersecting_outlines() {
             Point::new(8, 20),
             Point::new(0, 20),
         ],
-        ends,
+        ends.clone(),
     );
     assert!(matches!(
         extract(&pinched, &base_mesh(), &Solver::default()),
         Err(Error::SelfIntersecting {
             first: 0,
             second: 3
+        })
+    ));
+
+    // A bow tie whose crossing edges have slope -1/2 and 1/2: they meet at
+    // (5, 2.5), inside both.
+    let bow_tie = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(0, 5),
+            Point::new(10, 5),
+        ],
+        ends.clone(),
+    );
+    assert!(matches!(
+        extract(&bow_tie, &base_mesh(), &Solver::default()),
+        Err(Error::SelfIntersecting {
+            first: 1,
+            second: 3
+        })
+    ));
+
+    // A zero-length edge.
+    let repeated = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(10, 0),
+            Point::new(4, 6),
+        ],
+        ends.clone(),
+    );
+    assert!(matches!(
+        extract(&repeated, &base_mesh(), &Solver::default()),
+        Err(Error::DegeneratePolygon {
+            hole: None,
+            index: 1
+        })
+    ));
+
+    // An edge of slope 1/2 folding back onto its predecessor.
+    let folded = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(10, 5),
+            Point::new(0, 0),
+            Point::new(10, 0),
+        ],
+        ends,
+    );
+    assert!(matches!(
+        extract(&folded, &base_mesh(), &Solver::default()),
+        Err(Error::DegeneratePolygon {
+            hole: None,
+            index: 1
         })
     ));
 }
@@ -634,11 +681,20 @@ fn rejects_bad_terminal_sets() {
         Err(Error::BlankTerminalName(0))
     ));
 
+    let mut zero_length = base.clone();
+    zero_length.terminals[0] = edge_terminal("a", (0, 5), (0, 5));
+    assert!(matches!(
+        extract(&zero_length, &base_mesh(), &Solver::default()),
+        Err(Error::DegenerateTerminal(0))
+    ));
+
+    // An edge terminal of any slope must lie on the boundary: this one
+    // leaves the corner at slope 2, into the strap.
     let mut diagonal_edge = base.clone();
     diagonal_edge.terminals[0] = edge_terminal("a", (0, 0), (1, 2));
     assert!(matches!(
         extract(&diagonal_edge, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanTerminal(0))
+        Err(Error::TerminalOffBoundary(0))
     ));
 
     // A terminal edge in the strap's interior carries no boundary cells.
@@ -730,17 +786,18 @@ fn rejects_geometry_and_mesh_faults() {
         Err(Error::HoleTouchesBoundary { hole: 0 })
     ));
 
-    // A non-manhattan hole.
+    // A hole with a zero-length edge.
     let mut skew = plain_strap();
     skew.holes = vec![vec![
         Point::new(10, 2),
+        Point::new(20, 2),
         Point::new(20, 2),
         Point::new(15, 8),
         Point::new(10, 8),
     ]];
     assert!(matches!(
         extract(&skew, &base_mesh(), &Solver::default()),
-        Err(Error::NonManhattanEdge {
+        Err(Error::DegeneratePolygon {
             hole: Some(0),
             index: 1
         })
@@ -940,6 +997,442 @@ fn rotated_strip_converges_to_physical_aspect_ratio() {
     }
 }
 
+/// A strip along `(run, rise)`: L = a·|(run, rise)| between its full-width
+/// ends and W = b·|(run, rise)|, so `a / b` squares. Its long edges have
+/// slope `rise / run` and its ends `-run / rise`.
+fn oblique_strip(run: i64, rise: i64, a: i64, b: i64) -> Conductor {
+    conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(a * run, a * rise),
+            Point::new(a * run - b * rise, a * rise + b * run),
+            Point::new(-b * rise, b * run),
+        ],
+        vec![
+            edge_terminal("a", (-b * rise, b * run), (0, 0)),
+            edge_terminal(
+                "b",
+                (a * run - b * rise, a * rise + b * run),
+                (a * run, a * rise),
+            ),
+        ],
+    )
+}
+
+/// A trace tapering linearly from 4 µm wide at `x = 0` to 10 µm at `x = 24`,
+/// each side at slope 1/8, with full-width end contacts.
+fn tapered_trace() -> Conductor {
+    conductor(
+        vec![
+            Point::new(0, -2),
+            Point::new(24, -5),
+            Point::new(24, 5),
+            Point::new(0, 2),
+        ],
+        vec![
+            edge_terminal("a", (0, 2), (0, -2)),
+            edge_terminal("b", (24, -5), (24, 5)),
+        ],
+    )
+}
+
+#[test]
+fn oblique_strip_converges_to_physical_aspect_ratio() {
+    // Slopes 3/4 and 4/3: neither a grid direction nor 45 degrees, L = 20 µm
+    // and W = 5 µm. The error is that of the two-point flux (1) in the
+    // cells cut by the oblique side walls, where the centroid connections
+    // are skew to the openings. That layer carries a share of the current
+    // path proportional to the cell edge, so each halving of the mesh takes
+    // the error down by at least a quarter (measured: to 0.61, 0.54, 0.52
+    // and 0.51 of it).
+    for (run, rise) in [(4, 3), (3, 4)] {
+        let bar = oblique_strip(run, rise, 4, 1);
+        let mut previous = f64::INFINITY;
+        for h in [3.0, 1.5, 0.75, 0.375, 0.1875] {
+            let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
+            let error = (r.effective_resistance_at(0, 1) / (4.0 * R_SQ) - 1.0).abs();
+            eprintln!("oblique strip slope {rise}/{run}, h={h} µm, relative error {error:.6e}");
+            assert!(
+                error < previous || error < 1e-10,
+                "h {h}: error {error} not below {previous}"
+            );
+            assert!(
+                error <= 0.75 * previous,
+                "h {h}: error {error} is more than three quarters of {previous}"
+            );
+            previous = error;
+        }
+        assert!(previous < 0.012, "finest mesh: error {previous}");
+    }
+}
+
+#[test]
+fn strips_of_many_slopes_converge_from_below() {
+    // Directions from near axial to steep, either way up, on meshes of
+    // W / 2 and W / 4 cells. Halving the mesh takes every error down by at
+    // least a quarter, and the coarse error stays within 12 % (measured:
+    // 1.3 % to 9.1 %, ratios 0.53 to 0.62).
+    let directions = [
+        (2, 1),
+        (1, 2),
+        (3, 1),
+        (1, 3),
+        (3, 2),
+        (2, 3),
+        (5, 1),
+        (1, 5),
+        (5, 2),
+        (2, 5),
+        (5, 4),
+        (4, 5),
+        (7, 3),
+        (3, 7),
+        (11, 2),
+        (2, 11),
+    ];
+    let mut worst = [0.0f64; 2];
+    for (run, rise) in directions {
+        for sign in [-1, 1] {
+            let rise = sign * rise;
+            let bar = oblique_strip(run, rise, 4, 1);
+            let width = ((run * run + rise * rise) as f64).sqrt();
+            let mut errors = [0.0f64; 2];
+            for (k, error) in errors.iter_mut().enumerate() {
+                let h = width / (2.0 * (k as f64 + 1.0));
+                let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
+                *error = 1.0 - r.effective_resistance_at(0, 1) / (4.0 * R_SQ);
+                assert!(*error > 0.0, "slope {rise}/{run}, h={h}: deficit {error}");
+            }
+            eprintln!(
+                "strip slope {rise}/{run}, W/2 and W/4 cells: relative errors {:.5}, {:.5}",
+                errors[0], errors[1]
+            );
+            assert!(
+                errors[1] <= 0.75 * errors[0],
+                "slope {rise}/{run}: {errors:?}"
+            );
+            worst[0] = worst[0].max(errors[0]);
+            worst[1] = worst[1].max(errors[1] / errors[0]);
+        }
+    }
+    eprintln!(
+        "worst coarse error {:.5}, worst ratio {:.4}",
+        worst[0], worst[1]
+    );
+    assert!(worst[0] < 0.12, "coarse error {}", worst[0]);
+}
+
+#[test]
+fn tapered_trace_is_bracketed_and_converges_under_refinement() {
+    // With straight, full-width contacts, adding metal lowers the resistance.
+    // The bars of widths 4 and 10 bound the taper on every mesh.
+    let [coarse, second, third, fine] = [2.0, 1.0, 0.5, 0.25].map(|h| {
+        let result = extract(&tapered_trace(), &cells(h), &Solver::default()).unwrap();
+        let r = result.effective_resistance_at(0, 1) / R_SQ;
+        eprintln!("tapered trace h={h} µm: {r:.6} squares");
+        assert!(2.4 < r && r < 6.0, "h={h}: {r} squares");
+        r
+    });
+    let changes = [
+        (second - coarse).abs(),
+        (third - second).abs(),
+        (fine - third).abs(),
+    ];
+    assert!(changes.windows(2).all(|d| d[1] < d[0]), "{changes:?}");
+    assert!(changes[2] < 0.001 * fine, "finest change: {changes:?}");
+}
+
+/// A triangle whose sides have slopes 1/6, -8/9 and 10/3, each one a
+/// full-edge terminal.
+fn oblique_triangle() -> Conductor {
+    conductor(
+        vec![Point::new(0, 0), Point::new(12, 2), Point::new(3, 10)],
+        vec![
+            edge_terminal("a", (0, 0), (12, 2)),
+            edge_terminal("b", (12, 2), (3, 10)),
+            edge_terminal("c", (3, 10), (0, 0)),
+        ],
+    )
+}
+
+#[test]
+fn three_terminal_oblique_polygon_is_reciprocal_passive_and_conserving() {
+    // Tolerances relative to the largest diagonal of the nodal conductance
+    // matrix: reciprocity and zero row sums to 1e-9, no positive branch
+    // conductance, as for the Manhattan plate.
+    for h in [f64::INFINITY, 0.5] {
+        let result = extract(&oblique_triangle(), &cells(h), &Solver::default()).unwrap();
+        let n = result.terminal_count();
+        let scale = (0..n)
+            .map(|i| result.conductance_at(i, i))
+            .fold(0.0, f64::max);
+        assert!(scale > 0.0);
+        eprintln!("triangle h={h}: {:?}", result.diagnostics);
+
+        for i in 0..n {
+            for j in 0..n {
+                let y_ij = result.conductance_at(i, j);
+                let y_ji = result.conductance_at(j, i);
+                assert!(
+                    (y_ij - y_ji).abs() <= 1e-9 * scale,
+                    "G[{i}][{j}] = {y_ij}, G[{j}][{i}] = {y_ji}"
+                );
+                if i != j {
+                    assert!(
+                        y_ij <= 0.0,
+                        "G[{i}][{j}] = {y_ij} is a positive branch conductance"
+                    );
+                } else {
+                    assert!(y_ij >= 0.0, "G[{i}][{i}] = {y_ij}");
+                }
+            }
+            let row_sum: f64 = (0..n).map(|j| result.conductance_at(i, j)).sum();
+            assert!(row_sum.abs() <= 1e-9 * scale, "row {i} sums to {row_sum}");
+        }
+        assert!(result.diagnostics.symmetry_error <= 1e-9 * scale);
+        assert!(result.diagnostics.passivity_correction <= 1e-9 * scale);
+
+        // Every pair is joined through the metal, so the SPICE network is
+        // the complete triangle on the terminals.
+        assert_eq!(result.edges.len(), 3);
+        for edge in &result.edges {
+            assert!(edge.conductance > 0.0, "{edge:?}");
+        }
+
+        // Effective resistances are a metric on the terminals.
+        for i in 0..n {
+            assert_eq!(result.effective_resistance_at(i, i), 0.0);
+            for j in i + 1..n {
+                let r_ij = result.effective_resistance_at(i, j);
+                assert!(r_ij > 0.0, "R[{i}][{j}] = {r_ij}");
+                for k in 0..n {
+                    let (r_ik, r_jk) = (
+                        result.effective_resistance_at(i, k),
+                        result.effective_resistance_at(j, k),
+                    );
+                    assert!(
+                        r_ik <= r_ij + r_jk + 1e-9 * r_ij,
+                        "{r_ik} > {r_ij} + {r_jk}"
+                    );
+                }
+            }
+        }
+
+        // The matrix is the response of the solved field: with `a` at 1 V
+        // and the others at 0 V, the current into each terminal is its
+        // row of column `a`, so `b` and `c` draw the same current when
+        // `a` is driven as `a` draws when each of them is.
+        let driven = |driven: usize| {
+            let mut voltages = vec![0.0; n];
+            voltages[driven] = 1.0;
+            let field = result.field(&voltages).unwrap();
+            field.terminal_current.clone()
+        };
+        let currents = (0..n).map(driven).collect::<Vec<_>>();
+        for (i, row) in currents.iter().enumerate() {
+            for (j, current) in row.iter().enumerate() {
+                let want = result.conductance_at(j, i);
+                assert!(
+                    (current - want).abs() <= 1e-9 * scale,
+                    "driving {i}: terminal {j} draws {current}, G[{j}][{i}] = {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oblique_end_contact_uses_its_physical_length_and_normal_distance() {
+    // One triangle with centroid (8/3, 2). The horizontal contact has
+    // length/depth = 8/2, the hypotenuse, of slope -3/4, has 10/(8/5); the
+    // two meet only through the one node, in series.
+    let p = Point::new;
+    let mut triangle = conductor(
+        vec![p(0, 0), p(8, 0), p(0, 6)],
+        vec![
+            Terminal::edge("a", p(0, 0), p(8, 0)),
+            Terminal::edge("b", p(0, 6), p(8, 0)),
+        ],
+    );
+    let r = extract(&triangle, &base_mesh(), &Solver::default()).unwrap();
+    assert_eq!(r.diagnostics.unknowns, 1);
+    let (x, y) = r.cell_centre(0);
+    assert!(
+        (x - 8.0 / 3.0).abs() < 1e-12 && y == 2.0,
+        "centre ({x}, {y})"
+    );
+    let series = 1.0 / (8.0 / 2.0) + 1.0 / (10.0 / (8.0 / 5.0));
+    assert!((r.effective_resistance_at(0, 1) / R_SQ - series).abs() < 1e-12);
+
+    // A contact along part of the hypotenuse lies on the boundary.
+    triangle.terminals[1] = Terminal::edge("b", p(4, 3), p(8, 0));
+    assert!(extract(&triangle, &cells(1.0), &Solver::default()).is_ok());
+
+    // A general-slope contact is still checked against the boundary: this
+    // one has slope -1/2 and leaves the hypotenuse.
+    triangle.terminals[1] = Terminal::edge("b", p(2, 4), p(4, 3));
+    assert!(matches!(
+        extract(&triangle, &cells(1.0), &Solver::default()),
+        Err(Error::TerminalOffBoundary(1))
+    ));
+}
+
+#[test]
+fn thin_oblique_contacts_give_the_same_response_after_reflection() {
+    // The two long edges are separated by 1 / |AB|. In Cartesian coordinates
+    // the normal projection of the centroid loses this separation to rounding.
+    let responses = [1_i64, -1].map(|sign| {
+        let p = |x, y| Point::new(x, sign * y);
+        let a = p(0, 0);
+        let b = p(60_000_000, 59_999_999);
+        let c = p(60_000_001, 60_000_000);
+        let d = p(1, 1);
+        let mut plate = conductor(
+            vec![a, b, c, d],
+            vec![Terminal::edge("ab", a, b), Terminal::edge("dc", d, c)],
+        );
+        plate.sheet_resistance = 1.0;
+        let result = extract(&plate, &base_mesh(), &Solver::default()).unwrap();
+        let resistance = result.effective_resistance_at(0, 1);
+        assert!(resistance.is_finite() && resistance > 0.0, "{resistance}");
+        resistance
+    });
+    let [r, reflected] = responses;
+    eprintln!("thin oblique strip: {r:.12e} ohm, reflected {reflected:.12e} ohm");
+    assert!((r - reflected).abs() <= 1e-12 * r, "{responses:?}");
+}
+
+#[test]
+fn oblique_slots_are_insulated() {
+    // A slot whose walls have slope 3/4 runs from the left contact to the
+    // right one between the rails of a 16 µm plate: (4, 1), (12, 7), (9, 11),
+    // (1, 5), its short ends perpendicular to the walls. Inside it
+    //
+    //     -17 <= 3x - 4y <= 8   and   19 <= 4x + 3y <= 69.
+    //
+    // Nothing can pass from the top rail to the bottom rail except through
+    // the rectangle contacts, so with the top edge driven the bottom edge
+    // terminal draws exactly no current.
+    let mut plate = conductor(
+        rect(0, 0, 16, 16),
+        vec![
+            edge_terminal("top", (4, 16), (12, 16)),
+            edge_terminal("bottom", (4, 0), (12, 0)),
+            Terminal::rect("left", Point::new(0, 0), Point::new(4, 16)),
+            Terminal::rect("right", Point::new(12, 0), Point::new(16, 16)),
+        ],
+    );
+    plate.holes.push(vec![
+        Point::new(4, 1),
+        Point::new(12, 7),
+        Point::new(9, 11),
+        Point::new(1, 5),
+    ]);
+    let inside = |x: f64, y: f64| {
+        let (wall, end) = (3.0 * x - 4.0 * y, 4.0 * x + 3.0 * y);
+        wall > -17.0 + 1e-9 && wall < 8.0 - 1e-9 && end > 19.0 + 1e-9 && end < 69.0 - 1e-9
+    };
+    for h in [f64::INFINITY, 1.7, 0.75] {
+        let r = extract(&plate, &cells(h), &Solver::default()).unwrap();
+        let scale = (0..4).map(|i| r.conductance_at(i, i)).fold(0.0, f64::max);
+        assert!(r.diagnostics.symmetry_error < scale * 1e-9);
+        let field = r.field(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(field.terminal_current[1], 0.0);
+        assert!(field.terminal_current[2] < 0.0 && field.terminal_current[3] < 0.0);
+        assert!(field.terminal_current.iter().sum::<f64>().abs() < scale * 1e-9);
+        // The nodal matrix has no top-to-bottom branch either.
+        assert_eq!(r.conductance_at(0, 1), 0.0);
+        assert!(r.edges.iter().all(|e| e.a != 0 || e.b != 1));
+
+        // No control volume lies in the slot, and both rails carry cells.
+        let (mut below, mut above) = (0usize, 0usize);
+        for k in 0..r.diagnostics.unknowns {
+            let (x, y) = r.cell_centre(k);
+            assert!(
+                (4.0..12.0).contains(&x),
+                "cell centre ({x}, {y}) in a contact"
+            );
+            assert!(!inside(x, y), "cell centre ({x}, {y}) inside the slot");
+            below += usize::from(3.0 * x - 4.0 * y > 8.0);
+            above += usize::from(3.0 * x - 4.0 * y < -17.0);
+        }
+        eprintln!("separating slot h={h}: {below} cells below the slot, {above} above");
+        assert!(
+            below > 0 && above > 0,
+            "h {h}: {below} below, {above} above"
+        );
+    }
+
+    // An enclosed slot of general slope keeps its shape and its cells out
+    // of the mesh: a 40 µm by 10 µm strap with the slot (10, 2), (20, 2),
+    // (15, 8), (10, 8), whose right wall has slope -6/5. Removing metal
+    // can only raise the resistance above the plain strap's 4 squares.
+    let mut strap = plain_strap();
+    strap.holes.push(vec![
+        Point::new(10, 2),
+        Point::new(20, 2),
+        Point::new(15, 8),
+        Point::new(10, 8),
+    ]);
+    for h in [f64::INFINITY, 1.0, 0.5] {
+        let r = extract(&strap, &cells(h), &Solver::default()).unwrap();
+        let r_ab = r.effective_resistance_at(0, 1);
+        eprintln!("enclosed slot h={h}: R_ab = {} squares", r_ab / R_SQ);
+        assert!(
+            r_ab > 4.0 * R_SQ,
+            "h {h}: R_ab = {r_ab}, not above the plain strap"
+        );
+        for k in 0..r.diagnostics.unknowns {
+            let (x, y) = r.cell_centre(k);
+            assert!(
+                !(x > 10.0 + 1e-9
+                    && 6.0 * x + 5.0 * y < 130.0 - 1e-9
+                    && y > 2.0 + 1e-9
+                    && y < 8.0 - 1e-9),
+                "h {h}: cell centre ({x}, {y}) inside the slot"
+            );
+        }
+    }
+}
+
+#[test]
+fn reports_an_overflow_of_the_exact_geometry_instead_of_rounding() {
+    // A strip 4 units long and 2 wide along (16000057, 32000003), whose
+    // reduced direction components are both above 1.6e7. Magnified 30 times
+    // it extends over 4.8e9 units, where its fractions on cells of 3e6 units
+    // exceed the 128-bit exact arithmetic: the extraction is refused, not
+    // rounded. On cells of 3e7 units it extracts, as does the strip itself
+    // on cells of 1.5e6 units, to 2 squares (measured 1.9965 and 1.9947).
+    let p = Point::new;
+    let strip = |m: i64| Conductor {
+        sheet_resistance: R_SQ,
+        outline: vec![
+            p(0, 0),
+            p(m * 64000228, m * 128000012),
+            p(m * 222, m * 160000126),
+            p(m * -64000006, m * 32000114),
+        ],
+        holes: Vec::new(),
+        terminals: vec![
+            edge_terminal("a", (m * -64000006, m * 32000114), (0, 0)),
+            edge_terminal("b", (m * 222, m * 160000126), (m * 64000228, m * 128000012)),
+        ],
+    };
+    assert!(matches!(
+        extract(&strip(30), &cells(3e6), &Solver::default()),
+        Err(Error::GeometryOverflow)
+    ));
+    for (m, cell) in [(1, 1.5e6), (30, 3e7)] {
+        let r = extract(&strip(m), &cells(cell), &Solver::default()).unwrap();
+        let squares = r.effective_resistance_at(0, 1) / R_SQ;
+        eprintln!("oblique strip x{m}, cells of {cell} units: R_ab = {squares} squares");
+        assert!(
+            (squares - 2.0).abs() < 0.005 * 2.0,
+            "m {m}: {squares} squares"
+        );
+    }
+}
+
 #[test]
 fn diagonal_slot_separates_patches_and_preserves_raw_terminal_response() {
     // Two grounded rectangle contacts cover the bridges around the slot
@@ -1074,5 +1567,1162 @@ fn stacked_slots_keep_the_manhattan_resistance() {
             (r - expected).abs() <= 1e-6 * expected,
             "{slots} slots: R = {r}, expected {expected}"
         );
+    }
+}
+
+/// A 45-degree needle one unit wide between the lines `y = x` and
+/// `y = x - 1`, with unit end contacts `a` at the origin and `b` at the far
+/// end. The base mesh is two triangles and a parallelogram `k - 1` units
+/// long in series; by the centroid distances of the scheme, `1 / 3` at each
+/// contact and `(k - 1) / 2 + 1 / 3` at each join, that network is
+/// `k + 1 / 3` squares. The value is a regression anchor for the base mesh,
+/// not an accuracy reference for the needle.
+fn needle(k: i64) -> Conductor {
+    let (a, b, c, d) = (
+        Point::new(0, 0),
+        Point::new(k, k),
+        Point::new(k + 1, k),
+        Point::new(1, 0),
+    );
+    Conductor {
+        sheet_resistance: 1.0,
+        outline: vec![a, b, c, d],
+        holes: Vec::new(),
+        terminals: vec![Terminal::edge("a", a, d), Terminal::edge("b", b, c)],
+    }
+}
+
+/// The needle too long for the default solver to resolve, see
+/// `needle_beyond_the_solver_resolution_is_an_error_not_an_empty_network`.
+const UNRESOLVED_NEEDLE: i64 = 512_000_000_000;
+
+/// Panics unless the two-terminal extraction `result` is one joined network:
+/// `R_ab` is finite and positive, `G_ab` is negative, and the one SPICE edge
+/// is `a` to `b` with conductance `-G_ab` and resistance `R_ab`.
+fn assert_joined_two_terminal_network(result: &Extraction) {
+    assert_eq!(result.terminal_count(), 2);
+    let r_ab = result.effective_resistance_at(0, 1);
+    assert!(r_ab.is_finite() && r_ab > 0.0, "R_ab = {r_ab}");
+    let g_ab = result.conductance_at(0, 1);
+    assert!(g_ab < 0.0, "G_ab = {g_ab} with R_ab = {r_ab}");
+    assert_eq!(result.edges.len(), 1, "edges: {:?}", result.edges);
+    let edge = result.edges[0];
+    assert_eq!((edge.a, edge.b), (0, 1));
+    assert!((edge.conductance + g_ab).abs() <= 1e-12 * edge.conductance);
+    assert!(
+        (edge.resistance - r_ab).abs() <= 1e-9 * r_ab,
+        "edge resistance {} vs R_ab {r_ab}",
+        edge.resistance
+    );
+}
+
+#[test]
+fn needle_beyond_the_solver_resolution_is_an_error_not_an_empty_network() {
+    // At this length the needle couples its terminals by 1.95e-12 S. The
+    // default solver stops conjugate gradient at a relative residual of 1e-12
+    // against an excitation of norm 3: on the base mesh that is after two
+    // iterations, with the far triangle still at 0.0 V and the whole
+    // 1.95e-12 A left in the residual. The raw matrix is then diagonal with
+    // equal entries, so its projection is zero and no edge is emitted.
+    // Before the network had to join the terminals, that returned Ok with
+    // conductance [-0.0, 0.0, 0.0, -0.0], no edge and R_ab = 1.98e28 ohm
+    // (rustc 1.100.0); on 1e9-unit cells, 1536 unknowns and 474 iterations,
+    // no edge and R_ab = 9.9e27 ohm. On 2.56e11-unit cells the same zero
+    // network happened to fail the shift's Cholesky factorisation instead.
+    for mesh in [base_mesh(), cells(1e9), cells(2.56e11)] {
+        assert!(
+            matches!(
+                extract(&needle(UNRESOLVED_NEEDLE), &mesh, &Solver::default()),
+                Err(Error::UncoupledTerminals)
+            ),
+            "{mesh:?}: a network that joins no terminal is not an extraction"
+        );
+    }
+}
+
+#[test]
+fn needle_resolves_under_a_tighter_solver_tolerance() {
+    // The same needle with `tolerance` 1e-13 takes three iterations on the
+    // base mesh and couples the terminals by -1.9531249999987287e-12 S
+    // through one edge of 5.120000000003334e11 ohm, the `k + 1 / 3` squares
+    // of the base mesh to 1.2e-16. A volt on `a` then drives
+    // [1.9531043449205754e-12, -1.953124999998729e-12] A into the terminals.
+    // On 1e10-unit cells, 156 unknowns and 105 iterations, it gives
+    // 5.12000000014588e11 ohm.
+    let solver = Solver {
+        tolerance: 1e-13,
+        ..Solver::default()
+    };
+    let expected = UNRESOLVED_NEEDLE as f64 + 1.0 / 3.0;
+    for mesh in [base_mesh(), cells(1e10)] {
+        let result = extract(&needle(UNRESOLVED_NEEDLE), &mesh, &solver).unwrap();
+        assert_joined_two_terminal_network(&result);
+        let r_ab = result.effective_resistance_at(0, 1);
+        assert!(
+            (r_ab - expected).abs() <= 1e-9 * expected,
+            "{mesh:?}: R_ab = {r_ab}, expected {expected}"
+        );
+    }
+    let result = extract(&needle(UNRESOLVED_NEEDLE), &base_mesh(), &solver).unwrap();
+    let field = result.field(&[1.0, 0.0]).unwrap();
+    let [i_a, i_b] = [field.terminal_current[0], field.terminal_current[1]];
+    assert!(i_a > 0.0 && i_b < 0.0, "terminal currents {i_a}, {i_b}");
+    // The current into `a` is `3 (1 - x)` with `x` within 6.6e-13 V of one,
+    // so the rounding of `x` alone is a relative 2^-53 / 6.5e-13 = 1.7e-4 of
+    // it (measured 1.1e-5).
+    assert!(
+        (i_a + i_b).abs() <= 1e-3 * i_a,
+        "terminal currents {i_a} and {i_b} do not sum to zero"
+    );
+}
+
+#[test]
+fn a_two_terminal_extraction_is_a_joined_network_or_an_error() {
+    // Invariant: whenever `extract` returns Ok for a two-terminal conductor,
+    // the off-diagonal conductance is nonzero, the SPICE network is nonempty
+    // and both agree with the finite `R_ab`. Everything else is an error.
+    // The needle extracts its `k + 1 / 3` squares (measured to 4e-16) up to
+    // 2e11 units long with the default solver and is an error beyond.
+    let straps = [
+        (plain_strap(), base_mesh()),
+        (bend(), cells(1.0)),
+        (slotted_strap(), slot_end_mesh(2)),
+    ];
+    for (conductor, mesh) in &straps {
+        let result = extract(conductor, mesh, &Solver::default()).unwrap();
+        assert_joined_two_terminal_network(&result);
+    }
+    for k in [
+        1,
+        1_000,
+        10_000_000,
+        100_000_000,
+        10_000_000_000,
+        200_000_000_000,
+        UNRESOLVED_NEEDLE,
+    ] {
+        match extract(&needle(k), &base_mesh(), &Solver::default()) {
+            Ok(result) => {
+                assert_joined_two_terminal_network(&result);
+                let r_ab = result.effective_resistance_at(0, 1);
+                let expected = k as f64 + 1.0 / 3.0;
+                assert!(
+                    (r_ab - expected).abs() <= 1e-9 * expected,
+                    "k = {k}: R_ab = {r_ab}"
+                );
+            }
+            Err(Error::UncoupledTerminals) => assert_eq!(k, UNRESOLVED_NEEDLE),
+            other => panic!("k = {k}: {other:?}"),
+        }
+    }
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// The three-terminal plate with its terminals renamed `names`, in order.
+fn plate_named(names: &[&str]) -> Extraction {
+    let mut plate = three_terminal_plate();
+    for (terminal, name) in plate.terminals.iter_mut().zip(names) {
+        terminal.name = (*name).to_string();
+    }
+    extract(&plate, &cells(1.0), &Solver::default()).unwrap()
+}
+
+/// A number as the writers print it: the shortest decimal that reads back as
+/// the same binary64, plain from `1e-4` up to `1e16` in magnitude and in
+/// scientific notation outside.
+fn spice_number(value: f64) -> String {
+    let magnitude = value.abs();
+    if magnitude != 0.0 && !(1e-4..1e16).contains(&magnitude) {
+        format!("{value:e}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// The cards of a written subcircuit, read back.
+struct Subckt {
+    name: String,
+    ports: Vec<String>,
+    /// Name of each resistor card, its two nodes and its resistance in ohms.
+    resistors: Vec<(String, String, String, f64)>,
+}
+
+/// Reads back the cards of a written subcircuit. Every line must be a header
+/// comment or, between the `.subckt` and `.ends` cards, one resistor card.
+fn parse_subckt(text: &str) -> Subckt {
+    let mut name = None;
+    let mut ports: Vec<String> = Vec::new();
+    let mut resistors = Vec::new();
+    let mut ended = false;
+    for line in text.lines() {
+        assert!(!line.contains('\r') && !line.is_empty(), "{line:?}");
+        if line.starts_with('*') {
+            continue;
+        }
+        assert!(!ended, "card after .ends: {line}");
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens.as_slice() {
+            [card, rest @ ..] if card.eq_ignore_ascii_case(".subckt") => {
+                assert!(name.is_none() && ports.is_empty(), "two .subckt cards");
+                assert!(
+                    rest.len() >= 3,
+                    "a subcircuit needs a name and two ports: {line}"
+                );
+                name = Some(rest[0].to_string());
+                ports = strings(&rest[1..]);
+            }
+            [card, subckt] if card.eq_ignore_ascii_case(".ends") => {
+                assert_eq!(
+                    Some(*subckt),
+                    name.as_deref(),
+                    ".ends does not match .subckt"
+                );
+                ended = true;
+            }
+            [card, a, b, value] if card.starts_with(['r', 'R']) => {
+                resistors.push((
+                    card.to_string(),
+                    a.to_string(),
+                    b.to_string(),
+                    value.parse::<f64>().unwrap(),
+                ));
+            }
+            _ => panic!("unexpected card: {line}"),
+        }
+    }
+    assert!(ended, "no .ends card");
+    Subckt {
+        name: name.expect("no .subckt card"),
+        ports,
+        resistors,
+    }
+}
+
+/// The nodal conductance matrix of the resistor cards of `subckt`, row-major
+/// in the order of its ports: each card adds its conductance to the two
+/// diagonal entries and subtracts it from the two off-diagonal ones.
+fn nodal_conductance(subckt: &Subckt) -> Vec<f64> {
+    let n = subckt.ports.len();
+    let mut conductance = vec![0.0; n * n];
+    for (_, a, b, resistance) in &subckt.resistors {
+        let a = subckt.ports.iter().position(|p| p == a).unwrap();
+        let b = subckt.ports.iter().position(|p| p == b).unwrap();
+        let g = 1.0 / resistance;
+        conductance[a * n + a] += g;
+        conductance[b * n + b] += g;
+        conductance[a * n + b] -= g;
+        conductance[b * n + a] -= g;
+    }
+    conductance
+}
+
+/// Writes `result` as the subcircuit `name`, reads the cards back and checks
+/// that they are the SPICE network of the extraction: one `R` card per edge,
+/// in edge order, between the right ports, with a resistance that reads back
+/// bit for bit, and that the nodal conductance matrix rebuilt from the cards
+/// is the extracted one, entry by entry: exactly zero where the extraction is
+/// zero, otherwise within 1e-12 relative.
+fn assert_round_trip(label: &str, result: &Extraction, name: &str) -> Subckt {
+    let text = write_subckt(result, name).unwrap();
+    let subckt = parse_subckt(&text);
+    let n = result.terminal_count();
+    assert_eq!(subckt.name, name, "{label}");
+    assert_eq!(subckt.ports.len(), n, "{label}");
+    assert_eq!(
+        subckt.resistors.len(),
+        result.edges.len(),
+        "{label}: {text}"
+    );
+    for (k, (card, edge)) in subckt.resistors.iter().zip(&result.edges).enumerate() {
+        assert_eq!(card.0, format!("R{}", k + 1), "{label}");
+        assert_eq!(card.1, subckt.ports[edge.a], "{label}: {card:?}");
+        assert_eq!(card.2, subckt.ports[edge.b], "{label}: {card:?}");
+        assert_eq!(
+            card.3.to_bits(),
+            edge.resistance.to_bits(),
+            "{label}: {card:?} against {edge:?}"
+        );
+    }
+    let rebuilt = nodal_conductance(&subckt);
+    for i in 0..n {
+        for j in 0..n {
+            let got = rebuilt[i * n + j];
+            let want = result.conductance_at(i, j);
+            if want == 0.0 {
+                assert_eq!(got, 0.0, "{label}: G[{i}][{j}]");
+            } else {
+                assert!(
+                    (got - want).abs() <= 1e-12 * want.abs(),
+                    "{label}: G[{i}][{j}] = {got}, extracted {want}"
+                );
+            }
+        }
+    }
+    subckt
+}
+
+#[test]
+fn spice_and_json_outputs_are_deterministic() {
+    // Two independent extractions of one conductor are equal inputs: the
+    // subcircuit and the report written from each must be the same bytes.
+    let first = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    let second = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    assert_eq!(
+        write_subckt(&first, "plate").unwrap(),
+        write_subckt(&second, "plate").unwrap()
+    );
+    assert_eq!(
+        write_report(&first, "plate").unwrap(),
+        write_report(&second, "plate").unwrap()
+    );
+}
+
+#[test]
+fn written_subckt_is_the_spice_network_of_the_extraction() {
+    let bar = conductor(
+        rect(0, 0, 100, 5),
+        vec![
+            edge_terminal("a", (0, 0), (0, 5)),
+            edge_terminal("b", (100, 5), (100, 0)),
+        ],
+    );
+    // Sheet resistances that put the strap's 4 squares below 1e-4 ohm and
+    // at 1e18 ohm, where the writers use scientific notation.
+    let fine = Conductor {
+        sheet_resistance: 1e-9,
+        ..plain_strap()
+    };
+    let huge = Conductor {
+        sheet_resistance: 1e18,
+        ..plain_strap()
+    };
+    // The needle that resolves at `tolerance` 1e-13 has one edge of
+    // 5.120000000003334e11 ohm, the longest plain number these cases write.
+    let needle_solver = Solver {
+        tolerance: 1e-13,
+        ..Solver::default()
+    };
+    let cases: [(&str, Conductor, MeshControl, Solver); 7] = [
+        ("bar", bar, cells(5.0), Solver::default()),
+        ("bend", bend(), cells(1.0), Solver::default()),
+        (
+            "slotted strap",
+            slotted_strap(),
+            slot_end_mesh(2),
+            Solver::default(),
+        ),
+        (
+            "plate",
+            three_terminal_plate(),
+            cells(1.0),
+            Solver::default(),
+        ),
+        ("fine sheet", fine, cells(1.0), Solver::default()),
+        ("huge sheet", huge, cells(1.0), Solver::default()),
+        (
+            "needle",
+            needle(UNRESOLVED_NEEDLE),
+            base_mesh(),
+            needle_solver,
+        ),
+    ];
+    for (label, conductor, mesh, solver) in cases {
+        let result = extract(&conductor, &mesh, &solver).unwrap();
+        assert_round_trip(label, &result, "net");
+        let text = write_subckt(&result, "net").unwrap();
+        let card = text.lines().find(|line| line.starts_with("R1 ")).unwrap();
+        let scientific = card.split_whitespace().last().unwrap().contains('e');
+        assert_eq!(
+            scientific,
+            label == "fine sheet" || label == "huge sheet",
+            "{label}: {card}"
+        );
+    }
+}
+
+#[test]
+fn spice_ports_follow_the_terminal_order() {
+    // The plate with its terminals in the order `bottom`, `right`, `left`:
+    // the ports, the nodes of the `R` cards and the JSON port mapping follow
+    // that order.
+    let mut plate = three_terminal_plate();
+    plate.terminals.swap(0, 2);
+    let result = extract(&plate, &cells(1.0), &Solver::default()).unwrap();
+    assert_eq!(result.terminals, ["bottom", "right", "left"]);
+    let subckt = assert_round_trip("reordered plate", &result, "plate");
+    assert_eq!(subckt.ports, ["bottom", "right", "left"]);
+    assert_eq!(result.edges.len(), 3);
+    let text = write_subckt(&result, "plate").unwrap();
+    assert!(
+        text.contains("\n.subckt plate bottom right left\n"),
+        "{text}"
+    );
+    let text = write_report(&result, "plate").unwrap();
+    let report = parse_json(&text);
+    let nodes: Vec<&str> = report
+        .get("ports")
+        .array()
+        .iter()
+        .map(|port| port.get("node").string())
+        .collect();
+    assert_eq!(nodes, ["bottom", "right", "left"]);
+}
+
+#[test]
+fn subckt_header_records_the_extraction_metadata() {
+    let result = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    let diagnostics = &result.diagnostics;
+    let text = write_subckt(&result, "plate").unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!(
+            "* pex {}: extracted sheet-resistance network",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(lines[1], "* sheet resistance: 0.03 ohm per square");
+    assert_eq!(lines[2], "* terminal: \"name\" -> SPICE node");
+    assert_eq!(
+        lines[3..6].join("\n"),
+        "*   0: \"left\" -> left\n*   1: \"right\" -> right\n*   2: \"bottom\" -> bottom"
+    );
+    assert_eq!(
+        lines[6],
+        format!(
+            "* mesh: {} cells, {} unknowns",
+            diagnostics.cells, diagnostics.unknowns
+        )
+    );
+    assert_eq!(
+        lines[7],
+        format!(
+            "* conjugate gradient iterations per terminal: {}",
+            diagnostics
+                .iterations
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    );
+    assert_eq!(
+        lines[8],
+        format!(
+            "* relative residual per terminal: {}",
+            diagnostics
+                .residuals
+                .iter()
+                .map(|r| spice_number(*r))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    );
+    assert_eq!(
+        lines[9..12].join("\n"),
+        [
+            format!(
+                "* symmetry error: {} S",
+                spice_number(diagnostics.symmetry_error)
+            ),
+            format!(
+                "* passivity correction: {} S",
+                spice_number(diagnostics.passivity_correction)
+            ),
+            format!(
+                "* row sum error: {} S",
+                spice_number(diagnostics.row_sum_error)
+            ),
+        ]
+        .join("\n")
+    );
+    assert_eq!(lines[12], ".subckt plate left right bottom");
+    assert_eq!(lines[lines.len() - 1], ".ends plate");
+}
+
+#[test]
+fn spice_node_names_follow_the_documented_rule() {
+    // Each character outside the ASCII letters, digits and `_` becomes one
+    // `_`, and a first character that is not a letter gets an `n` in front,
+    // so no node is empty or the ground node `0`.
+    let cases = [
+        ("1v8", "n1v8"),
+        ("2", "n2"),
+        ("0", "n0"),
+        ("gnd", "ngnd"),
+        ("null", "nnull"),
+        ("gnd1", "gnd1"),
+        ("_x", "n_x"),
+        ("left pad", "left_pad"),
+        ("a\tb\nc\r", "a_b_c_"),
+        ("MET1[3]", "MET1_3_"),
+        ("V\u{b1}", "V_"),
+        ("\u{1}", "n_"),
+        ("+5V", "n_5V"),
+        ("VDD!", "VDD_"),
+    ];
+    let names: Vec<String> = cases.iter().map(|(name, _)| (*name).to_string()).collect();
+    let nodes: Vec<String> = cases.iter().map(|(_, node)| (*node).to_string()).collect();
+    assert_eq!(node_names(&names).unwrap(), nodes);
+
+    // The ground aliases of ngspice, `gnd` and `null` in any case, are
+    // prefixed in every case.
+    assert_eq!(
+        node_names(&strings(&["GND", "Gnd2", "NuLl", "NULL1"])).unwrap(),
+        ["nGND", "Gnd2", "nNuLl", "NULL1"]
+    );
+
+    // Node names are compared without regard to case, so names that differ
+    // only in case are one node, as are names that meet after sanitising or
+    // the `n` prefix. The error names the node as the second of the two
+    // terminals spells it.
+    let collisions: [(&[&str], usize, usize, &str); 5] = [
+        (&["Left", "left", "bottom"], 0, 1, "left"),
+        (&["a-b", "a_b", "c"], 0, 1, "a_b"),
+        (&["n1", "1", "c"], 0, 1, "n1"),
+        (&["a", "b", "A"], 0, 2, "A"),
+        (&["x y", "x\ty", "z"], 0, 1, "x_y"),
+    ];
+    for (names, first, second, node) in collisions {
+        let expected = SpiceError::NodeNameCollision {
+            first,
+            second,
+            node: node.to_string(),
+        };
+        assert_eq!(node_names(&strings(names)), Err(expected), "{names:?}");
+    }
+}
+
+#[test]
+fn sanitised_terminal_names_reach_the_subckt_and_the_report_ports() {
+    let result = plate_named(&["1v8", "0", "a b"]);
+    let text = write_subckt(&result, "plate").unwrap();
+    assert!(text.contains("\n.subckt plate n1v8 n0 a_b\n"), "{text}");
+    let report = parse_json(&write_report(&result, "plate").unwrap());
+    let ports = report.get("ports").array();
+    let names: Vec<&str> = ports.iter().map(|p| p.get("name").string()).collect();
+    let nodes: Vec<&str> = ports.iter().map(|p| p.get("node").string()).collect();
+    assert_eq!(names, ["1v8", "0", "a b"]);
+    assert_eq!(nodes, ["n1v8", "n0", "a_b"]);
+    assert_round_trip("sanitised plate", &result, "plate");
+}
+
+#[test]
+fn json_report_keeps_unusual_terminal_names_lossless() {
+    let names = ["1v8", "a\"b\\c\n\u{7}", "\u{e9}plate"];
+    let result = plate_named(&names);
+    let subckt = parse_subckt(&write_subckt(&result, "plate").unwrap());
+    assert_eq!(subckt.ports, ["n1v8", "a_b_c__", "n_plate"]);
+    let text = write_report(&result, "plate").unwrap();
+    let report = parse_json(&text);
+    let ports = report.get("ports").array();
+    assert_eq!(ports.len(), names.len());
+    for (port, (name, node)) in ports.iter().zip(names.iter().zip(&subckt.ports)) {
+        assert_eq!(port.get("name").string(), *name);
+        assert_eq!(port.get("node").string(), node.as_str());
+    }
+}
+
+#[test]
+fn a_terminal_name_cannot_inject_a_subckt_card() {
+    let name = "a\n.subckt evil x y\nR9 x y 1\n*";
+    let result = plate_named(&[name, "left", "right"]);
+    let text = write_subckt(&result, "plate").unwrap();
+    assert!(
+        text.contains("*   0: \"a\\n.subckt evil x y\\nR9 x y 1\\n*\" -> "),
+        "{text}"
+    );
+    let subckt = parse_subckt(&text);
+    assert_eq!(subckt.name, "plate");
+    assert_eq!(
+        subckt.ports,
+        ["a__subckt_evil_x_y_R9_x_y_1__", "left", "right"]
+    );
+    assert_eq!(subckt.resistors.len(), result.edges.len());
+}
+
+#[test]
+fn spice_node_collisions_are_rejected_with_a_typed_error() {
+    let result = plate_named(&["Left", "left", "bottom"]);
+    let expected = SpiceError::NodeNameCollision {
+        first: 0,
+        second: 1,
+        node: "left".to_string(),
+    };
+    assert_eq!(write_subckt(&result, "plate"), Err(expected.clone()));
+    assert_eq!(write_report(&result, "plate"), Err(expected));
+}
+
+#[test]
+fn subcircuit_names_are_validated() {
+    let result = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    for name in ["plate", "Plate_1x", "x"] {
+        assert!(write_subckt(&result, name).is_ok(), "{name:?}");
+        assert!(write_report(&result, name).is_ok(), "{name:?}");
+    }
+    for name in [
+        "",
+        "1plate",
+        "pla te",
+        "plate.x",
+        "_p",
+        "plat\u{e9}",
+        "a-b",
+        "plate\n",
+        "gnd",
+        "GND",
+        "Gnd",
+    ] {
+        let expected = SpiceError::InvalidSubcircuitName(name.to_string());
+        assert_eq!(
+            write_subckt(&result, name),
+            Err(expected.clone()),
+            "{name:?}"
+        );
+        assert_eq!(write_report(&result, name), Err(expected), "{name:?}");
+    }
+}
+
+#[test]
+fn spice_and_json_writers_refuse_a_number_that_is_not_finite() {
+    // Four squares at 1e308 ohm per square overflow the effective and the
+    // branch resistance to infinity, which neither a SPICE card nor JSON
+    // can carry; the entry is named by the error.
+    let mut strap = plain_strap();
+    strap.sheet_resistance = 1e308;
+    let result = extract(&strap, &cells(1.0), &Solver::default()).unwrap();
+    assert!(result.effective_resistance_at(0, 1).is_infinite());
+    assert_eq!(result.sheet_resistance(), 1e308);
+    let expected = SpiceError::NonFinite {
+        field: "effective_resistance",
+        index: Some(1),
+        value: f64::INFINITY,
+    };
+    assert_eq!(write_subckt(&result, "strap"), Err(expected.clone()));
+    assert_eq!(write_report(&result, "strap"), Err(expected));
+}
+
+#[test]
+fn json_report_is_the_netlist_and_the_extraction_in_json() {
+    let result = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    assert_eq!(result.sheet_resistance(), R_SQ);
+    let subckt = parse_subckt(&write_subckt(&result, "plate").unwrap());
+    let text = write_report(&result, "plate").unwrap();
+    assert!(text.starts_with("{\n") && text.ends_with("}\n"), "{text}");
+    assert!(!text.contains('\r'), "{text}");
+    let report = parse_json(&text);
+    let n = result.terminal_count();
+    assert_eq!(report.get("schema").string(), "pex-extraction-report");
+    assert_eq!(report.get("schema_version").count(), 1);
+    assert_eq!(
+        report.get("pex_version").string(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(report.get("subcircuit").string(), subckt.name);
+    assert_eq!(report.get("sheet_resistance_ohm_per_square").number(), R_SQ);
+
+    let ports = report.get("ports").array();
+    assert_eq!(ports.len(), n);
+    for (s, port) in ports.iter().enumerate() {
+        assert_eq!(port.get("index").count(), s);
+        assert_eq!(port.get("name").string(), result.terminals[s]);
+        assert_eq!(port.get("node").string(), subckt.ports[s]);
+    }
+
+    assert_matrix(report.get("conductance_s"), &result.conductance, n);
+    assert_matrix(
+        report.get("effective_resistance_ohm"),
+        &result.effective_resistance,
+        n,
+    );
+
+    let resistors = report.get("resistors").array();
+    assert_eq!(resistors.len(), result.edges.len());
+    for (k, (json, edge)) in resistors.iter().zip(&result.edges).enumerate() {
+        let card = &subckt.resistors[k];
+        assert_eq!(json.get("name").string(), card.0);
+        assert_eq!(json.get("a").count(), edge.a);
+        assert_eq!(json.get("b").count(), edge.b);
+        assert_eq!(json.get("node_a").string(), card.1);
+        assert_eq!(json.get("node_b").string(), card.2);
+        assert_eq!(
+            json.get("conductance_s").number().to_bits(),
+            edge.conductance.to_bits(),
+            "resistor {k}"
+        );
+        assert_eq!(
+            json.get("resistance_ohm").number().to_bits(),
+            edge.resistance.to_bits(),
+            "resistor {k}"
+        );
+        assert_eq!(
+            json.get("resistance_ohm").number().to_bits(),
+            card.3.to_bits()
+        );
+    }
+
+    let diagnostics = &result.diagnostics;
+    let json = report.get("diagnostics");
+    assert_eq!(json.get("cells").count(), diagnostics.cells);
+    assert_eq!(json.get("unknowns").count(), diagnostics.unknowns);
+    let iterations = json.get("iterations").array();
+    assert_eq!(iterations.len(), n);
+    for (json, done) in iterations.iter().zip(&diagnostics.iterations) {
+        assert_eq!(json.count(), *done);
+    }
+    assert_numbers(json.get("residuals"), &diagnostics.residuals);
+    assert_eq!(
+        json.get("symmetry_error_s").number().to_bits(),
+        diagnostics.symmetry_error.to_bits()
+    );
+    assert_eq!(
+        json.get("passivity_correction_s").number().to_bits(),
+        diagnostics.passivity_correction.to_bits()
+    );
+    assert_eq!(
+        json.get("row_sum_error_s").number().to_bits(),
+        diagnostics.row_sum_error.to_bits()
+    );
+}
+
+/// Panics unless `json` is the row-major matrix `entries` of `n` by `n`.
+fn assert_matrix(json: &Json, entries: &[f64], n: usize) {
+    assert_eq!(json.get("rows").count(), n);
+    assert_eq!(json.get("columns").count(), n);
+    assert_numbers(json.get("row_major"), entries);
+}
+
+/// Panics unless `json` is the array `values`, every entry reading back bit
+/// for bit.
+fn assert_numbers(json: &Json, values: &[f64]) {
+    let numbers = json.array();
+    assert_eq!(numbers.len(), values.len());
+    for (json, value) in numbers.iter().zip(values) {
+        assert_eq!(
+            json.number().to_bits(),
+            value.to_bits(),
+            "{json:?} vs {value}"
+        );
+    }
+}
+
+/// A JSON document read back by the report tests; the reports carry no
+/// literals.
+#[derive(Debug)]
+enum Json {
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> &Json {
+        let Self::Object(entries) = self else {
+            panic!("not a JSON object: {self:?}")
+        };
+        let (_, value) = entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("no key {key:?} in {self:?}"));
+        value
+    }
+
+    fn number(&self) -> f64 {
+        let Self::Number(value) = self else {
+            panic!("not a JSON number: {self:?}")
+        };
+        *value
+    }
+
+    fn count(&self) -> usize {
+        let value = self.number();
+        assert!(
+            value.is_finite() && value >= 0.0 && value.fract() == 0.0,
+            "{value}"
+        );
+        value as usize
+    }
+
+    fn string(&self) -> &str {
+        let Self::String(text) = self else {
+            panic!("not a JSON string: {self:?}")
+        };
+        text
+    }
+
+    fn array(&self) -> &[Json] {
+        let Self::Array(items) = self else {
+            panic!("not a JSON array: {self:?}")
+        };
+        items
+    }
+}
+
+/// Reads the JSON documents the report writer emits: objects, arrays, strings
+/// with their escapes and numbers, and nothing after the document.
+fn parse_json(text: &str) -> Json {
+    let mut parser = JsonParser {
+        text: text.as_bytes(),
+        at: 0,
+    };
+    let value = parser.value();
+    parser.whitespace();
+    assert_eq!(parser.at, parser.text.len(), "bytes after the document");
+    value
+}
+
+struct JsonParser<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> u8 {
+        *self.text.get(self.at).unwrap_or(&b'\0')
+    }
+
+    fn take(&mut self) -> u8 {
+        let byte = self.peek();
+        assert!(
+            self.at < self.text.len(),
+            "document ends at byte {}",
+            self.at
+        );
+        self.at += 1;
+        byte
+    }
+
+    fn eat(&mut self, byte: u8) {
+        assert_eq!(
+            self.take(),
+            byte,
+            "expected {} at byte {}",
+            byte as char,
+            self.at - 1
+        );
+    }
+
+    fn whitespace(&mut self) {
+        while matches!(self.peek(), b' ' | b'\t' | b'\n' | b'\r') {
+            self.at += 1;
+        }
+    }
+
+    fn hex4(&mut self) -> u32 {
+        let end = self.at + 4;
+        let digits = std::str::from_utf8(&self.text[self.at..end]).unwrap();
+        self.at = end;
+        u32::from_str_radix(digits, 16).unwrap()
+    }
+
+    fn value(&mut self) -> Json {
+        self.whitespace();
+        match self.peek() {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => Json::String(self.string()),
+            b'-' | b'0'..=b'9' => Json::Number(self.number()),
+            other => panic!("unexpected byte {other} at byte {}", self.at),
+        }
+    }
+
+    fn object(&mut self) -> Json {
+        self.eat(b'{');
+        let mut entries = Vec::new();
+        self.whitespace();
+        if self.peek() == b'}' {
+            self.at += 1;
+        } else {
+            loop {
+                let key = self.string();
+                self.whitespace();
+                self.eat(b':');
+                entries.push((key, self.value()));
+                self.whitespace();
+                match self.take() {
+                    b',' => self.whitespace(),
+                    b'}' => break,
+                    other => panic!("unexpected byte {other} after an object entry"),
+                }
+            }
+        }
+        Json::Object(entries)
+    }
+
+    fn array(&mut self) -> Json {
+        self.eat(b'[');
+        let mut items = Vec::new();
+        self.whitespace();
+        if self.peek() == b']' {
+            self.at += 1;
+        } else {
+            loop {
+                items.push(self.value());
+                self.whitespace();
+                match self.take() {
+                    b',' => self.whitespace(),
+                    b']' => break,
+                    other => panic!("unexpected byte {other} after an array item"),
+                }
+            }
+        }
+        Json::Array(items)
+    }
+
+    fn string(&mut self) -> String {
+        self.eat(b'"');
+        let mut text = Vec::new();
+        loop {
+            match self.take() {
+                b'"' => break,
+                b'\\' => match self.take() {
+                    b'"' => text.push(b'"'),
+                    b'\\' => text.push(b'\\'),
+                    b'/' => text.push(b'/'),
+                    b'b' => text.push(0x08),
+                    b'f' => text.push(0x0c),
+                    b'n' => text.push(b'\n'),
+                    b'r' => text.push(b'\r'),
+                    b't' => text.push(b'\t'),
+                    b'u' => {
+                        let point = self.hex4();
+                        let c = char::from_u32(point).expect("lone surrogate");
+                        let mut buffer = [0; 4];
+                        text.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+                    }
+                    other => panic!("unknown escape \\{}", other as char),
+                },
+                byte => text.push(byte),
+            }
+        }
+        String::from_utf8(text).unwrap()
+    }
+
+    fn number(&mut self) -> f64 {
+        let start = self.at;
+        while matches!(self.peek(), b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E') {
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.text[start..self.at])
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Whether `ngspice` can be started from `PATH`.
+fn ngspice_on_path() -> bool {
+    match Command::new("ngspice").arg("--version").output() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => panic!("cannot start ngspice: {error}"),
+    }
+}
+
+/// The vectors of the ASCII raw file `raw` that ngspice wrote for one
+/// operating point, by name: the `Variables:` section lists them in order,
+/// and the `Values:` section one line per value, the first behind the point
+/// index.
+fn raw_point(raw: &str) -> Vec<(String, f64)> {
+    assert!(raw.contains("No. Points: 1\n"), "{raw}");
+    let header = raw
+        .split_once("Variables:\n")
+        .expect("no Variables section")
+        .1;
+    let names: Vec<String> = header
+        .split_once("\nValues:\n")
+        .expect("no Values section")
+        .0
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split('\t')
+                .nth(2)
+                .expect("a variable line")
+                .to_string()
+        })
+        .collect();
+    let values = raw.split_once("Values:\n").unwrap().1;
+    let mut lines = values.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap();
+    let mut point = vec![first
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap()];
+    for line in lines {
+        point.push(line.trim().parse::<f64>().unwrap());
+    }
+    assert_eq!(point.len(), names.len(), "{raw}");
+    names.into_iter().zip(point).collect()
+}
+
+/// The current entering each port of the written subcircuit `text` when
+/// ngspice holds port `driven` at 1 V and every other port at 0 V. Each port
+/// is driven through its own voltage source to ground; ngspice reports the
+/// current that flows through a source from its positive to its negative
+/// node, so the current entering the port is its negative.
+static NGSPICE_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+use std::sync::atomic::Ordering;
+
+fn ngspice_port_currents(text: &str, driven: usize) -> Vec<f64> {
+    let subckt = parse_subckt(text);
+    let ports = &subckt.ports;
+    let sources: Vec<String> = (0..ports.len()).map(|s| format!("vdrive{s}")).collect();
+    let dir = std::env::temp_dir().join(format!(
+        "pex-ngspice-{}-{}",
+        std::process::id(),
+        NGSPICE_RUN.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("op.raw");
+    let mut deck = text.to_string();
+    // The instance nodes are independent of the port names, which may be
+    // names that ngspice reads as ground inside a deck.
+    let outer: Vec<String> = (0..ports.len()).map(|s| format!("drive{s}")).collect();
+    writeln!(deck, "x1 {} {}", outer.join(" "), subckt.name).unwrap();
+    for (s, source) in sources.iter().enumerate() {
+        writeln!(deck, "{source} {} 0 {}", outer[s], u8::from(s == driven)).unwrap();
+    }
+    let vectors: Vec<String> = sources.iter().map(|s| format!("i({s})")).collect();
+    write!(
+        deck,
+        ".control\nop\nset filetype=ascii\nwrite {} {}\n.endc\n.end\n",
+        raw.display(),
+        vectors.join(" ")
+    )
+    .unwrap();
+    let path = dir.join("deck.cir");
+    fs::write(&path, &deck).unwrap();
+    let output = Command::new("ngspice")
+        .arg("-b")
+        .arg(&path)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let point = fs::read_to_string(&raw).map(|raw| raw_point(&raw));
+    fs::remove_dir_all(&dir).unwrap();
+    let point = point.unwrap_or_else(|error| {
+        panic!(
+            "ngspice wrote no operating point ({error}), exit status {}:\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    sources
+        .iter()
+        .map(|source| {
+            let vector = format!("i({source})");
+            let (_, current) = point
+                .iter()
+                .find(|(name, _)| *name == vector)
+                .unwrap_or_else(|| panic!("no {vector} vector in {point:?}"));
+            -current
+        })
+        .collect()
+}
+
+#[test]
+fn ngspice_port_currents_match_the_conductance_matrix_columns() {
+    // In ngspice, 1 V on one port of the written subcircuit and 0 V on the
+    // others: the current entering each port is its entry of that column of
+    // the extracted nodal conductance matrix, within 1e-9 relative to the
+    // largest entry of the column. Skipped without ngspice on `PATH`.
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    let bar = conductor(
+        rect(0, 0, 100, 5),
+        vec![
+            edge_terminal("a", (0, 0), (0, 5)),
+            edge_terminal("b", (100, 5), (100, 0)),
+        ],
+    );
+    let plate = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    let bar = extract(&bar, &cells(5.0), &Solver::default()).unwrap();
+    let mut worst = 0.0f64;
+    for (label, result) in [("plate", &plate), ("bar", &bar)] {
+        let text = write_subckt(result, "net").unwrap();
+        let n = result.terminal_count();
+        for driven in 0..n {
+            let currents = ngspice_port_currents(&text, driven);
+            let column: Vec<f64> = (0..n).map(|s| result.conductance_at(s, driven)).collect();
+            let scale = column.iter().fold(0.0f64, |m, y| m.max(y.abs()));
+            for s in 0..n {
+                let relative = (currents[s] - column[s]).abs() / scale;
+                assert!(
+                    relative <= 1e-9,
+                    "{label}, 1 V on port {driven}: port {s} draws {} A, the matrix \
+                     column says {} A",
+                    currents[s],
+                    column[s]
+                );
+                worst = worst.max(relative);
+            }
+            eprintln!(
+                "{label}, 1 V on port {driven}: port currents {currents:?} A against {column:?} A"
+            );
+        }
+    }
+    eprintln!("largest relative difference of a port current: {worst:e}");
+}
+
+#[test]
+fn ngspice_keeps_ports_named_like_its_ground_node() {
+    // `gnd` and `null`, in any case, are ground inside an ngspice deck. A
+    // terminal of that name must still be a port: with 1 V across the 10 ohm
+    // bar, 0.1 A enters the driven port. Skipped without ngspice on `PATH`.
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    for (first, second) in [
+        ("gnd", "right"),
+        ("GND", "right"),
+        ("null", "right"),
+        ("NuLl", "right"),
+        ("left", "gnd"),
+        ("gnd", "null"),
+    ] {
+        let bar = conductor(
+            rect(0, 0, 100, 10),
+            vec![
+                edge_terminal(first, (0, 0), (0, 10)),
+                edge_terminal(second, (100, 10), (100, 0)),
+            ],
+        );
+        let result = extract(&bar, &cells(5.0), &Solver::default()).unwrap();
+        let text = write_subckt(&result, "wire").unwrap();
+        let report = parse_json(&write_report(&result, "wire").unwrap());
+        let names: Vec<&str> = report
+            .get("ports")
+            .array()
+            .iter()
+            .map(|p| p.get("name").string())
+            .collect();
+        assert_eq!(names, [first, second]);
+        let scale = result.conductance_at(0, 0);
+        for driven in 0..2 {
+            let currents = ngspice_port_currents(&text, driven);
+            let column = [
+                result.conductance_at(0, driven),
+                result.conductance_at(1, driven),
+            ];
+            for s in 0..2 {
+                assert!(
+                    (currents[s] - column[s]).abs() <= 1e-9 * scale,
+                    "{first}/{second}, 1 V on port {driven}: port {s} draws {} A, expected {} A",
+                    currents[s],
+                    column[s]
+                );
+            }
+        }
     }
 }
