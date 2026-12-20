@@ -1,4 +1,5 @@
-//! Multi-terminal sheet resistance of one conductor layer with Manhattan and 45° edges.
+//! Multi-terminal sheet resistance of one conductor layer whose outline and
+//! slots are polygons with integer vertices and edges of any slope.
 //!
 //! # Physics
 //!
@@ -26,6 +27,13 @@
 //! has its potential at its area centroid. Separate pieces in the same
 //! grid cell remain separate unknowns.
 //!
+//! An edge of any slope meets the grid lines of its column at heights that
+//! are not integers. The assembly keeps every height and clipped vertex as
+//! an exact rational number, so a vertex resting on a cell face still has
+//! exactly zero opening, whatever the mesh or the slope. An edge whose
+//! fractions outgrow the 128-bit arithmetic is an [`Error::GeometryOverflow`],
+//! never a rounded geometry.
+//!
 //! The cell-centred finite-volume scheme (Patankar, *Numerical Heat Transfer
 //! and Fluid Flow*, Hemisphere 1980, chapter 3) joins two volumes across a
 //! shared opening of length `f`. With perpendicular centroid-to-face
@@ -40,8 +48,10 @@
 //! intersection at one potential. Insulated faces and point contacts carry
 //! zero flux. Rectangle ports sharing a positive-length metal face are
 //! rejected as [`Error::OverlappingTerminals`]. For an axis-aligned bar, full-width end contacts give exactly
-//! `R_sq * L / W`. Near oblique edges the centroid connections can be skew
-//! to the face normal, and the resistance is approximate under (1).
+//! `R_sq * L / W`. Where an edge is not a grid line the centroid connections
+//! are skew to the face normal and the resistance is approximate under (1);
+//! the error falls in proportion to the cell edge (see Convergence near
+//! oblique edges).
 //!
 //! # Solve
 //!
@@ -96,6 +106,8 @@
 //! |------|---------------|-----------|--------|
 //! | Bar | 100 by 5, full-width edge ends | any | `R_sq * 20` to 1e-9 |
 //! | 45° bar | L = 24√2, W = 6√2, full-width ends | 3, 1.5, 0.75, 0.375 | relative errors 7.03%, 3.72%, 1.92%, 0.97% |
+//! | 3:4 bar | L = 20, W = 5 along (4, 3), full-width ends | 3, 1.5, 0.75, 0.375, 0.1875 | relative errors 10.45%, 6.32%, 3.38%, 1.77%, 0.90% |
+//! | Taper | 24 long, 4 to 10 wide, sides at slope 1/8 | 2, 1, 0.5, 0.25 | 3.6700, 3.6748, 3.6782, 3.6804 squares |
 //! | Bend | legs 50 by 10, see the tests | 1, 0.5, 0.25 | 0.5749, 0.5651, 0.5612 squares |
 //! | Slotted strap | 40 by 10, two 20 by 1 slots | 1, tips 1/2, 1/4, 1/8 | 4.5455, 4.5332, 4.5281, 4.5261 squares |
 //!
@@ -103,6 +115,19 @@
 //! strap with through slots (5 squares), and its peak sheet current density
 //! sits in the cells touching the slot tips, 1.23 and 1.49 times the largest
 //! density elsewhere on the last two meshes.
+//!
+//! Straight, full-width contacts hold each end of the taper at one potential.
+//! Uniform bars of length 24 and widths 10 and 4 bound its resistance at
+//! 2.4 and 6 squares. The changes between successive meshes shrink from
+//! 0.0048 to 0.0035 to 0.0022 squares.
+//!
+//! # Convergence near oblique edges
+//!
+//! Along an oblique wall the centroid connections are skew to the openings.
+//! The affected layer of cells narrows with the cell edge. The rotated bars
+//! show first-order convergence from below to their known aspect ratios.
+//! Each mesh halving leaves 0.61, 0.54, 0.52 and 0.51 of the previous
+//! error on the 3:4 bar, and 0.53, 0.52 and 0.51 on the 45 degree bar.
 //!
 //! # Resolution
 //!
@@ -179,9 +204,11 @@ impl Terminal {
 pub struct Conductor {
     /// Sheet resistance in ohms per square.
     pub sheet_resistance: f64,
-    /// Closed axis-aligned or 45°-edged polygon of the conductor, either orientation.
+    /// Closed simple polygon of the conductor with integer vertices and
+    /// edges of any slope, either orientation.
     pub outline: Vec<Point>,
-    /// Polygons of the same allowed slopes strictly inside the outline, cut out of it.
+    /// Simple polygons strictly inside the outline, cut out of it, with
+    /// edges of any slope as for the outline.
     pub holes: Vec<Vec<Point>>,
     /// At least two, in the order the results are indexed by.
     pub terminals: Vec<Terminal>,
@@ -264,11 +291,6 @@ pub enum Error {
         hole: Option<usize>,
         index: usize,
     },
-    /// Edge `index` of the outline, or of hole `hole`, has an unsupported slope.
-    NonManhattanEdge {
-        hole: Option<usize>,
-        index: usize,
-    },
     /// Two outline edges that are not neighbours meet; `first` and `second`
     /// are their indices.
     SelfIntersecting {
@@ -284,9 +306,8 @@ pub enum Error {
         index: usize,
     },
     TooFewTerminals(usize),
-    /// The edge of terminal `0` is not a horizontal, vertical or 45° segment of
-    /// positive length.
-    NonManhattanTerminal(usize),
+    /// The edge of terminal `0` has zero length.
+    DegenerateTerminal(usize),
     /// The edge of terminal `0` is not on the conductor boundary.
     TerminalOffBoundary(usize),
     /// The rectangle of terminal `0` contains no conducting cell.
@@ -302,6 +323,15 @@ pub enum Error {
     InvalidMesh,
     /// The refined mesh has `0` cells, above what this build assembles.
     MeshTooLarge(usize),
+    /// The exact geometry of an edge exceeded the `i128` rational
+    /// arithmetic of the assembly. The fractions of an edge grow with the
+    /// components of its reduced direction and the extent of the conductor:
+    /// a strip along (16000057, 32000003) extracts up to an extent of 4.8e8
+    /// units and overflows at 4.8e9 units on cells of 3e6 units, and of 258
+    /// random strips with coprime directions the only six to overflow all
+    /// had a component of 1e9 or more. The extraction is refused, not
+    /// rounded.
+    GeometryOverflow,
     /// Conjugate gradient used `iterations` for terminal `terminal` and
     /// stopped at relative residual `residual`.
     NoConvergence {
@@ -344,12 +374,6 @@ impl fmt::Display for Error {
                 hole.map(|h| format!("of hole {h}"))
                     .unwrap_or_else(|| "outline".into())
             ),
-            Self::NonManhattanEdge { hole, index } => write!(
-                f,
-                "edge {index} of the {} has an unsupported slope",
-                hole.map(|h| format!("hole {h}"))
-                    .unwrap_or_else(|| "outline".into())
-            ),
             Self::SelfIntersecting { first, second } => {
                 write!(f, "outline edges {first} and {second} cross or touch")
             }
@@ -361,11 +385,8 @@ impl fmt::Display for Error {
                 write!(f, "terminal {index} repeats an earlier name")
             }
             Self::TooFewTerminals(n) => write!(f, "{n} terminals, at least two are needed"),
-            Self::NonManhattanTerminal(i) => {
-                write!(
-                    f,
-                    "edge of terminal {i} must be horizontal, vertical or at 45 degrees"
-                )
+            Self::DegenerateTerminal(i) => {
+                write!(f, "edge of terminal {i} must have positive length")
             }
             Self::TerminalOffBoundary(i) => {
                 write!(f, "edge of terminal {i} is not on the conductor boundary")
@@ -390,6 +411,10 @@ impl fmt::Display for Error {
                     "the refined mesh has {cells} cells, above the limit of {MAX_CELLS}"
                 )
             }
+            Self::GeometryOverflow => write!(
+                f,
+                "the exact geometry of an oblique edge exceeds the 128-bit arithmetic"
+            ),
             Self::NoConvergence {
                 terminal,
                 iterations,
@@ -570,12 +595,6 @@ struct Segment {
 }
 
 impl Segment {
-    fn supported(self) -> bool {
-        let dx = self.a.x.abs_diff(self.b.x);
-        let dy = self.a.y.abs_diff(self.b.y);
-        self.a != self.b && (dx == 0 || dy == 0 || dx == dy)
-    }
-
     fn side(self, p: Point) -> i128 {
         i128::from(self.b.x - self.a.x) * i128::from(p.y - self.a.y)
             - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
@@ -605,9 +624,12 @@ impl Segment {
         (a.max(b).min(c.max(d)) - a.min(b).max(c.min(d))).max(0)
     }
 
-    /// Slope of a validated, nonvertical band boundary: -1, 0 or 1.
-    fn slope(self) -> i128 {
-        i128::from((self.b.y - self.a.y).signum() * (self.b.x - self.a.x).signum())
+    /// Integer direction `(dx, dy)` of a validated segment, never `(0, 0)`.
+    fn direction(self) -> (i128, i128) {
+        (
+            i128::from(self.b.x - self.a.x),
+            i128::from(self.b.y - self.a.y),
+        )
     }
 }
 
@@ -680,11 +702,7 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
         if a == b {
             return degenerate(index);
         }
-        let segment = Segment { a, b };
-        if !segment.supported() {
-            return Err(Error::NonManhattanEdge { hole, index });
-        }
-        segments.push(segment);
+        segments.push(Segment { a, b });
     }
     let count = segments.len();
     for first in 0..count {
