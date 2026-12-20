@@ -103,6 +103,24 @@
 //! strap with through slots (5 squares), and its peak sheet current density
 //! sits in the cells touching the slot tips, 1.23 and 1.49 times the largest
 //! density elsewhere on the last two meshes.
+//!
+//! # Resolution
+//!
+//! Conjugate gradient stops at a relative residual taken against the
+//! terminal excitation, so a current smaller than about `tolerance` times
+//! that excitation is left in the residual. The needle one unit wide and `k`
+//! units long between `y = x` and `y = x - 1`, with unit end contacts, has a
+//! base mesh that conducts `1 / (k + 1/3)` siemens between its terminals at
+//! one ohm per square, against an excitation of norm 3: at
+//! `k = 512 000 000 000` the default solver stops after two iterations with
+//! the far end at 0 V and no coupling, where at `k = 200 000 000 000` it
+//! takes three and resolves it. Since a terminal no branch reaches has no
+//! finite resistance to any other, [`extract`] returns an [`Extraction`]
+//! only when the SPICE network joins every terminal, and
+//! [`Error::UncoupledTerminals`] otherwise. With `tolerance` 1e-13 the long
+//! needle extracts: one edge of 5.120000000003334e11 ohm, the `k + 1/3`
+//! squares of its base mesh. `cargo test --test resistance -- --nocapture`
+//! runs these cases.
 
 use std::fmt;
 
@@ -210,7 +228,9 @@ impl Default for MeshControl {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Solver {
     /// Conjugate gradient stop: relative residual norm, against the initial
-    /// residual.
+    /// residual. A current smaller than about this fraction of the
+    /// excitation is left in the residual, so a coupling that weak is an
+    /// [`Error::UncoupledTerminals`] until the tolerance is tightened.
     pub tolerance: f64,
     /// Iteration cap; `None` allows 100 plus twenty per unknown cell.
     pub max_iterations: Option<usize>,
@@ -289,10 +309,14 @@ pub enum Error {
         iterations: usize,
         residual: f64,
     },
-    /// No conducting cell joins two groups of terminals, so the nodal
-    /// conductance matrix has no inverse on the terminals. Rectangle
-    /// terminals that touch are an [`Error::OverlappingTerminals`] instead,
-    /// reported before the solve.
+    /// No branch of the extracted network joins two groups of terminals, so
+    /// the nodal conductance matrix has no inverse on the terminals and no
+    /// pair across the groups has a finite effective resistance. Either no
+    /// conducting cell joins them, or the solve stopped before it resolved a
+    /// coupling far below the solver `tolerance` times the terminal
+    /// excitation, which a smaller `tolerance` resolves; see
+    /// [Resolution](#resolution). Rectangle terminals that touch are an
+    /// [`Error::OverlappingTerminals`] instead, reported before the solve.
     UncoupledTerminals,
     /// The raw Schur complement has `G[row][column] = value` positive,
     /// beyond the solver `tolerance`.
@@ -375,9 +399,11 @@ impl fmt::Display for Error {
                 "conjugate gradient stopped after {iterations} iterations for terminal \
                  `{terminal}` with relative residual {residual:e}"
             ),
-            Self::UncoupledTerminals => {
-                write!(f, "no conducting cell joins the terminals")
-            }
+            Self::UncoupledTerminals => write!(
+                f,
+                "no branch joins the terminals: no conducting cell does, or the solver \
+                 stopped before resolving their coupling"
+            ),
             Self::PassivityViolation {
                 row,
                 column,
@@ -447,7 +473,8 @@ pub struct Extraction {
     /// Effective resistance between each pair of terminals with the others
     /// floating, row-major, in ohms; the diagonal is zero.
     pub effective_resistance: Vec<f64>,
-    /// SPICE resistor network, one edge per positive branch conductance.
+    /// SPICE resistor network, one edge per positive branch conductance. It
+    /// joins every terminal.
     pub edges: Vec<ResistorEdge>,
     pub diagnostics: Diagnostics,
     mesh: Mesh,
@@ -958,13 +985,32 @@ fn solve_interior(
     })
 }
 
+/// Whether the branches `edges` join every one of the `n_t` terminals, at
+/// least one, so that each pair has a finite effective resistance.
+fn joins_terminals(n_t: usize, edges: &[ResistorEdge]) -> bool {
+    let mut reached = vec![false; n_t];
+    let mut frontier = vec![0];
+    reached[0] = true;
+    while let Some(a) = frontier.pop() {
+        for edge in edges.iter().filter(|e| e.a == a || e.b == a) {
+            let other = if edge.a == a { edge.b } else { edge.a };
+            if !reached[other] {
+                reached[other] = true;
+                frontier.push(other);
+            }
+        }
+    }
+    reached.iter().all(|&r| r)
+}
+
 /// Extracts the terminal conductance matrix of `conductor`.
 ///
 /// # Errors
 ///
 /// Every geometric, mesh and solver fault is an [`Error`]; nothing is
 /// returned for a conductor that is not one connected region, a terminal off
-/// its boundary or a solve that does not converge.
+/// its boundary, a solve that does not converge or a network that leaves a
+/// terminal without a branch to any other.
 pub fn extract(
     conductor: &Conductor,
     mesh: &MeshControl,
@@ -1033,6 +1079,25 @@ pub fn extract(
         conductance[s * n_t + s] = -conductance[s * n_t..s * n_t + n_t].iter().sum::<f64>();
     }
 
+    let sheet_resistance = conductor.sheet_resistance;
+    let mut edges = Vec::new();
+    for a in 0..n_t {
+        for b in a + 1..n_t {
+            let g = -conductance[a * n_t + b] / sheet_resistance;
+            if g > 0.0 {
+                edges.push(ResistorEdge {
+                    a,
+                    b,
+                    conductance: g,
+                    resistance: 1.0 / g,
+                });
+            }
+        }
+    }
+    if !joins_terminals(n_t, &edges) {
+        return Err(Error::UncoupledTerminals);
+    }
+
     let mut effective_resistance = vec![0.0; n_t * n_t];
     let mut ground = conductance.clone();
     let shift = scale / n_t as f64;
@@ -1053,21 +1118,6 @@ pub fn extract(
         for j in 0..n_t {
             effective_resistance[i * n_t + j] =
                 inverse_y[i * n_t + i] + inverse_y[j * n_t + j] - 2.0 * inverse_y[i * n_t + j];
-        }
-    }
-    let sheet_resistance = conductor.sheet_resistance;
-    let mut edges = Vec::new();
-    for a in 0..n_t {
-        for b in a + 1..n_t {
-            let g = -conductance[a * n_t + b] / sheet_resistance;
-            if g > 0.0 {
-                edges.push(ResistorEdge {
-                    a,
-                    b,
-                    conductance: g,
-                    resistance: 1.0 / g,
-                });
-            }
         }
     }
     Ok(Extraction {
