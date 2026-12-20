@@ -2052,7 +2052,9 @@ fn spice_node_names_follow_the_documented_rule() {
         ("1v8", "n1v8"),
         ("2", "n2"),
         ("0", "n0"),
-        ("gnd", "gnd"),
+        ("gnd", "ngnd"),
+        ("null", "nnull"),
+        ("gnd1", "gnd1"),
         ("_x", "n_x"),
         ("left pad", "left_pad"),
         ("a\tb\nc\r", "a_b_c_"),
@@ -2065,6 +2067,13 @@ fn spice_node_names_follow_the_documented_rule() {
     let names: Vec<String> = cases.iter().map(|(name, _)| (*name).to_string()).collect();
     let nodes: Vec<String> = cases.iter().map(|(_, node)| (*node).to_string()).collect();
     assert_eq!(node_names(&names).unwrap(), nodes);
+
+    // The ground aliases of ngspice, `gnd` and `null` in any case, are
+    // prefixed in every case.
+    assert_eq!(
+        node_names(&strings(&["GND", "Gnd2", "NuLl", "NULL1"])).unwrap(),
+        ["nGND", "Gnd2", "nNuLl", "NULL1"]
+    );
 
     // Node names are compared without regard to case, so names that differ
     // only in case are one node, as are names that meet after sanitising or
@@ -2163,6 +2172,9 @@ fn subcircuit_names_are_validated() {
         "plat\u{e9}",
         "a-b",
         "plate\n",
+        "gnd",
+        "GND",
+        "Gnd",
     ] {
         let expected = SpiceError::InvalidSubcircuitName(name.to_string());
         assert_eq!(
@@ -2555,17 +2567,27 @@ fn raw_point(raw: &str) -> Vec<(String, f64)> {
 /// is driven through its own voltage source to ground; ngspice reports the
 /// current that flows through a source from its positive to its negative
 /// node, so the current entering the port is its negative.
+static NGSPICE_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+use std::sync::atomic::Ordering;
+
 fn ngspice_port_currents(text: &str, driven: usize) -> Vec<f64> {
     let subckt = parse_subckt(text);
     let ports = &subckt.ports;
     let sources: Vec<String> = (0..ports.len()).map(|s| format!("vdrive{s}")).collect();
-    let dir = std::env::temp_dir().join(format!("pex-ngspice-{}-{driven}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "pex-ngspice-{}-{}",
+        std::process::id(),
+        NGSPICE_RUN.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir_all(&dir).unwrap();
     let raw = dir.join("op.raw");
     let mut deck = text.to_string();
-    writeln!(deck, "x1 {} {}", ports.join(" "), subckt.name).unwrap();
+    // The instance nodes are independent of the port names, which may be
+    // names that ngspice reads as ground inside a deck.
+    let outer: Vec<String> = (0..ports.len()).map(|s| format!("drive{s}")).collect();
+    writeln!(deck, "x1 {} {}", outer.join(" "), subckt.name).unwrap();
     for (s, source) in sources.iter().enumerate() {
-        writeln!(deck, "{source} {} 0 {}", ports[s], u8::from(s == driven)).unwrap();
+        writeln!(deck, "{source} {} 0 {}", outer[s], u8::from(s == driven)).unwrap();
     }
     let vectors: Vec<String> = sources.iter().map(|s| format!("i({s})")).collect();
     write!(
@@ -2650,4 +2672,57 @@ fn ngspice_port_currents_match_the_conductance_matrix_columns() {
         }
     }
     eprintln!("largest relative difference of a port current: {worst:e}");
+}
+
+#[test]
+fn ngspice_keeps_ports_named_like_its_ground_node() {
+    // `gnd` and `null`, in any case, are ground inside an ngspice deck. A
+    // terminal of that name must still be a port: with 1 V across the 10 ohm
+    // bar, 0.1 A enters the driven port. Skipped without ngspice on `PATH`.
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    for (first, second) in [
+        ("gnd", "right"),
+        ("GND", "right"),
+        ("null", "right"),
+        ("NuLl", "right"),
+        ("left", "gnd"),
+        ("gnd", "null"),
+    ] {
+        let bar = conductor(
+            rect(0, 0, 100, 10),
+            vec![
+                edge_terminal(first, (0, 0), (0, 10)),
+                edge_terminal(second, (100, 10), (100, 0)),
+            ],
+        );
+        let result = extract(&bar, &cells(5.0), &Solver::default()).unwrap();
+        let text = write_subckt(&result, "wire").unwrap();
+        let report = parse_json(&write_report(&result, "wire").unwrap());
+        let names: Vec<&str> = report
+            .get("ports")
+            .array()
+            .iter()
+            .map(|p| p.get("name").string())
+            .collect();
+        assert_eq!(names, [first, second]);
+        let scale = result.conductance_at(0, 0);
+        for driven in 0..2 {
+            let currents = ngspice_port_currents(&text, driven);
+            let column = [
+                result.conductance_at(0, driven),
+                result.conductance_at(1, driven),
+            ];
+            for s in 0..2 {
+                assert!(
+                    (currents[s] - column[s]).abs() <= 1e-9 * scale,
+                    "{first}/{second}, 1 V on port {driven}: port {s} draws {} A, expected {} A",
+                    currents[s],
+                    column[s]
+                );
+            }
+        }
+    }
 }

@@ -11,9 +11,12 @@
 //!    outside ASCII.
 //! 2. Unless the first character is an ASCII letter, an `n` is put in front,
 //!    so `1v8` is `n1v8`, `0` is `n0` and `_x` is `n_x`.
+//! 3. A name that is `gnd` or `null`, in any case, is another name for the
+//!    ground node in ngspice and would join the port to ground, so an `n` is
+//!    put in front of it too: `gnd` is `ngnd` and `NULL` is `nNULL`.
 //!
-//! A node name is never empty, never the ground node `0` and holds no
-//! whitespace or control character. Node names are compared without regard
+//! A node name is never empty, never the ground node `0`, `gnd` or `null`
+//! and holds no whitespace or control character. Node names are compared without regard
 //! to case, as a simulator may take `Left` and `left` for one node: two
 //! terminals whose node names then coincide, by differing only in case or by
 //! meeting under the rule, are an [`Error::NodeNameCollision`] naming both,
@@ -50,8 +53,8 @@
 //! order of [`Extraction::terminals`]. Each edge of [`Extraction::edges`] is
 //! one resistor card `R<k>`, `k` from 1 in edge order, between its two nodes
 //! and with its resistance in ohms. The `.ends` card repeats the name, which
-//! must be an ASCII letter followed by ASCII letters, digits and `_` or is an
-//! [`Error::InvalidSubcircuitName`]. The syntax is that of SPICE2 (L. W.
+//! must be an ASCII letter followed by ASCII letters, digits and `_`, and not
+//! `gnd` in any case, or is an [`Error::InvalidSubcircuitName`]. The syntax is that of SPICE2 (L. W.
 //! Nagel, *SPICE2: A computer program to simulate semiconductor circuits*,
 //! Memorandum ERL-M520, University of California, Berkeley, 1975).
 //!
@@ -105,8 +108,8 @@ use json::Value;
 /// An error of the writers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// `0` is empty or is not an ASCII letter followed by ASCII letters,
-    /// digits and `_`.
+    /// `0` is empty, is not an ASCII letter followed by ASCII letters,
+    /// digits and `_`, or is `gnd` in any case.
     InvalidSubcircuitName(String),
     /// Terminals `first` and `second`, their indices in ascending order,
     /// map to one SPICE node, compared without regard to case, which
@@ -134,7 +137,7 @@ impl fmt::Display for Error {
             Self::InvalidSubcircuitName(name) => write!(
                 f,
                 "subcircuit name {name:?} must be an ASCII letter followed by ASCII letters, \
-                 digits and `_`"
+                 digits and `_`, and not `gnd` in any case"
             ),
             Self::NodeNameCollision {
                 first,
@@ -199,7 +202,10 @@ fn node_name(terminal: &str) -> String {
             }
         })
         .collect();
-    if !node.starts_with(|c: char| c.is_ascii_alphabetic()) {
+    if !node.starts_with(|c: char| c.is_ascii_alphabetic())
+        || node.eq_ignore_ascii_case("gnd")
+        || node.eq_ignore_ascii_case("null")
+    {
         node.insert(0, 'n');
     }
     node
@@ -225,11 +231,13 @@ impl Subcircuit {
 }
 
 /// An ASCII letter followed by ASCII letters, digits and `_`, and nothing
-/// else, is a subcircuit name.
+/// else, is a subcircuit name, unless it is `gnd` in any case: ngspice reads
+/// that as the ground node and cannot find the subcircuit.
 fn check_name(name: &str) -> Result<(), Error> {
     let mut chars = name.chars();
     let valid = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.eq_ignore_ascii_case("gnd");
     if valid {
         Ok(())
     } else {
