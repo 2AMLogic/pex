@@ -500,21 +500,46 @@ fn side_length(normal: [f64; 2]) -> f64 {
     }
 }
 
-/// Area centroid relative to the first vertex, in scaled coordinates.
-/// Triangulating about a vertex keeps the moments local even for slivers.
-fn centroid(polygon: &[Vertex]) -> Option<[f64; 2]> {
-    let &a = polygon.first()?;
-    let mut area = 0.0;
-    let mut moment = [0.0; 2];
-    for pair in polygon[1..].windows(2) {
-        let [b, c] = [pair[0], pair[1]].map(|p| [p[0] - a[0], p[1] - a[1]]);
-        let cross = (b[0] * c[1] - b[1] * c[0]).to_f64();
-        area += cross;
-        for d in 0..2 {
-            moment[d] += cross * (b[d] + c[d]).to_f64();
+/// Barycentric weights of the area centroid. A four-vertex band clipped by
+/// two row boundaries gains at most one vertex per cut.
+struct Centroid {
+    weights: [f64; 6],
+}
+
+fn displacement(a: Vertex, b: Vertex) -> Vertex {
+    [b[0] - a[0], b[1] - a[1]]
+}
+
+fn cross(a: Vertex, b: Vertex) -> Rational {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+impl Centroid {
+    fn of(polygon: &[Vertex]) -> Option<Self> {
+        let &a = polygon.first()?;
+        let mut total_twice_area = 0.0;
+        let mut weights = [0.0; 6];
+        for (i, pair) in polygon[1..].windows(2).enumerate() {
+            let twice_area = cross(displacement(a, pair[0]), displacement(a, pair[1])).to_f64();
+            // Each triangle puts one third of its area on each vertex.
+            total_twice_area += twice_area;
+            weights[i + 1] += twice_area;
+            weights[i + 2] += twice_area;
         }
+        weights[0] = total_twice_area;
+        (total_twice_area > 0.0).then(|| Self {
+            weights: weights.map(|w| w / (3.0 * total_twice_area)),
+        })
     }
-    (area > 0.0).then(|| moment.map(|v| v / (3.0 * area)))
+
+    /// An affine function at the centroid is its weighted sum over the vertices.
+    fn mean(&self, polygon: &[Vertex], value: impl Fn(Vertex) -> f64) -> f64 {
+        polygon
+            .iter()
+            .zip(self.weights)
+            .map(|(&p, w)| w * value(p))
+            .sum()
+    }
 }
 
 struct EdgePort {
@@ -779,30 +804,30 @@ impl Mesh {
         &mut self,
         polygon: &[Vertex],
         grid: &GridCell,
-        centre: [f64; 2],
+        centroid: Centroid,
         port: Option<usize>,
         edges: &[EdgePort],
         faces: &mut [Vec<Opening>; 4],
     ) -> Result<(), Error> {
         let anchor = polygon[0];
-        let node = self.node(grid, anchor, port, || centre)?;
+        let node = self.node(grid, anchor, port, || {
+            [0, 1].map(|d| centroid.mean(polygon, |p| (p[d] - anchor[d]).to_f64()))
+        })?;
         let units = float(grid.scale);
         let mut a = *polygon.last().unwrap();
         for &b in polygon {
             if a != b {
-                let normal = [
-                    (b[1] - a[1]).to_f64() / units,
-                    (a[0] - b[0]).to_f64() / units,
-                ];
+                let edge = displacement(a, b);
+                let normal = [edge[1].to_f64() / units, -edge[0].to_f64() / units];
                 let length = side_length(normal);
                 let unit = normal.map(|v| v / length);
-                let offset = [
-                    (a[0] - anchor[0]).to_f64() - centre[0],
-                    (a[1] - anchor[1]).to_f64() - centre[1],
-                ];
-                let depth = (offset[0] * unit[0] + offset[1] * unit[1]) / units;
+                // For a CCW convex cell each cross product is nonnegative and
+                // equals face length times the vertex's inward distance.
+                // Project exactly before averaging to retain thin dimensions.
+                let weight = centroid.mean(polygon, |p| cross(edge, displacement(a, p)).to_f64())
+                    / (units * units);
+                let depth = weight / length;
                 if let Node::Unknown(k) = node {
-                    let weight = length * depth;
                     self.metric[k][0] += weight * unit[0] * unit[0];
                     self.metric[k][1] += weight * unit[0] * unit[1];
                     self.metric[k][2] += weight * unit[1] * unit[1];
@@ -957,7 +982,10 @@ pub(super) fn build_mesh(
                         match clipped {
                             Some(band) if !band.fills(grid.size[1]) => {
                                 grid.polygon(band, &mut polygon, &mut scratch);
-                                if let Some(c) = centroid(&polygon) {
+                                if overflowed() {
+                                    return Err(Error::GeometryOverflow);
+                                }
+                                if let Some(c) = Centroid::of(&polygon) {
                                     mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?;
                                 }
                             }

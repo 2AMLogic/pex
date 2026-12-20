@@ -107,7 +107,7 @@
 //! | Bar | 100 by 5, full-width edge ends | any | `R_sq * 20` to 1e-9 |
 //! | 45° bar | L = 24√2, W = 6√2, full-width ends | 3, 1.5, 0.75, 0.375 | relative errors 7.03%, 3.72%, 1.92%, 0.97% |
 //! | 3:4 bar | L = 20, W = 5 along (4, 3), full-width ends | 3, 1.5, 0.75, 0.375, 0.1875 | relative errors 10.45%, 6.32%, 3.38%, 1.77%, 0.90% |
-//! | Taper | 24 long, 4 to 10 wide, sides at slope 1/8 | 2, 1, 0.5, 0.25 | 3.6700, 3.6748, 3.6782, 3.6804 squares against 3.6842 |
+//! | Taper | 24 long, 4 to 10 wide, sides at slope 1/8 | 2, 1, 0.5, 0.25 | 3.6700, 3.6748, 3.6782, 3.6804 squares |
 //! | Bend | legs 50 by 10, see the tests | 1, 0.5, 0.25 | 0.5749, 0.5651, 0.5612 squares |
 //! | Slotted strap | 40 by 10, two 20 by 1 slots | 1, tips 1/2, 1/4, 1/8 | 4.5455, 4.5332, 4.5281, 4.5261 squares |
 //!
@@ -116,22 +116,18 @@
 //! sits in the cells touching the slot tips, 1.23 and 1.49 times the largest
 //! density elsewhere on the last two meshes.
 //!
-//! The sides of the taper meet at an apex that both ends are perpendicular
-//! to, so it is a sector `16 <= r <= 40` of half-angle `arctan(1/8)` about
-//! that apex; the current is radial and the exact value is
-//! `R_sq ln(40 / 16) / (2 arctan(1/8))`, 3.6842 squares, with the bars of
-//! the narrowest and widest widths, 6 and 2.4 squares, as bounds.
+//! Straight, full-width contacts hold each end of the taper at one potential.
+//! Uniform bars of length 24 and widths 10 and 4 bound its resistance at
+//! 2.4 and 6 squares. The changes between successive meshes shrink from
+//! 0.0048 to 0.0035 to 0.0022 squares.
 //!
 //! # Convergence near oblique edges
 //!
-//! Both rotated bars and the taper have walls that cut through the cells,
-//! and there the centroid connections are skew to the openings. The error
-//! of the two-point flux (1) sits in that layer of cells, whose share of
-//! the current path is proportional to the cell edge, so it is first order
-//! in the mesh: each halving of the mesh leaves 0.61, 0.54, 0.52 and 0.51
-//! of the previous error on the 3:4 bar, 0.53, 0.52 and 0.51 on the 45
-//! degree bar and 0.66, 0.63 and 0.63 on the taper. All three approach
-//! their exact values from below.
+//! Along an oblique wall the centroid connections are skew to the openings.
+//! The affected layer of cells narrows with the cell edge. The rotated bars
+//! show first-order convergence from below to their known aspect ratios.
+//! Each mesh halving leaves 0.61, 0.54, 0.52 and 0.51 of the previous
+//! error on the 3:4 bar, and 0.53, 0.52 and 0.51 on the 45 degree bar.
 
 use std::fmt;
 

@@ -1087,21 +1087,23 @@ fn strips_of_many_slopes_converge_from_below() {
     let mut worst = [0.0f64; 2];
     for (run, rise) in directions {
         for sign in [-1, 1] {
-            let bar = oblique_strip(run, sign * rise, 4, 1);
+            let rise = sign * rise;
+            let bar = oblique_strip(run, rise, 4, 1);
             let width = ((run * run + rise * rise) as f64).sqrt();
             let mut errors = [0.0f64; 2];
             for (k, error) in errors.iter_mut().enumerate() {
                 let h = width / (2.0 * (k as f64 + 1.0));
                 let r = extract(&bar, &cells(h), &Solver::default()).unwrap();
-                *error = (r.effective_resistance_at(0, 1) / (4.0 * R_SQ) - 1.0).abs();
+                *error = 1.0 - r.effective_resistance_at(0, 1) / (4.0 * R_SQ);
+                assert!(*error > 0.0, "slope {rise}/{run}, h={h}: deficit {error}");
             }
             eprintln!(
-                "strip slope {sign}{rise}/{run}, W/2 and W/4 cells: relative errors {:.5}, {:.5}",
+                "strip slope {rise}/{run}, W/2 and W/4 cells: relative errors {:.5}, {:.5}",
                 errors[0], errors[1]
             );
             assert!(
                 errors[1] <= 0.75 * errors[0],
-                "slope {sign}{rise}/{run}: {errors:?}"
+                "slope {rise}/{run}: {errors:?}"
             );
             worst[0] = worst[0].max(errors[0]);
             worst[1] = worst[1].max(errors[1] / errors[0]);
@@ -1115,45 +1117,23 @@ fn strips_of_many_slopes_converge_from_below() {
 }
 
 #[test]
-fn tapered_trace_is_bracketed_and_converges_to_the_wedge_value() {
-    // The sides of a linear taper meet in an apex, and the ends are
-    // perpendicular to the axis through it: the taper is the sector
-    // `16 <= r <= 40`, `|theta| <= alpha` about the apex (-16, 0), with
-    // `tan(alpha) = 1/8`. The potential is `A + B ln r`, the current is
-    // radial, and
-    //
-    //     R = R_sq ln(40 / 16) / (2 alpha) = 3.6842 squares.
-    //
-    // With equipotential ends, adding metal can only lower a resistance, so
-    // the taper lies between the bars of its narrowest and widest widths,
-    // 24 / 4 = 6 and 24 / 10 = 2.4 squares.
-    let alpha = (1.0_f64 / 8.0).atan();
-    let exact = (40.0_f64 / 16.0).ln() / (2.0 * alpha) * R_SQ;
-    let mut previous = f64::INFINITY;
-    for h in [2.0, 1.0, 0.5, 0.25] {
-        let r = extract(&tapered_trace(), &cells(h), &Solver::default()).unwrap();
-        let r_ab = r.effective_resistance_at(0, 1);
-        eprintln!(
-            "tapered trace h={h} µm: R_ab = {r_ab} ohm, {} squares",
-            r_ab / R_SQ
-        );
-        assert!(
-            2.4 * R_SQ < r_ab && r_ab < 6.0 * R_SQ,
-            "h {h}: R_ab = {r_ab}"
-        );
-        let error = (r_ab - exact).abs();
-        eprintln!("tapered trace h={h} µm: relative error {}", error / exact);
-        assert!(
-            error < previous,
-            "h {h}: error {error} not below {previous}"
-        );
-        previous = error;
-    }
-    assert!(
-        previous <= 0.002 * exact,
-        "finest mesh: relative error {}",
-        previous / exact
-    );
+fn tapered_trace_is_bracketed_and_converges_under_refinement() {
+    // With straight, full-width contacts, adding metal lowers the resistance.
+    // The bars of widths 4 and 10 bound the taper on every mesh.
+    let [coarse, second, third, fine] = [2.0, 1.0, 0.5, 0.25].map(|h| {
+        let result = extract(&tapered_trace(), &cells(h), &Solver::default()).unwrap();
+        let r = result.effective_resistance_at(0, 1) / R_SQ;
+        eprintln!("tapered trace h={h} µm: {r:.6} squares");
+        assert!(2.4 < r && r < 6.0, "h={h}: {r} squares");
+        r
+    });
+    let changes = [
+        (second - coarse).abs(),
+        (third - second).abs(),
+        (fine - third).abs(),
+    ];
+    assert!(changes.windows(2).all(|d| d[1] < d[0]), "{changes:?}");
+    assert!(changes[2] < 0.001 * fine, "finest change: {changes:?}");
 }
 
 /// A triangle whose sides have slopes 1/6, -8/9 and 10/3, each one a
@@ -1289,6 +1269,31 @@ fn oblique_end_contact_uses_its_physical_length_and_normal_distance() {
         extract(&triangle, &cells(1.0), &Solver::default()),
         Err(Error::TerminalOffBoundary(1))
     ));
+}
+
+#[test]
+fn thin_oblique_contacts_give_the_same_response_after_reflection() {
+    // The two long edges are separated by 1 / |AB|. In Cartesian coordinates
+    // the normal projection of the centroid loses this separation to rounding.
+    let responses = [1_i64, -1].map(|sign| {
+        let p = |x, y| Point::new(x, sign * y);
+        let a = p(0, 0);
+        let b = p(60_000_000, 59_999_999);
+        let c = p(60_000_001, 60_000_000);
+        let d = p(1, 1);
+        let mut plate = conductor(
+            vec![a, b, c, d],
+            vec![Terminal::edge("ab", a, b), Terminal::edge("dc", d, c)],
+        );
+        plate.sheet_resistance = 1.0;
+        let result = extract(&plate, &base_mesh(), &Solver::default()).unwrap();
+        let resistance = result.effective_resistance_at(0, 1);
+        assert!(resistance.is_finite() && resistance > 0.0, "{resistance}");
+        resistance
+    });
+    let [r, reflected] = responses;
+    eprintln!("thin oblique strip: {r:.12e} ohm, reflected {reflected:.12e} ohm");
+    assert!((r - reflected).abs() <= 1e-12 * r, "{responses:?}");
 }
 
 #[test]
