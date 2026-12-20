@@ -7,9 +7,10 @@ stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 **Current status.** The `pex::resistance` sheet-resistance solver accepts one
 conductor layer outlined and slotted by polygons with integer vertices and
 edges of any slope, not only horizontal, vertical, and 45°. It
-returns a multi-terminal conductance matrix and pairwise effective resistances.
-End-to-end layout extraction, capacitance extraction, via arrays, and netlist
-writers are still planned.
+returns a multi-terminal conductance matrix and pairwise effective resistances,
+and `pex::spice` writes that network as a SPICE `.subckt` with a JSON report
+of the port mapping, matrices and diagnostics. End-to-end layout extraction,
+capacitance extraction, via arrays, and SPEF writers are still planned.
 
 ## Why build this
 
@@ -51,8 +52,9 @@ geometry, dielectric stackup descriptions, and
    invariants (`C_ij == C_ji`, positive definiteness).
 5. **RC network reduction (TICER).** Configurable time-constant threshold
    preserving DC conductance and total node/coupling charge.
-6. **SPICE `.subckt` and IEEE 1481 SPEF writers** with back-annotated port
-   mapping and JSON extraction reports.
+6. **SPICE `.subckt` and IEEE 1481 SPEF writers (SPICE `.subckt`
+   implemented)** with back-annotated port mapping and JSON extraction
+   reports; the SPEF writer waits for the capacitance extractor.
 
 ## Correctness
 
@@ -65,6 +67,13 @@ geometries, solver settings, references, and results are in the
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
+
+`cargo test --test resistance -- spice subckt subcircuit json ngspice` checks
+the writers of `pex::spice`: the resistor cards of a written subcircuit
+rebuild the extracted conductance matrix, every resistance reads back bit for
+bit, the subcircuit and the JSON report are byte for byte deterministic, and
+with ngspice on `PATH` the port currents of the written subcircuit match the
+columns of that matrix.
 
 ## Licence
 
