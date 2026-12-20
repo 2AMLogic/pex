@@ -502,6 +502,7 @@ pub struct Extraction {
     /// joins every terminal.
     pub edges: Vec<ResistorEdge>,
     pub diagnostics: Diagnostics,
+    sheet_resistance: f64,
     mesh: Mesh,
     solver: Solver,
 }
@@ -509,6 +510,12 @@ pub struct Extraction {
 impl Extraction {
     pub fn terminal_count(&self) -> usize {
         self.terminals.len()
+    }
+
+    /// Sheet resistance of the conductor, in ohms per square, that every
+    /// conductance and resistance above is scaled to.
+    pub fn sheet_resistance(&self) -> f64 {
+        self.sheet_resistance
     }
 
     pub fn conductance_at(&self, row: usize, column: usize) -> f64 {
@@ -1155,6 +1162,7 @@ pub fn extract(
             passivity_correction: passivity_correction / sheet_resistance,
             row_sum_error: row_sum_error / sheet_resistance,
         },
+        sheet_resistance,
         mesh,
         solver: *solver,
     })
