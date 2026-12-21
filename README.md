@@ -9,7 +9,10 @@ conductor layer outlined and slotted by polygons with integer vertices and
 edges of any slope, not only horizontal, vertical, and 45°. It
 returns a multi-terminal conductance matrix and pairwise effective resistances,
 and `pex::spice` writes that network as a SPICE `.subckt` with a JSON report
-of the port mapping, matrices and diagnostics. End-to-end layout extraction,
+of the port mapping, matrices and diagnostics. The `pex::stackup` module loads
+and validates dielectric, conductor and via layers from TOML or JSON, and
+`pex::benchmarks` and `pex::verify` provide analytic RC references and physical
+invariant checks. End-to-end layout extraction,
 capacitance extraction, via arrays, and SPEF writers are still planned.
 
 ## Why build this
@@ -37,13 +40,14 @@ geometry, dielectric stackup descriptions, and
 
 ## The plan
 
-1. **Analytic benchmark harness.** Canonical 2D/3D conductor configurations
+1. **Analytic benchmark harness (implemented).** Canonical 2D/3D conductor configurations
    (parallel plate, microstrip, coplanar strips, crossing bus, Kelvin via
    chain, slotted resistor) with exact or published field-solver reference
    values.
-2. **Stackup and geometry model.** Planar dielectric layers, conductor
-   thickness/resistivity/etch bias, and GDS/OASIS polygon + connectivity
-   ingestion.
+2. **Stackup and geometry model (partially implemented).** Validated TOML and
+   JSON stackups describe planar dielectric layers, conductor thickness, sheet
+   resistance, etch bias and via cuts. GDS/OASIS polygon and connectivity
+   ingestion remains planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Resistance extraction for multi-cut via arrays remains.

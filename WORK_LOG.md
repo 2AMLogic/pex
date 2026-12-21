@@ -8,6 +8,8 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-21
 
+- **PR #9**: feat: add pex::stackup loader for TOML and JSON process stackups
+- **Issue #4** (closed): Load and validate planar process stackups in TOML and JSON
 - **PR #8**: feat: add analytic RC benchmarks and matrix validators
 - **Issue #2** (closed): Analytic 2D/3D RC benchmark harness and physical invariant test suite
 

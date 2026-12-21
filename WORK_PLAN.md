@@ -7,30 +7,30 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T15:13:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T04:44:02Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#46**: Bump Repo Skills 0.29.20 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#7**: Stitch multilayer sheet-resistance meshes through via cuts
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#4**: Load and validate planar process stackups in TOML and JSON
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#7**: Stitch multilayer sheet-resistance meshes through via cuts
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,28 +42,27 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#2**: Analytic 2D/3D RC benchmark harness and physical invariant test suite
-- **#4**: Load and validate planar process stackups in TOML and JSON
+- **#38**: Replace the SPICE report test JSON parser with serde_json
+- **#40**: Mesh multilayer conductor polygons into capacitance surface panels
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#47**: test: parse the SPICE report tests' JSON with serde_json
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#8**: feat: add analytic RC benchmarks and matrix validators — closes #2
-- **#9**: feat: add pex::stackup loader for TOML and JSON process stackups — closes #4
+- **#46**: Bump Repo Skills 0.29.20 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#2**: Analytic 2D/3D RC benchmark harness and physical invariant test suite *(curated)*
-- **#4**: Load and validate planar process stackups in TOML and JSON *(curated)*
+- **#7**: Stitch multilayer sheet-resistance meshes through via cuts *(curated)*
+- **#40**: Mesh multilayer conductor polygons into capacitance surface panels *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -77,14 +76,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| Operator merge-risk holds | 1 |
+| Very important | 1 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 2 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
+| Held, no other bucket | 7 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
