@@ -103,7 +103,6 @@ use std::fmt;
 use crate::resistance::Extraction;
 
 mod json;
-use json::Value;
 
 /// An error of the writers.
 #[derive(Debug, Clone, PartialEq)]
@@ -398,108 +397,7 @@ pub fn write_subckt(extraction: &Extraction, name: &str) -> Result<String, Error
 /// As [`write_subckt`].
 pub fn write_report(extraction: &Extraction, name: &str) -> Result<String, Error> {
     let subcircuit = Subcircuit::new(extraction, name)?;
-    let diagnostics = &extraction.diagnostics;
-    let ports: Vec<Value> = extraction
-        .terminals
-        .iter()
-        .zip(&subcircuit.nodes)
-        .enumerate()
-        .map(|(index, (name, node))| {
-            Value::Object(vec![
-                ("index", Value::Count(index)),
-                ("name", Value::text(name)),
-                ("node", Value::text(node)),
-            ])
-        })
-        .collect();
-    let resistors: Vec<Value> = extraction
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(k, edge)| {
-            Value::Object(vec![
-                ("name", Value::text(format!("R{}", k + 1))),
-                ("a", Value::Count(edge.a)),
-                ("b", Value::Count(edge.b)),
-                ("node_a", Value::text(&subcircuit.nodes[edge.a])),
-                ("node_b", Value::text(&subcircuit.nodes[edge.b])),
-                ("conductance_s", Value::Number(edge.conductance)),
-                ("resistance_ohm", Value::Number(edge.resistance)),
-            ])
-        })
-        .collect();
-    let report = Value::Object(vec![
-        ("schema", Value::text("pex-extraction-report")),
-        ("schema_version", Value::Count(1)),
-        ("pex_version", Value::text(env!("CARGO_PKG_VERSION"))),
-        ("subcircuit", Value::text(&subcircuit.name)),
-        (
-            "sheet_resistance_ohm_per_square",
-            Value::Number(extraction.sheet_resistance()),
-        ),
-        ("ports", Value::Array(ports)),
-        (
-            "conductance_s",
-            matrix(extraction.terminal_count(), &extraction.conductance),
-        ),
-        (
-            "effective_resistance_ohm",
-            matrix(
-                extraction.terminal_count(),
-                &extraction.effective_resistance,
-            ),
-        ),
-        ("resistors", Value::Array(resistors)),
-        (
-            "diagnostics",
-            Value::Object(vec![
-                ("cells", Value::Count(diagnostics.cells)),
-                ("unknowns", Value::Count(diagnostics.unknowns)),
-                (
-                    "iterations",
-                    Value::Array(
-                        diagnostics
-                            .iterations
-                            .iter()
-                            .map(|done| Value::Count(*done))
-                            .collect(),
-                    ),
-                ),
-                (
-                    "residuals",
-                    Value::Array(
-                        diagnostics
-                            .residuals
-                            .iter()
-                            .map(|residual| Value::Number(*residual))
-                            .collect(),
-                    ),
-                ),
-                (
-                    "symmetry_error_s",
-                    Value::Number(diagnostics.symmetry_error),
-                ),
-                (
-                    "passivity_correction_s",
-                    Value::Number(diagnostics.passivity_correction),
-                ),
-                ("row_sum_error_s", Value::Number(diagnostics.row_sum_error)),
-            ]),
-        ),
-    ]);
-    Ok(report.write())
-}
-
-/// `entries` as a row-major matrix object of `n` rows and `n` columns.
-fn matrix(n: usize, entries: &[f64]) -> Value {
-    Value::Object(vec![
-        ("rows", Value::Count(n)),
-        ("columns", Value::Count(n)),
-        (
-            "row_major",
-            Value::Array(entries.iter().map(|value| Value::Number(*value)).collect()),
-        ),
-    ])
+    Ok(json::write(extraction, &subcircuit))
 }
 
 #[cfg(test)]

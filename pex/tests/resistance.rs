@@ -10,7 +10,8 @@ use std::fs;
 use std::process::Command;
 
 use pex::resistance::{
-    extract, Conductor, Error, Extraction, MeshControl, Point, RefineRegion, Solver, Terminal,
+    extract, Conductor, Diagnostics, Error, Extraction, MeshControl, Point, RefineRegion,
+    ResistorEdge, Solver, Terminal,
 };
 use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError};
 use serde_json::Value;
@@ -2290,6 +2291,157 @@ fn json_report_is_the_netlist_and_the_extraction_in_json() {
         json.member("row_sum_error_s").number().to_bits(),
         diagnostics.row_sum_error.to_bits()
     );
+}
+
+#[test]
+fn json_report_bytes_are_a_compatibility_fixture() {
+    // The report is read as bytes by whatever consumes it, so its layout is a
+    // contract: the member order, two spaces of indentation per level and one
+    // member or item per line, a name written as the exact JSON string of the
+    // original, escapes included, and a number in the shortest decimal that
+    // reads back, plain from `1e-4` up to `1e16` in magnitude and in
+    // scientific notation outside. Every number is chosen, not extracted.
+    let mut plate = three_terminal_plate();
+    plate.sheet_resistance = 4e-9;
+    let mut result = extract(&plate, &cells(1.0), &Solver::default()).unwrap();
+    result.terminals = strings(&["1v8", "a\"b\\c\n\u{1f}\u{8}\u{c}\r\t\u{7f}\u{e9}", "GND"]);
+    result.conductance = [
+        [1.5e-7, -0.0, 4e-9],
+        [-0.0, 0.0001, 9.999999999999999e-5],
+        [4e-9, 9.999999999999999e-5, 1e16],
+    ]
+    .concat();
+    result.effective_resistance = [
+        [0.0, 0.6, 5.120000000003334e11],
+        [0.6, 0.0, 9999999999999998.0],
+        [5.120000000003334e11, 9999999999999998.0, 0.0],
+    ]
+    .concat();
+    result.edges = vec![
+        ResistorEdge {
+            a: 0,
+            b: 1,
+            conductance: 1.5e20,
+            resistance: 6.666666666666667e-21,
+        },
+        ResistorEdge {
+            a: 1,
+            b: 2,
+            conductance: 0.5,
+            resistance: 2.0,
+        },
+    ];
+    result.diagnostics = Diagnostics {
+        cells: 400,
+        unknowns: 1234,
+        iterations: vec![12, 0, 7],
+        residuals: vec![1e-20, 0.0, 3.5e-5],
+        symmetry_error: 1e-300,
+        passivity_correction: 0.0,
+        row_sum_error: 2.5e-16,
+    };
+    let text = write_report(&result, "plate").unwrap();
+    // The version and the raw DEL U+007F, which a raw string cannot spell,
+    // are joined in.
+    let expected = concat!(
+        r#"{
+  "schema": "pex-extraction-report",
+  "schema_version": 1,
+  "pex_version": ""#,
+        env!("CARGO_PKG_VERSION"),
+        r#"",
+  "subcircuit": "plate",
+  "sheet_resistance_ohm_per_square": 4e-9,
+  "ports": [
+    {
+      "index": 0,
+      "name": "1v8",
+      "node": "n1v8"
+    },
+    {
+      "index": 1,
+      "name": "a\"b\\c\n\u001f\b\f\r\t"#,
+        "\u{7f}",
+        r#"é",
+      "node": "a_b_c________"
+    },
+    {
+      "index": 2,
+      "name": "GND",
+      "node": "nGND"
+    }
+  ],
+  "conductance_s": {
+    "rows": 3,
+    "columns": 3,
+    "row_major": [
+      1.5e-7,
+      -0,
+      4e-9,
+      -0,
+      0.0001,
+      9.999999999999999e-5,
+      4e-9,
+      9.999999999999999e-5,
+      1e16
+    ]
+  },
+  "effective_resistance_ohm": {
+    "rows": 3,
+    "columns": 3,
+    "row_major": [
+      0,
+      0.6,
+      512000000000.3334,
+      0.6,
+      0,
+      9999999999999998,
+      512000000000.3334,
+      9999999999999998,
+      0
+    ]
+  },
+  "resistors": [
+    {
+      "name": "R1",
+      "a": 0,
+      "b": 1,
+      "node_a": "n1v8",
+      "node_b": "a_b_c________",
+      "conductance_s": 1.5e20,
+      "resistance_ohm": 6.666666666666667e-21
+    },
+    {
+      "name": "R2",
+      "a": 1,
+      "b": 2,
+      "node_a": "a_b_c________",
+      "node_b": "nGND",
+      "conductance_s": 0.5,
+      "resistance_ohm": 2
+    }
+  ],
+  "diagnostics": {
+    "cells": 400,
+    "unknowns": 1234,
+    "iterations": [
+      12,
+      0,
+      7
+    ],
+    "residuals": [
+      1e-20,
+      0,
+      3.5e-5
+    ],
+    "symmetry_error_s": 1e-300,
+    "passivity_correction_s": 0,
+    "row_sum_error_s": 2.5e-16
+  }
+}
+"#
+    );
+    assert_eq!(text, expected);
 }
 
 #[test]
