@@ -1150,6 +1150,71 @@ fn geometry_below_the_arithmetic_is_refused() {
 }
 
 #[test]
+fn the_panel_limit_bounds_the_whole_mesh() {
+    // A thin sheet counts one face: the 10 by 5 µm plate on 1 nm cells
+    // bounds 5e7 sheets, without the 9e6 walls a finite thickness adds.
+    let plate = || {
+        layout(
+            stackup(),
+            SurfaceConvention::ThinSheet,
+            vec![shape("M1", "a", rect(0.0, 0.0, 10.0, 5.0))],
+        )
+    };
+    assert_eq!(
+        refused(&plate(), &cells(0.001)),
+        Error::MeshTooLarge(50_000_000)
+    );
+
+    // Finite thickness counts two faces and every wall: on 5 nm cells the
+    // plate bounds 2e6 panels per face and 6 000 walls of 60 rows, so
+    // 4 360 000 panels, over the limit its 2e6 sheets would fit.
+    let mut thick = plate();
+    thick.surface = SurfaceConvention::FiniteThickness;
+    assert_eq!(
+        refused(&thick, &cells(0.005)),
+        Error::MeshTooLarge(4_360_000)
+    );
+
+    // Three disjoint thin sheets on 5 nm cells bound 2e6, 2e6 and 1e6
+    // panels: each fits the 4e6 limit, the first two fill it exactly and
+    // the third crosses it. The running bound is reported.
+    let sheets = || {
+        layout(
+            stackup(),
+            SurfaceConvention::ThinSheet,
+            vec![
+                shape("M1", "a", rect(0.0, 0.0, 10.0, 5.0)),
+                shape("M1", "b", rect(20.0, 0.0, 30.0, 5.0)),
+                shape("M1", "c", rect(40.0, 0.0, 45.0, 5.0)),
+            ],
+        )
+    };
+    assert_eq!(
+        refused(&sheets(), &cells(0.005)),
+        Error::MeshTooLarge(5_000_000)
+    );
+}
+
+#[test]
+fn conductor_ids_compare_byte_for_byte() {
+    // Surrounding whitespace is part of an ID: `a` and `a ` are two
+    // equipotentials, and the third shape rejoins the first.
+    let geometry = layout(
+        stackup(),
+        SurfaceConvention::ThinSheet,
+        vec![
+            shape("M1", "a", rect(0.0, 0.0, 10.0, 10.0)),
+            shape("M1", "a ", rect(20.0, 0.0, 30.0, 10.0)),
+            shape("M1", "a", rect(40.0, 0.0, 50.0, 10.0)),
+        ],
+    );
+    let mesh = ok(&geometry, &base_mesh());
+    assert_eq!(mesh.conductors, ["a", "a "]);
+    let conductors: Vec<usize> = mesh.panels.iter().map(|p| p.conductor).collect();
+    assert_eq!(conductors, [0, 1, 0]);
+}
+
+#[test]
 fn an_empty_layout_meshes_to_nothing() {
     let geometry = layout(stackup(), SurfaceConvention::FiniteThickness, Vec::new());
     let mesh = ok(&geometry, &cells(1.0));

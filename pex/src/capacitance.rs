@@ -219,7 +219,10 @@ pub struct Shape {
     /// Name of a conductor layer of the stackup, which fixes the height.
     pub layer: String,
     /// ID of the electrical conductor the shape belongs to. Shapes that
-    /// share an ID are one equipotential.
+    /// share an ID are one equipotential. IDs are compared byte for byte,
+    /// surrounding whitespace included: `"a"` and `"a "` name two
+    /// conductors, and an ID of whitespace only is invalid, an
+    /// [`Error::BlankConductor`].
     pub conductor: String,
     /// Closed simple polygon of integer vertices and edges of any slope,
     /// either orientation.
@@ -339,7 +342,9 @@ pub enum Error {
     /// line. The mesh is refused, not rounded.
     GeometryOverflow { shape: usize },
     /// The mesh would hold up to `0` panels, above what this build
-    /// assembles. The count is an upper bound on the refined panels.
+    /// assembles. The count is the running upper bound on the refined
+    /// panels of the shapes in input order, at the first shape that takes
+    /// it over the limit; no panel has been cut.
     MeshTooLarge(usize),
 }
 
@@ -836,20 +841,41 @@ struct Meshing {
     edge_um: f64,
     /// Metres per database unit.
     dbu_m: f64,
+    /// Panels the whole mesh may hold.
+    max_panels: usize,
 }
 
 impl Meshing {
-    fn shape(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
-        let faces = match self.convention {
-            SurfaceConvention::ThinSheet => 1,
-            SurfaceConvention::FiniteThickness => 2,
-        };
-        let walls = shape.wall_count(self.edge_dbu, self.edge_um);
-        let bound = shape.face_bound(self.edge_dbu)?;
-        let total = walls.saturating_add(bound.saturating_mul(faces));
-        if total > MAX_PANELS {
-            return Err(Error::MeshTooLarge(total));
+    /// An upper bound on the panels of the shape under the convention:
+    /// the one sheet of a thin sheet, the two faces and the walls of a
+    /// finite thickness.
+    fn bound(&self, shape: &Prepared) -> Result<usize, Error> {
+        let faces = shape.face_bound(self.edge_dbu)?;
+        Ok(match self.convention {
+            SurfaceConvention::ThinSheet => faces,
+            SurfaceConvention::FiniteThickness => faces
+                .saturating_mul(2)
+                .saturating_add(shape.wall_count(self.edge_dbu, self.edge_um)),
+        })
+    }
+
+    /// Sums the bounds of the shapes in input order and refuses the mesh
+    /// at the first shape that takes the running total above
+    /// `self.max_panels`, before any panel is cut; a total equal to the
+    /// limit is allowed. A shape over the limit on its own is refused the
+    /// same way, as the total is at least its own bound.
+    fn preflight(&self, shapes: &[Prepared]) -> Result<(), Error> {
+        let mut total = 0usize;
+        for shape in shapes {
+            total = total.saturating_add(self.bound(shape)?);
+            if total > self.max_panels {
+                return Err(Error::MeshTooLarge(total));
+            }
         }
+        Ok(())
+    }
+
+    fn shape(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
         let footprint = shape.footprint(self.edge_dbu)?;
         self.faces(shape, &footprint, panels)?;
         self.walls(shape, panels)
@@ -979,9 +1005,20 @@ impl Conductors {
 /// # Errors
 ///
 /// Every setting, layer, geometry and overlap fault is an [`Error`], and
-/// so is a mesh above the build's panel limit or a panel too small for
-/// the output arithmetic; nothing is returned for a refused geometry.
+/// so is a mesh whose shapes together bound more panels than this build
+/// assembles, a bound summed over the shapes before any panel is cut, or
+/// a panel too small for the output arithmetic; nothing is returned for
+/// a refused geometry.
 pub fn mesh(geometry: &Geometry<'_>, control: &MeshControl) -> Result<PanelMesh, Error> {
+    mesh_within(geometry, control, MAX_PANELS)
+}
+
+/// [`mesh`] under a panel limit of `max_panels` in place of [`MAX_PANELS`].
+fn mesh_within(
+    geometry: &Geometry<'_>,
+    control: &MeshControl,
+    max_panels: usize,
+) -> Result<PanelMesh, Error> {
     if !(geometry.dbu_um.is_finite() && geometry.dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(geometry.dbu_um));
     }
@@ -1043,7 +1080,9 @@ pub fn mesh(geometry: &Geometry<'_>, control: &MeshControl) -> Result<PanelMesh,
         edge_dbu: control.max_edge_um / geometry.dbu_um,
         edge_um: control.max_edge_um,
         dbu_m: geometry.dbu_um * MICROMETRE,
+        max_panels,
     };
+    meshing.preflight(&shapes)?;
     let mut panels = Vec::new();
     for shape in &shapes {
         meshing.shape(shape, &mut panels)?;
@@ -1052,4 +1091,154 @@ pub fn mesh(geometry: &Geometry<'_>, control: &MeshControl) -> Result<PanelMesh,
         conductors: conductors.names,
         panels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STACKUP: &str = r#"
+dielectrics = []
+vias = []
+
+[[conductors]]
+name = "M1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 0.5
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+"#;
+
+    /// A `w` by `h` µm rectangle with its lower left corner at `x`, `y`
+    /// µm, cut on 1 µm cells: `w · h` panels per face and `2(w + h)` walls
+    /// of one row, the 0.3 µm thickness of M1.
+    fn plate(x: i64, y: i64, w: i64, h: i64, conductor: &str) -> Shape {
+        let (x0, y0) = (x * 1000, y * 1000);
+        let (x1, y1) = ((x + w) * 1000, (y + h) * 1000);
+        Shape {
+            layer: "M1".to_owned(),
+            conductor: conductor.to_owned(),
+            outline: vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ],
+            holes: Vec::new(),
+        }
+    }
+
+    /// The mesh of the shapes on 1 µm cells under a limit of `max_panels`.
+    fn within(
+        shapes: Vec<Shape>,
+        surface: SurfaceConvention,
+        max_panels: usize,
+    ) -> Result<PanelMesh, Error> {
+        let stackup = Stackup::from_toml(STACKUP).unwrap();
+        let geometry = Geometry {
+            stackup: &stackup,
+            dbu_um: 0.001,
+            surface,
+            shapes,
+        };
+        mesh_within(&geometry, &MeshControl { max_edge_um: 1.0 }, max_panels)
+    }
+
+    fn count(mesh: &PanelMesh, surface: Surface) -> usize {
+        mesh.panels.iter().filter(|p| p.surface == surface).count()
+    }
+
+    #[test]
+    fn the_limit_applies_to_the_whole_mesh() {
+        // The 4 by 2 and the 2 by 1 µm sheets bound 8 and 2 panels: each
+        // fits a limit of 9, together they cross it with 10.
+        let (a, b) = (plate(0, 0, 4, 2, "a"), plate(10, 0, 2, 1, "b"));
+        assert_eq!(
+            within(vec![a.clone(), b.clone()], SurfaceConvention::ThinSheet, 9),
+            Err(Error::MeshTooLarge(10))
+        );
+
+        // A bound equal to the limit is allowed, and the shapes keep their
+        // order: 8 sheets of `a`, then 2 of `b`.
+        let mesh = within(vec![a.clone(), b.clone()], SurfaceConvention::ThinSheet, 10).unwrap();
+        assert_eq!(mesh.conductors, ["a", "b"]);
+        let conductors: Vec<usize> = mesh.panels.iter().map(|p| p.conductor).collect();
+        assert_eq!(conductors, [0, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+
+        // A third sheet of one panel crosses the limit of 10.
+        let c = plate(20, 0, 1, 1, "c");
+        assert_eq!(
+            within(vec![a, b, c], SurfaceConvention::ThinSheet, 10),
+            Err(Error::MeshTooLarge(11))
+        );
+    }
+
+    #[test]
+    fn a_shape_over_the_limit_on_its_own_is_refused() {
+        // 8 sheets over a limit of 7, and 28 panels of a finite thickness
+        // over 27.
+        for (surface, bound, limit) in [
+            (SurfaceConvention::ThinSheet, 8, 7),
+            (SurfaceConvention::FiniteThickness, 28, 27),
+        ] {
+            assert_eq!(
+                within(vec![plate(0, 0, 4, 2, "a")], surface, limit),
+                Err(Error::MeshTooLarge(bound))
+            );
+        }
+        // Refused before any panel is cut: a 1 µm sheet the limit admits
+        // in front of it changes the reported bound, not the refusal.
+        let (a, b) = (plate(0, 0, 1, 1, "a"), plate(10, 0, 4, 2, "b"));
+        assert_eq!(
+            within(vec![a, b], SurfaceConvention::ThinSheet, 7),
+            Err(Error::MeshTooLarge(9))
+        );
+    }
+
+    #[test]
+    fn a_thin_sheet_counts_one_face() {
+        // The 8 sheets fit a limit of 8; with the 12 walls a finite
+        // thickness would add they would not.
+        let mesh = within(
+            vec![plate(0, 0, 4, 2, "a")],
+            SurfaceConvention::ThinSheet,
+            8,
+        )
+        .unwrap();
+        assert_eq!(count(&mesh, Surface::Midplane), 8);
+        assert_eq!(count(&mesh, Surface::Sidewall), 0);
+        assert_eq!(count(&mesh, Surface::Top), 0);
+        assert_eq!(count(&mesh, Surface::Bottom), 0);
+    }
+
+    #[test]
+    fn a_finite_thickness_counts_two_faces_and_the_walls() {
+        // Two faces of 8 fit a limit of 16; the 12 walls cross it.
+        let a = || plate(0, 0, 4, 2, "a");
+        assert_eq!(
+            within(vec![a()], SurfaceConvention::FiniteThickness, 16),
+            Err(Error::MeshTooLarge(28))
+        );
+        // One face with the walls would be 20; two are 28.
+        assert_eq!(
+            within(vec![a()], SurfaceConvention::FiniteThickness, 27),
+            Err(Error::MeshTooLarge(28))
+        );
+        let mesh = within(vec![a()], SurfaceConvention::FiniteThickness, 28).unwrap();
+        assert_eq!(count(&mesh, Surface::Top), 8);
+        assert_eq!(count(&mesh, Surface::Bottom), 8);
+        assert_eq!(count(&mesh, Surface::Sidewall), 12);
+
+        // The 2 by 1 µm plate adds 10: 2 by 2 on each face and 6 walls.
+        let b = plate(10, 0, 2, 1, "b");
+        let mesh = within(vec![a(), b.clone()], SurfaceConvention::FiniteThickness, 38).unwrap();
+        assert_eq!(mesh.conductors, ["a", "b"]);
+        assert_eq!(mesh.panels.len(), 38);
+        assert_eq!(
+            within(vec![a(), b], SurfaceConvention::FiniteThickness, 37),
+            Err(Error::MeshTooLarge(38))
+        );
+    }
 }
