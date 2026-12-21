@@ -634,9 +634,82 @@ fn edge_ports(conductor: &Conductor, boundaries: &[Segment]) -> Result<Vec<EdgeP
 }
 
 #[derive(Clone, Copy)]
-enum Node {
+pub(super) enum Node {
     Unknown(usize),
     Port(usize),
+}
+
+/// Mesh nodes touched by one side of a square via cut.
+pub(super) struct Landing {
+    pub endpoint: usize,
+    pub centre: Point,
+    pub width_um: f64,
+    pub dbu_um: f64,
+    pub nodes: Vec<Node>,
+}
+
+/// Exact `units * um` as a lexicographically ordered (exponent, high, low)
+/// key. Both factors are positive and `um` is finite. All keys omit the
+/// same binary64 exponent bias and mantissa scale.
+fn scaled_length(units: u128, um: f64) -> (i32, u128, u128) {
+    let bits = um.to_bits();
+    let exponent = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    // Subnormals have the minimum normal exponent and no implicit leading 1.
+    let significand = u128::from(fraction | (u64::from(exponent != 0) << 52));
+    let unit_shift = units.leading_zeros();
+    let um_shift = significand.leading_zeros();
+    let exponent = exponent.max(1) - (unit_shift + um_shift) as i32;
+
+    // Each factor now has its top bit set, so their full product needs at
+    // most one more left shift to normalize it for comparison.
+    let (low, high) = (units << unit_shift).carrying_mul(significand << um_shift, 0);
+    if high.leading_zeros() == 0 {
+        (exponent, high, low)
+    } else {
+        (exponent - 1, (high << 1) | (low >> 127), low << 1)
+    }
+}
+
+impl Landing {
+    /// A positive gap `num / den` in layout units is inside the footprint
+    /// exactly when `2 * num * dbu_um < den * width_um`. Equality is tangency.
+    fn reaches(&self, num: i128, den: i128) -> bool {
+        num <= 0
+            || scaled_length(2 * num as u128, self.dbu_um)
+                < scaled_length(den as u128, self.width_um)
+    }
+
+    fn overlaps_box(&self, grid: &GridCell) -> bool {
+        let centre = grid.local(self.centre);
+        (0..2).all(|d| self.reaches((-centre[d]).max(centre[d] - grid.size[d]), grid.scale))
+    }
+
+    /// Separating axes of the clipped convex fragment and square: x, y
+    /// and the normals of the two band boundaries. Use the input segments
+    /// for the oblique normals so their equations stay in layout units.
+    fn overlaps_polygon(&self, grid: &GridCell, polygon: &[Vertex], band: &[Segment; 2]) -> bool {
+        let centre = grid.local(self.centre).map(Rational::integer);
+        for d in 0..2 {
+            let (mut lo, mut hi) = (polygon[0][d], polygon[0][d]);
+            for p in &polygon[1..] {
+                lo = lo.min(p[d]);
+                hi = hi.max(p[d]);
+            }
+            let gap = (lo - centre[d]).max(centre[d] - hi) / Rational::integer(grid.scale);
+            if !self.reaches(gap.num, gap.den) {
+                return false;
+            }
+        }
+        band.iter().enumerate().all(|(i, boundary)| {
+            let (dx, dy) = boundary.direction();
+            // For an eastward segment, positive side is above the line.
+            // Metal lies above the lower boundary and below the upper one.
+            let above = dx.signum() * boundary.side(self.centre);
+            let outside = if i == 0 { -above } else { above };
+            self.reaches(outside, dx.abs() + dy.abs())
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -796,7 +869,7 @@ impl Mesh {
         port: Option<usize>,
         edges: &[EdgePort],
         faces: &mut [Vec<Opening>; 4],
-    ) -> Result<(), Error> {
+    ) -> Result<Node, Error> {
         let [w, h] = grid.size;
         let anchor = [Rational::ZERO; 2];
         let node = self.node(grid, anchor, port, || [float(w) / 2.0, float(h) / 2.0])?;
@@ -823,7 +896,7 @@ impl Mesh {
                 });
             }
         }
-        Ok(())
+        Ok(node)
     }
 
     fn add_polygon(
@@ -834,7 +907,7 @@ impl Mesh {
         port: Option<usize>,
         edges: &[EdgePort],
         faces: &mut [Vec<Opening>; 4],
-    ) -> Result<(), Error> {
+    ) -> Result<Node, Error> {
         let anchor = polygon[0];
         let node = self.node(grid, anchor, port, || {
             [0, 1].map(|d| centroid.mean(polygon, |p| (p[d] - anchor[d]).to_f64()))
@@ -881,7 +954,7 @@ impl Mesh {
             }
             a = b;
         }
-        Ok(())
+        Ok(node)
     }
 
     /// Fit the two components of the gradient to face-normal voltage
@@ -923,6 +996,7 @@ pub(super) fn build_mesh(
     conductor: &Conductor,
     boundaries: &[Segment],
     control: &MeshControl,
+    landings: &mut [Landing],
 ) -> Result<Mesh, Error> {
     OVERFLOWED.with(|flag| flag.set(false));
     let [xs, ys] = grid_axes(conductor, control)?;
@@ -951,6 +1025,7 @@ pub(super) fn build_mesh(
     let mut faces: [Vec<Opening>; 4] = Default::default();
     let (mut polygon, mut scratch) = (Vec::new(), Vec::new());
     let mut east = Vec::new();
+    let mut candidates = Vec::new();
     for y in ys {
         for row in y.steps() {
             east.clear();
@@ -985,6 +1060,13 @@ pub(super) fn build_mesh(
                     east.clear();
                     continue;
                 }
+                candidates.clear();
+                candidates.extend(
+                    landings
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| l.overlaps_box(&span).then_some(i)),
+                );
                 let solid = match range {
                     [band] => span.heights_of(band).fills(span.size[1]),
                     _ => false,
@@ -1003,17 +1085,32 @@ pub(super) fn build_mesh(
                             touched[t] = true;
                         }
                         let clipped = (!solid).then(|| grid.heights_of(band));
-                        match clipped {
+                        let (node, partial) = match clipped {
                             Some(band) if !band.fills(grid.size[1]) => {
                                 grid.polygon(band, &mut polygon, &mut scratch);
                                 if overflowed() {
                                     return Err(Error::GeometryOverflow);
                                 }
-                                if let Some(c) = Centroid::of(&polygon) {
-                                    mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?;
-                                }
+                                let Some(c) = Centroid::of(&polygon) else {
+                                    continue;
+                                };
+                                (
+                                    mesh.add_polygon(&polygon, &grid, c, port, &edges, &mut faces)?,
+                                    true,
+                                )
                             }
-                            _ => mesh.add_whole_cell(&grid, whole, port, &edges, &mut faces)?,
+                            _ => (
+                                mesh.add_whole_cell(&grid, whole, port, &edges, &mut faces)?,
+                                false,
+                            ),
+                        };
+                        for &i in &candidates {
+                            let landing = &mut landings[i];
+                            if landing.overlaps_box(&grid)
+                                && (!partial || landing.overlaps_polygon(&grid, &polygon, band))
+                            {
+                                landing.nodes.push(node);
+                            }
                         }
                     }
                     // An overflowed cell is arbitrary: stop before stitching it.

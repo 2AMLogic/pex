@@ -1,5 +1,5 @@
-//! Multi-terminal sheet resistance of one conductor layer whose outline and
-//! slots are polygons with integer vertices and edges of any slope.
+//! Multi-terminal sheet resistance of polygonal conductors. [`extract`] solves one
+//! layer. [`extract_multilayer`] stitches layers through explicit resistive via cuts.
 //!
 //! # Physics
 //!
@@ -12,7 +12,7 @@
 //!
 //! with `V` prescribed on every terminal (equipotential contact) and
 //! `J . n = 0` on every insulated edge, the outer boundary and every slot.
-//! The sheet conductance `1 / R_sq` is a constant factor, so the solve runs
+//! In a single layer the sheet conductance `1 / R_sq` is a constant factor, so the solve runs
 //! with `R_sq = 1` and every conductance is scaled by `1 / R_sq` at the end.
 //!
 //! Coordinates are integers in any unit the caller keeps consistent; the
@@ -210,7 +210,7 @@ pub struct Conductor {
     /// Simple polygons strictly inside the outline, cut out of it, with
     /// edges of any slope as for the outline.
     pub holes: Vec<Vec<Point>>,
-    /// At least two, in the order the results are indexed by.
+    /// In result order. At least two terminals are required across the extraction.
     pub terminals: Vec<Terminal>,
 }
 
@@ -306,6 +306,15 @@ pub enum Error {
         index: usize,
     },
     TooFewTerminals(usize),
+    /// Multilayer geometry requires a finite, positive micrometre scale.
+    InvalidCoordinateScale(f64),
+    /// The cut width, conductance or layer pair is invalid.
+    InvalidViaCut(usize),
+    /// No metal has positive-area overlap with this cut on the named layer.
+    MissingLanding {
+        cut: usize,
+        layer: String,
+    },
     /// The edge of terminal `0` has zero length.
     DegenerateTerminal(usize),
     /// The edge of terminal `0` is not on the conductor boundary.
@@ -385,6 +394,16 @@ impl fmt::Display for Error {
                 write!(f, "terminal {index} repeats an earlier name")
             }
             Self::TooFewTerminals(n) => write!(f, "{n} terminals, at least two are needed"),
+            Self::InvalidCoordinateScale(scale) => {
+                write!(f, "invalid micrometres per coordinate unit: {scale}")
+            }
+            Self::InvalidViaCut(cut) => write!(
+                f,
+                "invalid width, resistance or layer pair for via cut {cut}"
+            ),
+            Self::MissingLanding { cut, layer } => {
+                write!(f, "via cut {cut} has no landing on layer {layer}")
+            }
             Self::DegenerateTerminal(i) => {
                 write!(f, "edge of terminal {i} must have positive length")
             }
@@ -461,7 +480,7 @@ pub struct ResistorEdge {
 pub struct Diagnostics {
     /// Conducting cells of the refined mesh.
     pub cells: usize,
-    /// Conducting cells outside every rectangle terminal, one potential each.
+    /// Independent interior potentials after imposing terminals and via landings.
     pub unknowns: usize,
     /// Conjugate gradient iterations, one per terminal excitation.
     pub iterations: Vec<usize>,
@@ -821,7 +840,33 @@ struct Mesh {
     sheet_conductance: f64,
 }
 
-impl Mesh {
+/// One undirected conductance in the assembled circuit.
+#[derive(Clone, Copy)]
+struct Link {
+    a: usize,
+    b: usize,
+    g: f64,
+}
+
+trait NodalSystem {
+    fn diagonal(&self) -> &[f64];
+    fn apply(&self, x: &[f64]) -> Vec<f64>;
+    fn contacts(&self) -> &[Contact];
+
+    fn terminal_links(&self) -> &[Link] {
+        &[]
+    }
+}
+
+impl NodalSystem for Mesh {
+    fn diagonal(&self) -> &[f64] {
+        &self.diag
+    }
+
+    fn contacts(&self) -> &[Contact] {
+        &self.contacts
+    }
+
     /// `(Ax)_k`: the current leaving unknown `k` towards every neighbour and
     /// terminal, with unit sheet conductance.
     fn apply(&self, x: &[f64]) -> Vec<f64> {
@@ -909,15 +954,17 @@ fn divisions(span: i64, max_cell: f64) -> usize {
     ((ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize).min(MAX_CELLS)
 }
 
-fn check_terminals(terminals: &[Terminal]) -> Result<(), Error> {
-    if terminals.len() < 2 {
-        return Err(Error::TooFewTerminals(terminals.len()));
+fn check_terminals<'a>(terminals: impl Iterator<Item = &'a Terminal> + Clone) -> Result<(), Error> {
+    let count = terminals.clone().count();
+    if count < 2 {
+        return Err(Error::TooFewTerminals(count));
     }
-    for (t, terminal) in terminals.iter().enumerate() {
+    let mut names = std::collections::HashSet::new();
+    for (t, terminal) in terminals.enumerate() {
         if terminal.name.trim().is_empty() {
             return Err(Error::BlankTerminalName(t));
         }
-        if terminals[..t].iter().any(|o| o.name == terminal.name) {
+        if !names.insert(&terminal.name) {
             return Err(Error::DuplicateTerminal { index: t });
         }
         match terminal.shape {
@@ -935,7 +982,8 @@ fn check_terminals(terminals: &[Terminal]) -> Result<(), Error> {
 }
 
 mod cut_cells;
-use cut_cells::build_mesh;
+mod stitch;
+pub use stitch::{extract_multilayer, ViaCut};
 
 struct Converged {
     x: Vec<f64>,
@@ -1056,15 +1104,15 @@ fn cholesky_solve(l: &[f64], n: usize, b: &mut [f64]) {
 /// Solves the interior potentials `G x = b` of `mesh`, where `b` is `-B v`
 /// for a terminal excitation `v` described by `label`.
 fn solve_interior(
-    mesh: &Mesh,
+    mesh: &impl NodalSystem,
     solver: &Solver,
     b: &[f64],
     label: &str,
 ) -> Result<Converged, Error> {
-    let inverse: Vec<f64> = mesh.diag.iter().map(|d| 1.0 / d).collect();
+    let inverse: Vec<f64> = mesh.diagonal().iter().map(|d| 1.0 / d).collect();
     let max_iterations = solver
         .max_iterations
-        .unwrap_or_else(|| 100 + 20 * mesh.centres.len());
+        .unwrap_or_else(|| 100 + 20 * mesh.diagonal().len());
     pcg(solver.tolerance, max_iterations, &inverse, b, |p| {
         mesh.apply(p)
     })
@@ -1107,32 +1155,95 @@ pub fn extract(
     solver: &Solver,
 ) -> Result<Extraction, Error> {
     check_mesh_control(mesh)?;
-    check_terminals(&conductor.terminals)?;
+    check_terminals(conductor.terminals.iter())?;
+    let mesh = layer_mesh(conductor, mesh, &mut [])?;
+    let names = conductor.terminals.iter().map(|t| t.name.clone()).collect();
+    let network = reduce(&mesh, names, mesh.cells, conductor.sheet_resistance, solver)?;
+    Ok(Extraction {
+        terminals: network.terminals,
+        conductance: network.conductance,
+        effective_resistance: network.effective_resistance,
+        edges: network.edges,
+        diagnostics: network.diagnostics,
+        sheet_resistance: conductor.sheet_resistance,
+        mesh,
+        solver: *solver,
+    })
+}
+
+fn layer_mesh(
+    conductor: &Conductor,
+    control: &MeshControl,
+    landings: &mut [cut_cells::Landing],
+) -> Result<Mesh, Error> {
     let (outline, holes) = validate_conductor(conductor)?;
     let boundaries: Vec<_> = outline
         .into_iter()
         .chain(holes.into_iter().flatten())
         .collect();
-    let mesh = build_mesh(conductor, &boundaries, mesh)?;
+    cut_cells::build_mesh(conductor, &boundaries, control, landings)
+}
 
-    let n_t = conductor.terminals.len();
+/// Reduced terminal network of a coupled extraction, in physical units.
+#[derive(Debug, Clone)]
+pub struct TerminalNetwork {
+    /// Layer input order, then terminal order within each conductor.
+    pub terminals: Vec<String>,
+    /// Row-major terminal admittance matrix in siemens.
+    pub conductance: Vec<f64>,
+    /// Row-major pairwise resistances in ohms with the other terminals floating.
+    pub effective_resistance: Vec<f64>,
+    /// Equivalent resistor edges after eliminating all interior nodes.
+    pub edges: Vec<ResistorEdge>,
+    pub diagnostics: Diagnostics,
+}
+
+impl TerminalNetwork {
+    pub fn terminal_count(&self) -> usize {
+        self.terminals.len()
+    }
+
+    pub fn conductance_at(&self, row: usize, column: usize) -> f64 {
+        self.conductance[row * self.terminal_count() + column]
+    }
+
+    pub fn effective_resistance_at(&self, row: usize, column: usize) -> f64 {
+        self.effective_resistance[row * self.terminal_count() + column]
+    }
+}
+
+fn reduce(
+    mesh: &impl NodalSystem,
+    terminals: Vec<String>,
+    cells: usize,
+    resistance_scale: f64,
+    solver: &Solver,
+) -> Result<TerminalNetwork, Error> {
+    let n_t = terminals.len();
     let mut raw = vec![0.0; n_t * n_t];
     let mut iterations = Vec::with_capacity(n_t);
     let mut residuals = Vec::with_capacity(n_t);
-    for (t, terminal) in conductor.terminals.iter().enumerate() {
-        let mut b = vec![0.0; mesh.centres.len()];
-        for c in &mesh.contacts {
+    for (t, terminal) in terminals.iter().enumerate() {
+        let mut b = vec![0.0; mesh.diagonal().len()];
+        for c in mesh.contacts() {
             if c.terminal == t {
                 b[c.cell] += c.g;
             }
         }
-        let solved = solve_interior(&mesh, solver, &b, &terminal.name)?;
-        for c in &mesh.contacts {
+        let solved = solve_interior(mesh, solver, &b, terminal)?;
+        for c in mesh.contacts() {
             let v = if c.terminal == t { 1.0 } else { 0.0 };
             raw[c.terminal * n_t + t] += c.g * (v - solved.x[c.cell]);
         }
         iterations.push(solved.iterations);
         residuals.push(solved.residual);
+    }
+
+    for &Link { a, b, g } in mesh.terminal_links() {
+        raw[a * n_t + a] += g;
+        raw[b * n_t + b] += g;
+        raw[a * n_t + b] -= g;
+        raw[b * n_t + a] -= g;
     }
 
     let mut symmetry_error = 0.0f64;
@@ -1169,11 +1280,10 @@ pub fn extract(
         conductance[s * n_t + s] = -conductance[s * n_t..s * n_t + n_t].iter().sum::<f64>();
     }
 
-    let sheet_resistance = conductor.sheet_resistance;
     let mut edges = Vec::new();
     for a in 0..n_t {
         for b in a + 1..n_t {
-            let g = -conductance[a * n_t + b] / sheet_resistance;
+            let g = -conductance[a * n_t + b] / resistance_scale;
             if g > 0.0 {
                 edges.push(ResistorEdge {
                     a,
@@ -1210,25 +1320,22 @@ pub fn extract(
                 inverse_y[i * n_t + i] + inverse_y[j * n_t + j] - 2.0 * inverse_y[i * n_t + j];
         }
     }
-    Ok(Extraction {
-        terminals: conductor.terminals.iter().map(|t| t.name.clone()).collect(),
-        conductance: conductance.iter().map(|y| y / sheet_resistance).collect(),
+    Ok(TerminalNetwork {
+        terminals,
+        conductance: conductance.iter().map(|y| y / resistance_scale).collect(),
         effective_resistance: effective_resistance
             .iter()
-            .map(|r| r * sheet_resistance)
+            .map(|r| r * resistance_scale)
             .collect(),
         edges,
         diagnostics: Diagnostics {
-            cells: mesh.cells,
-            unknowns: mesh.centres.len(),
+            cells,
+            unknowns: mesh.diagonal().len(),
             iterations,
             residuals,
-            symmetry_error: symmetry_error / sheet_resistance,
-            passivity_correction: passivity_correction / sheet_resistance,
-            row_sum_error: row_sum_error / sheet_resistance,
+            symmetry_error: symmetry_error / resistance_scale,
+            passivity_correction: passivity_correction / resistance_scale,
+            row_sum_error: row_sum_error / resistance_scale,
         },
-        sheet_resistance,
-        mesh,
-        solver: *solver,
     })
 }

@@ -4,16 +4,17 @@ A from-scratch, MIT-licensed Rust layout parasitic resistance and capacitance
 (RC) extraction engine. Its goal is to turn physical IC polygons and dielectric
 stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 
-**Current status.** The `pex::resistance` sheet-resistance solver accepts one
-conductor layer outlined and slotted by polygons with integer vertices and
-edges of any slope, not only horizontal, vertical, and 45°. It
-returns a multi-terminal conductance matrix and pairwise effective resistances,
-and `pex::spice` writes that network as a SPICE `.subckt` with a JSON report
+**Current status.** The `pex::resistance` solver meshes polygonal conductors
+with integer vertices, slots and edges of any slope. `extract_multilayer`
+connects those meshes through explicit cuts defined by a process stackup.
+Both extraction paths return a multi-terminal conductance matrix, pairwise
+effective resistances and equivalent resistor edges. For a single layer,
+`pex::spice` writes the network as a SPICE `.subckt` with a JSON report
 of the port mapping, matrices and diagnostics. The `pex::stackup` module loads
 and validates dielectric, conductor and via layers from TOML or JSON, and
 `pex::benchmarks` and `pex::verify` provide analytic RC references and physical
 invariant checks. End-to-end layout extraction,
-capacitance extraction, via arrays, and SPEF writers are still planned.
+capacitance extraction, and SPEF writers are still planned.
 
 ## Why build this
 
@@ -50,7 +51,7 @@ geometry, dielectric stackup descriptions, and
    ingestion remains planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
-   slope. Resistance extraction for multi-cut via arrays remains.
+   slope. Each via cut adds its stackup resistance between the contacted layers.
 4. **2.5D and 3D capacitance extractor.** Windowed coupling + ground
    capacitance extraction with shield/fill awareness and symmetry/reciprocity
    invariants (`C_ij == C_ji`, positive definiteness).
