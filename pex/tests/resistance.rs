@@ -3520,3 +3520,30 @@ mod multilayer {
         eprintln!("largest relative difference of a port current: {worst:e}");
     }
 }
+
+/// Callers that hand the writers a smart pointer to an extraction, relying on
+/// deref coercion when they took `&Extraction`, still compile.
+#[test]
+fn writers_accept_pointers_to_an_extraction() {
+    use pex::resistance::Extraction;
+    use pex::spice::{write_report, write_subckt, Error};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn boxed(extraction: Box<Extraction>) -> Result<(String, String), Error> {
+        Ok((
+            write_subckt(&extraction, "cell")?,
+            write_report(&extraction, "cell")?,
+        ))
+    }
+    fn shared(rc: Rc<Extraction>, arc: Arc<Extraction>) -> Result<[String; 4], Error> {
+        Ok([
+            write_subckt(&rc, "cell")?,
+            write_report(&rc, "cell")?,
+            write_subckt(&arc, "cell")?,
+            write_report(&arc, "cell")?,
+        ])
+    }
+    // Compile-time check: the bodies are type-checked, never run.
+    let _ = (boxed, shared);
+}

@@ -111,7 +111,7 @@
 //! `rows * columns` of them; entry `row * columns + column` is that entry of
 //! [`Network::conductance`] or [`Network::effective_resistance`]. Residuals
 //! are relative and the three errors are in siemens, as in
-//! [`Diagnostics`](crate::resistance::Diagnostics). A name is an exact JSON
+//! [`Diagnostics`]. A name is an exact JSON
 //! string of the original, escapes included, so it reads back as it was.
 //!
 //! # Errors
@@ -124,6 +124,7 @@
 //! the same bytes.
 
 use std::fmt;
+use std::ops::Deref;
 
 use crate::resistance::{
     Conductor, Diagnostics, Extraction, ResistorEdge, TerminalNetwork, ViaCut,
@@ -293,6 +294,39 @@ impl Network for Extraction {
         Source::Sheet {
             sheet_resistance: self.sheet_resistance(),
         }
+    }
+}
+
+/// Any pointer to a network is that network, so a caller holding a `Box`,
+/// `Rc`, `Arc` or reference to an [`Extraction`] passes it to the writers as
+/// it did when they took `&Extraction` and relied on deref coercion.
+impl<P> Network for P
+where
+    P: Deref,
+    P::Target: Network,
+{
+    fn terminals(&self) -> &[String] {
+        (**self).terminals()
+    }
+
+    fn conductance(&self) -> &[f64] {
+        (**self).conductance()
+    }
+
+    fn effective_resistance(&self) -> &[f64] {
+        (**self).effective_resistance()
+    }
+
+    fn edges(&self) -> &[ResistorEdge] {
+        (**self).edges()
+    }
+
+    fn diagnostics(&self) -> &Diagnostics {
+        (**self).diagnostics()
+    }
+
+    fn source(&self) -> Source<'_> {
+        (**self).source()
     }
 }
 
