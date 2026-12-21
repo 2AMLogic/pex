@@ -746,13 +746,16 @@ fn length_dbu(segment: &Segment) -> f64 {
 }
 
 /// Cuts `span` into equal parts no wider than `edge`; an infinite `edge`
-/// leaves it whole.
+/// leaves it whole. The count saturates at `usize::MAX`.
 fn parts(span: f64, edge: f64) -> usize {
     if !edge.is_finite() || span <= 0.0 {
         return 1;
     }
     let ratio = span / edge;
-    ((ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize).min(MAX_PANELS)
+    if ratio.is_infinite() {
+        return usize::MAX;
+    }
+    (ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize
 }
 
 /// A convex panel of up to four vertices, dropping a vertex that repeats

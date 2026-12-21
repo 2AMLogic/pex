@@ -1175,23 +1175,26 @@ fn the_panel_limit_bounds_the_whole_mesh() {
         Error::MeshTooLarge(4_360_000)
     );
 
-    // Three disjoint thin sheets on 5 nm cells bound 2e6, 2e6 and 1e6
-    // panels: each fits the 4e6 limit, the first two fill it exactly and
-    // the third crosses it. The running bound is reported.
-    let sheets = || {
-        layout(
-            stackup(),
-            SurfaceConvention::ThinSheet,
-            vec![
-                shape("M1", "a", rect(0.0, 0.0, 10.0, 5.0)),
-                shape("M1", "b", rect(20.0, 0.0, 30.0, 5.0)),
-                shape("M1", "c", rect(40.0, 0.0, 45.0, 5.0)),
-            ],
-        )
-    };
+    // The strip alone needs 5e6 columns. The disjoint, one-panel square
+    // also forces rejection if the column count is clamped to 4e6, so
+    // the regression can distinguish the bounds without building a mesh.
+    let strip_and_square = layout(
+        stackup(),
+        SurfaceConvention::ThinSheet,
+        vec![
+            shape("M1", "a", rect(0.0, 0.0, 5000.0, 0.001)),
+            shape("M1", "b", rect(0.0, 1.0, 0.001, 1.001)),
+        ],
+    );
     assert_eq!(
-        refused(&sheets(), &cells(0.005)),
+        refused(&strip_and_square, &cells(0.001)),
         Error::MeshTooLarge(5_000_000)
+    );
+
+    // A subdivision ratio can overflow even with a finite, positive edge.
+    assert_eq!(
+        refused(&plate(), &cells(f64::MIN_POSITIVE)),
+        Error::MeshTooLarge(usize::MAX)
     );
 }
 
