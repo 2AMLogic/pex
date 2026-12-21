@@ -3,4 +3,5 @@
 pub mod benchmarks;
 pub mod resistance;
 pub mod spice;
+pub mod stackup;
 pub mod verify;

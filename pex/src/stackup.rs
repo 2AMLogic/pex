@@ -1,0 +1,1172 @@
+//! Planar process stackups: the dielectric, conductor and via layers a layout
+//! is drawn against.
+//!
+//! A stackup document is a table with three arrays, `dielectrics`, `conductors`
+//! and `vias`, written in TOML or JSON. All three keys must be present, though
+//! any of them may be empty. Both forms load into the same [`Stackup`], and
+//! [`Stackup::from_toml`] and [`Stackup::from_json`] refuse a document that
+//! breaks any of these rules:
+//!
+//! * every number is finite;
+//! * `thickness_um`, `epsilon_r`, `sheet_resistance_ohm_per_sq`,
+//!   `resistance_per_cut_ohm` and `cut_width_um` are positive;
+//! * conductor names are unique, and so is every `(gds_layer, gds_datatype)`
+//!   pair;
+//! * a via names two existing, distinct conductors in `lower` and `upper`.
+//!
+//! `etch_bias_um` is signed and has no range rule: it is kept exactly as
+//! written, so a negative bias survives loading. Keys beyond the ones listed
+//! on each layer are ignored.
+//!
+//! All lengths are in micrometres. `z_bottom_um` is the height of a layer's
+//! bottom face above the stackup origin and may be negative; its top face is at
+//! `z_bottom_um + thickness_um`.
+//!
+//! # Example
+//!
+//! ```
+//! use pex::stackup::Stackup;
+//!
+//! let toml = r#"
+//! [[dielectrics]]
+//! z_bottom_um = 0.0
+//! thickness_um = 0.5
+//! epsilon_r = 4.0
+//!
+//! [[conductors]]
+//! name = "M1"
+//! gds_layer = 68
+//! gds_datatype = 20
+//! z_bottom_um = 0.5
+//! thickness_um = 0.3
+//! sheet_resistance_ohm_per_sq = 0.1
+//! etch_bias_um = -0.01
+//!
+//! [[conductors]]
+//! name = "M2"
+//! gds_layer = 69
+//! gds_datatype = 20
+//! z_bottom_um = 1.1
+//! thickness_um = 0.4
+//! sheet_resistance_ohm_per_sq = 0.05
+//! etch_bias_um = 0.0
+//!
+//! [[vias]]
+//! lower = "M1"
+//! upper = "M2"
+//! resistance_per_cut_ohm = 5.0
+//! cut_width_um = 0.2
+//! "#;
+//!
+//! let json = r#"{
+//!   "dielectrics": [
+//!     { "z_bottom_um": 0.0, "thickness_um": 0.5, "epsilon_r": 4.0 }
+//!   ],
+//!   "conductors": [
+//!     { "name": "M1", "gds_layer": 68, "gds_datatype": 20, "z_bottom_um": 0.5,
+//!       "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1,
+//!       "etch_bias_um": -0.01 },
+//!     { "name": "M2", "gds_layer": 69, "gds_datatype": 20, "z_bottom_um": 1.1,
+//!       "thickness_um": 0.4, "sheet_resistance_ohm_per_sq": 0.05,
+//!       "etch_bias_um": 0.0 }
+//!   ],
+//!   "vias": [
+//!     { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 5.0,
+//!       "cut_width_um": 0.2 }
+//!   ]
+//! }"#;
+//!
+//! let from_toml = Stackup::from_toml(toml).unwrap();
+//! let from_json = Stackup::from_json(json).unwrap();
+//! assert_eq!(from_toml, from_json);
+//! assert_eq!(from_toml.conductors[1].z_bottom_um, 1.1);
+//! ```
+
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
+use serde::Deserialize;
+
+/// The serialization a stackup document was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackupFormat {
+    /// TOML.
+    Toml,
+    /// JSON.
+    Json,
+}
+
+impl fmt::Display for StackupFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            StackupFormat::Toml => "TOML",
+            StackupFormat::Json => "JSON",
+        })
+    }
+}
+
+/// The array of a stackup document that a layer comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    /// `dielectrics`.
+    Dielectric,
+    /// `conductors`.
+    Conductor,
+    /// `vias`.
+    Via,
+}
+
+impl fmt::Display for LayerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LayerKind::Dielectric => "dielectrics",
+            LayerKind::Conductor => "conductors",
+            LayerKind::Via => "vias",
+        })
+    }
+}
+
+/// An insulating slab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DielectricLayer {
+    /// Height of the bottom face above the stackup origin, in micrometres.
+    pub z_bottom_um: f64,
+    /// Slab thickness in micrometres. Positive on a loaded stackup.
+    pub thickness_um: f64,
+    /// Relative permittivity. Positive on a loaded stackup.
+    pub epsilon_r: f64,
+}
+
+/// A drawn conductor layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConductorLayer {
+    /// Name that vias refer to. Unique within a stackup.
+    pub name: String,
+    /// GDS layer number of the drawn polygons.
+    pub gds_layer: u32,
+    /// GDS datatype of the drawn polygons.
+    pub gds_datatype: u32,
+    /// Height of the bottom face above the stackup origin, in micrometres.
+    pub z_bottom_um: f64,
+    /// Layer thickness in micrometres. Positive on a loaded stackup.
+    pub thickness_um: f64,
+    /// Sheet resistance in ohms per square. Positive on a loaded stackup.
+    pub sheet_resistance_ohm_per_sq: f64,
+    /// Signed etch bias in micrometres, kept exactly as written.
+    pub etch_bias_um: f64,
+}
+
+/// A cut layer that connects two conductor layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaLayer {
+    /// Name of the conductor below the cuts.
+    pub lower: String,
+    /// Name of the conductor above the cuts.
+    pub upper: String,
+    /// Resistance of one cut in ohms. Positive on a loaded stackup.
+    pub resistance_per_cut_ohm: f64,
+    /// Width of one cut in micrometres. Positive on a loaded stackup.
+    pub cut_width_um: f64,
+}
+
+/// A planar process stackup, in document order.
+///
+/// The fields are public, so a value can also be built directly; only
+/// [`Stackup::from_toml`] and [`Stackup::from_json`] check the rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stackup {
+    /// Insulating slabs.
+    pub dielectrics: Vec<DielectricLayer>,
+    /// Drawn conductor layers.
+    pub conductors: Vec<ConductorLayer>,
+    /// Cut layers between conductor layers.
+    pub vias: Vec<ViaLayer>,
+}
+
+impl Stackup {
+    /// Loads a stackup from a TOML document.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StackupError`] if the text is not a well-formed stackup in
+    /// TOML, or if it breaks a validation rule.
+    pub fn from_toml(text: &str) -> Result<Self, StackupError> {
+        let Table(raw): Table<RawStackup> = toml::from_str(text)
+            .map_err(|error| StackupError::parse(StackupFormat::Toml, &error))?;
+        raw.validate()
+    }
+
+    /// Loads a stackup from a JSON document.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StackupError`] if the text is not a well-formed stackup in
+    /// JSON, or if it breaks a validation rule.
+    pub fn from_json(text: &str) -> Result<Self, StackupError> {
+        let Table(raw): Table<RawStackup> = serde_json::from_str(text)
+            .map_err(|error| StackupError::parse(StackupFormat::Json, &error))?;
+        raw.validate()
+    }
+}
+
+/// Why a stackup document was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StackupError {
+    /// The text is not a well-formed stackup in the given serialization.
+    Parse {
+        /// The serialization that was being read.
+        format: StackupFormat,
+        /// The parser's own diagnosis, with its position in the text.
+        message: String,
+    },
+    /// A number is NaN or infinite.
+    NonFinite {
+        /// Array the layer comes from.
+        kind: LayerKind,
+        /// Position of the layer in that array.
+        index: usize,
+        /// The offending field.
+        field: &'static str,
+        /// The offending value.
+        value: f64,
+    },
+    /// A number that must be positive is zero or negative.
+    NonPositive {
+        /// Array the layer comes from.
+        kind: LayerKind,
+        /// Position of the layer in that array.
+        index: usize,
+        /// The offending field.
+        field: &'static str,
+        /// The offending value.
+        value: f64,
+    },
+    /// Two conductors have the same name.
+    DuplicateConductorName {
+        /// The repeated name.
+        name: String,
+        /// Position of the first conductor with that name.
+        first: usize,
+        /// Position of the second conductor with that name.
+        second: usize,
+    },
+    /// Two conductors have the same GDS layer and datatype.
+    DuplicateGdsLayer {
+        /// The repeated GDS layer.
+        gds_layer: u32,
+        /// The repeated GDS datatype.
+        gds_datatype: u32,
+        /// Name of the first conductor with that pair.
+        first: String,
+        /// Name of the second conductor with that pair.
+        second: String,
+    },
+    /// A via's `lower` or `upper` does not name a conductor.
+    UnknownConductor {
+        /// Position of the via in `vias`.
+        index: usize,
+        /// The offending field, `lower` or `upper`.
+        field: &'static str,
+        /// The name no conductor has.
+        name: String,
+    },
+    /// A via's `lower` and `upper` name the same conductor.
+    SelfConnectedVia {
+        /// Position of the via in `vias`.
+        index: usize,
+        /// The conductor named twice.
+        name: String,
+    },
+}
+
+impl StackupError {
+    fn parse(format: StackupFormat, error: &dyn fmt::Display) -> Self {
+        StackupError::Parse {
+            format,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for StackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StackupError::Parse { format, message } => {
+                write!(f, "invalid {format} stackup: {message}")
+            }
+            StackupError::NonFinite {
+                kind,
+                index,
+                field,
+                value,
+            } => write!(f, "{kind}[{index}]: `{field}` must be finite, got {value}"),
+            StackupError::NonPositive {
+                kind,
+                index,
+                field,
+                value,
+            } => write!(f, "{kind}[{index}]: `{field}` must be > 0, got {value}"),
+            StackupError::DuplicateConductorName {
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "conductors[{first}] and conductors[{second}] share the name `{name}`"
+            ),
+            StackupError::DuplicateGdsLayer {
+                gds_layer,
+                gds_datatype,
+                first,
+                second,
+            } => write!(
+                f,
+                "conductors `{first}` and `{second}` share GDS layer/datatype \
+                 {gds_layer}/{gds_datatype}"
+            ),
+            StackupError::UnknownConductor { index, field, name } => write!(
+                f,
+                "vias[{index}]: `{field}` names unknown conductor `{name}`"
+            ),
+            StackupError::SelfConnectedVia { index, name } => write!(
+                f,
+                "vias[{index}]: `lower` and `upper` both name conductor `{name}`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StackupError {}
+
+/// The document shape before validation.
+#[derive(Deserialize)]
+struct RawStackup {
+    dielectrics: Vec<Table<RawDielectric>>,
+    conductors: Vec<Table<RawConductor>>,
+    vias: Vec<Table<RawVia>>,
+}
+
+/// A value that must be written as an object or table, never as a sequence.
+///
+/// Derived struct deserializers also accept a sequence and fill the fields by
+/// position, which would let `[0, 1, 4]` swap two physical quantities and
+/// `[[], [], []]` skip every required key.
+struct Table<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Table<T> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for TableVisitor<T> {
+            type Value = Table<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object or table with named keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Table<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Table)
+            }
+        }
+
+        deserializer.deserialize_map(TableVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawDielectric {
+    z_bottom_um: f64,
+    thickness_um: f64,
+    epsilon_r: f64,
+}
+
+#[derive(Deserialize)]
+struct RawConductor {
+    name: String,
+    gds_layer: u32,
+    gds_datatype: u32,
+    z_bottom_um: f64,
+    thickness_um: f64,
+    sheet_resistance_ohm_per_sq: f64,
+    etch_bias_um: f64,
+}
+
+#[derive(Deserialize)]
+struct RawVia {
+    lower: String,
+    upper: String,
+    resistance_per_cut_ohm: f64,
+    cut_width_um: f64,
+}
+
+impl RawStackup {
+    /// Checks every rule and hands back the public form.
+    fn validate(self) -> Result<Stackup, StackupError> {
+        let RawStackup {
+            dielectrics,
+            conductors,
+            vias,
+        } = self;
+
+        let dielectrics = check_all(dielectrics, |index, Table(raw)| {
+            checked_dielectric(index, raw)
+        })?;
+        let conductors = check_all(conductors, |index, Table(raw)| {
+            checked_conductor(index, raw)
+        })?;
+        let first_by_name = index_conductors(&conductors)?;
+        let vias = check_all(vias, |index, Table(raw)| {
+            checked_via(&first_by_name, index, raw)
+        })?;
+
+        Ok(Stackup {
+            dielectrics,
+            conductors,
+            vias,
+        })
+    }
+}
+
+/// Runs `check` on every entry, handing it the entry's position.
+fn check_all<T, U>(
+    entries: Vec<T>,
+    check: impl Fn(usize, T) -> Result<U, StackupError>,
+) -> Result<Vec<U>, StackupError> {
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| check(index, entry))
+        .collect()
+}
+
+fn checked_dielectric(index: usize, raw: RawDielectric) -> Result<DielectricLayer, StackupError> {
+    let kind = LayerKind::Dielectric;
+    Ok(DielectricLayer {
+        z_bottom_um: finite(kind, index, "z_bottom_um", raw.z_bottom_um)?,
+        thickness_um: positive(kind, index, "thickness_um", raw.thickness_um)?,
+        epsilon_r: positive(kind, index, "epsilon_r", raw.epsilon_r)?,
+    })
+}
+
+fn checked_conductor(index: usize, raw: RawConductor) -> Result<ConductorLayer, StackupError> {
+    let kind = LayerKind::Conductor;
+    Ok(ConductorLayer {
+        z_bottom_um: finite(kind, index, "z_bottom_um", raw.z_bottom_um)?,
+        thickness_um: positive(kind, index, "thickness_um", raw.thickness_um)?,
+        sheet_resistance_ohm_per_sq: positive(
+            kind,
+            index,
+            "sheet_resistance_ohm_per_sq",
+            raw.sheet_resistance_ohm_per_sq,
+        )?,
+        etch_bias_um: finite(kind, index, "etch_bias_um", raw.etch_bias_um)?,
+        name: raw.name,
+        gds_layer: raw.gds_layer,
+        gds_datatype: raw.gds_datatype,
+    })
+}
+
+fn checked_via(
+    first_by_name: &HashMap<&str, usize>,
+    index: usize,
+    raw: RawVia,
+) -> Result<ViaLayer, StackupError> {
+    let kind = LayerKind::Via;
+    let resistance_per_cut_ohm = positive(
+        kind,
+        index,
+        "resistance_per_cut_ohm",
+        raw.resistance_per_cut_ohm,
+    )?;
+    let cut_width_um = positive(kind, index, "cut_width_um", raw.cut_width_um)?;
+    let lower = known_conductor(first_by_name, index, "lower", raw.lower)?;
+    let upper = known_conductor(first_by_name, index, "upper", raw.upper)?;
+    if lower == upper {
+        return Err(StackupError::SelfConnectedVia { index, name: lower });
+    }
+    Ok(ViaLayer {
+        lower,
+        upper,
+        resistance_per_cut_ohm,
+        cut_width_um,
+    })
+}
+
+/// Checks that conductor names and GDS layer/datatype pairs are each unique,
+/// and returns the position of the first conductor with each name.
+fn index_conductors(conductors: &[ConductorLayer]) -> Result<HashMap<&str, usize>, StackupError> {
+    let mut first_by_name = HashMap::with_capacity(conductors.len());
+    let mut first_by_gds = HashMap::with_capacity(conductors.len());
+    for (index, conductor) in conductors.iter().enumerate() {
+        if let Some(first) = first_by_name.insert(conductor.name.as_str(), index) {
+            return Err(StackupError::DuplicateConductorName {
+                name: conductor.name.clone(),
+                first,
+                second: index,
+            });
+        }
+        let gds = (conductor.gds_layer, conductor.gds_datatype);
+        if let Some(first) = first_by_gds.insert(gds, index) {
+            return Err(StackupError::DuplicateGdsLayer {
+                gds_layer: conductor.gds_layer,
+                gds_datatype: conductor.gds_datatype,
+                first: conductors[first].name.clone(),
+                second: conductor.name.clone(),
+            });
+        }
+    }
+    Ok(first_by_name)
+}
+
+/// Passes a via's conductor reference through, or names the conductor that
+/// is missing.
+fn known_conductor(
+    first_by_name: &HashMap<&str, usize>,
+    index: usize,
+    field: &'static str,
+    name: String,
+) -> Result<String, StackupError> {
+    if first_by_name.contains_key(name.as_str()) {
+        Ok(name)
+    } else {
+        Err(StackupError::UnknownConductor { index, field, name })
+    }
+}
+
+/// Passes a finite number through.
+fn finite(
+    kind: LayerKind,
+    index: usize,
+    field: &'static str,
+    value: f64,
+) -> Result<f64, StackupError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(StackupError::NonFinite {
+            kind,
+            index,
+            field,
+            value,
+        })
+    }
+}
+
+/// Passes a finite, positive number through.
+fn positive(
+    kind: LayerKind,
+    index: usize,
+    field: &'static str,
+    value: f64,
+) -> Result<f64, StackupError> {
+    match finite(kind, index, field, value) {
+        Ok(value) if value > 0.0 => Ok(value),
+        Ok(value) => Err(StackupError::NonPositive {
+            kind,
+            index,
+            field,
+            value,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMATS: [StackupFormat; 2] = [StackupFormat::Toml, StackupFormat::Json];
+
+    /// The module example's stackup. Where a field repeats, its values differ,
+    /// so that `<field> = <value>` can pick out one entry.
+    const TOML: &str = r#"
+[[dielectrics]]
+z_bottom_um = 0.0
+thickness_um = 0.5
+epsilon_r = 4.0
+
+[[conductors]]
+name = "M1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 0.5
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = -0.01
+
+[[conductors]]
+name = "M2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 1.1
+thickness_um = 1
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+
+[[vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 5.0
+cut_width_um = 0.2
+"#;
+
+    const JSON: &str = r#"{
+  "dielectrics": [
+    { "z_bottom_um": 0.0, "thickness_um": 0.5, "epsilon_r": 4.0 }
+  ],
+  "conductors": [
+    { "name": "M1", "gds_layer": 68, "gds_datatype": 20, "z_bottom_um": 0.5,
+      "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1,
+      "etch_bias_um": -0.01 },
+    { "name": "M2", "gds_layer": 69, "gds_datatype": 20, "z_bottom_um": 1.1,
+      "thickness_um": 1, "sheet_resistance_ohm_per_sq": 0.05,
+      "etch_bias_um": 0.0 }
+  ],
+  "vias": [
+    { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 5.0,
+      "cut_width_um": 0.2 }
+  ]
+}"#;
+
+    fn load(format: StackupFormat, text: &str) -> Result<Stackup, StackupError> {
+        match format {
+            StackupFormat::Toml => Stackup::from_toml(text),
+            StackupFormat::Json => Stackup::from_json(text),
+        }
+    }
+
+    fn base(format: StackupFormat) -> &'static str {
+        match format {
+            StackupFormat::Toml => TOML,
+            StackupFormat::Json => JSON,
+        }
+    }
+
+    /// `text` with `old` replaced by `new`; `old` must be there.
+    fn edited(text: &str, old: &str, new: &str) -> String {
+        assert!(text.contains(old), "{old:?} is not in the document");
+        text.replace(old, new)
+    }
+
+    /// `text` with the number `old` of `field` changed to `new`, written the
+    /// way `format` writes it.
+    fn renumbered(text: &str, format: StackupFormat, field: &str, old: &str, new: &str) -> String {
+        let (old, new) = match format {
+            StackupFormat::Toml => (format!("{field} = {old}"), format!("{field} = {new}")),
+            StackupFormat::Json => (format!("\"{field}\": {old}"), format!("\"{field}\": {new}")),
+        };
+        edited(text, &old, &new)
+    }
+
+    /// The base document of `format` with one number changed. `old` picks the
+    /// entry where a field repeats.
+    fn base_renumbered(format: StackupFormat, field: &str, old: &str, new: &str) -> String {
+        renumbered(base(format), format, field, old, new)
+    }
+
+    fn ok(format: StackupFormat, text: &str) -> Stackup {
+        load(format, text).unwrap_or_else(|error| panic!("expected a valid stackup, got {error}"))
+    }
+
+    fn refused(format: StackupFormat, text: &str) -> StackupError {
+        load(format, text).expect_err("expected the stackup to be refused")
+    }
+
+    #[test]
+    fn long_decimals_load_to_the_same_bits_in_both_formats() {
+        let literal = "0.012345678901234567";
+        let toml = base_renumbered(StackupFormat::Toml, "thickness_um", "0.5", literal);
+        let json = base_renumbered(StackupFormat::Json, "thickness_um", "0.5", literal);
+        let from_toml = ok(StackupFormat::Toml, &toml);
+        let from_json = ok(StackupFormat::Json, &json);
+        assert_eq!(
+            from_toml.dielectrics[0].thickness_um.to_bits(),
+            from_json.dielectrics[0].thickness_um.to_bits()
+        );
+        assert_eq!(from_toml, from_json);
+    }
+
+    #[test]
+    fn positional_inputs_are_refused() {
+        let json_documents = [
+            "[[],[],[]]",
+            "[]",
+            r#"{"dielectrics":[[0,1,4]],"conductors":[],"vias":[]}"#,
+            r#"{"dielectrics":[],"conductors":[["M1",68,20,0.5,0.3,0.1,0.0]],"vias":[]}"#,
+            r#"{"dielectrics":[],"conductors":[],"vias":[["M1","M2",5.0,0.2]]}"#,
+        ];
+        for document in json_documents {
+            let error = refused(StackupFormat::Json, document);
+            assert!(
+                matches!(
+                    &error,
+                    StackupError::Parse {
+                        format: StackupFormat::Json,
+                        ..
+                    }
+                ),
+                "expected a parse error for {document:?}, got {error}"
+            );
+        }
+        let toml_documents = [
+            "dielectrics = [[0, 1, 4]]\nconductors = []\nvias = []\n",
+            "dielectrics = []\nconductors = [[\"M1\", 68, 20, 0.5, 0.3, 0.1, 0.0]]\nvias = []\n",
+            "dielectrics = []\nconductors = []\nvias = [[\"M1\", \"M2\", 5.0, 0.2]]\n",
+        ];
+        for document in toml_documents {
+            let error = refused(StackupFormat::Toml, document);
+            assert!(
+                matches!(
+                    &error,
+                    StackupError::Parse {
+                        format: StackupFormat::Toml,
+                        ..
+                    }
+                ),
+                "expected a parse error for {document:?}, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_and_json_load_the_same_stackup() {
+        let stackup = ok(StackupFormat::Toml, TOML);
+        assert_eq!(stackup, ok(StackupFormat::Json, JSON));
+
+        assert_eq!(
+            stackup.dielectrics,
+            [DielectricLayer {
+                z_bottom_um: 0.0,
+                thickness_um: 0.5,
+                epsilon_r: 4.0,
+            }]
+        );
+        assert_eq!(
+            stackup.conductors,
+            [
+                ConductorLayer {
+                    name: "M1".to_owned(),
+                    gds_layer: 68,
+                    gds_datatype: 20,
+                    z_bottom_um: 0.5,
+                    thickness_um: 0.3,
+                    sheet_resistance_ohm_per_sq: 0.1,
+                    etch_bias_um: -0.01,
+                },
+                ConductorLayer {
+                    name: "M2".to_owned(),
+                    gds_layer: 69,
+                    gds_datatype: 20,
+                    z_bottom_um: 1.1,
+                    thickness_um: 1.0,
+                    sheet_resistance_ohm_per_sq: 0.05,
+                    etch_bias_um: 0.0,
+                },
+            ]
+        );
+        assert_eq!(
+            stackup.vias,
+            [ViaLayer {
+                lower: "M1".to_owned(),
+                upper: "M2".to_owned(),
+                resistance_per_cut_ohm: 5.0,
+                cut_width_um: 0.2,
+            }]
+        );
+    }
+
+    #[test]
+    fn signed_quantities_are_kept() {
+        for format in FORMATS {
+            let text = base_renumbered(format, "z_bottom_um", "1.1", "-0.725");
+            let text = renumbered(&text, format, "etch_bias_um", "0.0", "0.02");
+            let stackup = ok(format, &text);
+
+            assert_eq!(stackup.conductors[0].etch_bias_um, -0.01);
+            assert_eq!(stackup.conductors[1].etch_bias_um, 0.02);
+            assert_eq!(stackup.conductors[1].z_bottom_um, -0.725);
+        }
+    }
+
+    #[test]
+    fn empty_arrays_load_an_empty_stackup() {
+        for format in FORMATS {
+            let text = match format {
+                StackupFormat::Toml => "dielectrics = []\nconductors = []\nvias = []\n",
+                StackupFormat::Json => r#"{"dielectrics": [], "conductors": [], "vias": []}"#,
+            };
+            let stackup = ok(format, text);
+            assert_eq!(
+                stackup,
+                Stackup {
+                    dielectrics: vec![],
+                    conductors: vec![],
+                    vias: vec![],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let (toml, json) = (
+            format!("_comment = \"generated\"\n{TOML}"),
+            edited(JSON, "{\n", "{\n  \"_comment\": \"generated\",\n"),
+        );
+        for (format, text) in [(StackupFormat::Toml, toml), (StackupFormat::Json, json)] {
+            assert_eq!(ok(format, &text), ok(format, base(format)));
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_are_refused() {
+        let cases = [
+            ("z_bottom_um", "0.0", LayerKind::Dielectric, 0),
+            ("thickness_um", "0.5", LayerKind::Dielectric, 0),
+            ("epsilon_r", "4.0", LayerKind::Dielectric, 0),
+            ("z_bottom_um", "1.1", LayerKind::Conductor, 1),
+            ("thickness_um", "0.3", LayerKind::Conductor, 0),
+            (
+                "sheet_resistance_ohm_per_sq",
+                "0.1",
+                LayerKind::Conductor,
+                0,
+            ),
+            ("etch_bias_um", "-0.01", LayerKind::Conductor, 0),
+            ("resistance_per_cut_ohm", "5.0", LayerKind::Via, 0),
+            ("cut_width_um", "0.2", LayerKind::Via, 0),
+        ];
+        for (field, old, kind, index) in cases {
+            for (text, value) in [
+                ("nan", f64::NAN),
+                ("inf", f64::INFINITY),
+                ("-inf", f64::NEG_INFINITY),
+            ] {
+                let text = base_renumbered(StackupFormat::Toml, field, old, text);
+                let StackupError::NonFinite {
+                    kind: got_kind,
+                    index: got_index,
+                    field: got_field,
+                    value: got_value,
+                } = refused(StackupFormat::Toml, &text)
+                else {
+                    panic!("{field} = {text}: expected NonFinite, got a different error")
+                };
+                assert_eq!(
+                    (got_kind, got_index, got_field, got_value.to_bits()),
+                    (kind, index, field, value.to_bits()),
+                    "{field} = {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_beyond_f64_are_refused() {
+        for format in FORMATS {
+            for (field, old, text) in [
+                ("thickness_um", "0.5", "1e999"),
+                ("etch_bias_um", "-0.01", "-1e999"),
+                ("cut_width_um", "0.2", "1e999"),
+            ] {
+                let document = base_renumbered(format, field, old, text);
+                let error = refused(format, &document);
+                assert!(
+                    matches!(&error, StackupError::Parse { format: got, .. } if *got == format),
+                    "{format}, {field} = {text}: expected a parse error, got {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_positive_numbers_are_refused() {
+        let cases = [
+            ("thickness_um", "0.5", LayerKind::Dielectric, 0),
+            ("epsilon_r", "4.0", LayerKind::Dielectric, 0),
+            ("thickness_um", "0.3", LayerKind::Conductor, 0),
+            (
+                "sheet_resistance_ohm_per_sq",
+                "0.1",
+                LayerKind::Conductor,
+                0,
+            ),
+            ("resistance_per_cut_ohm", "5.0", LayerKind::Via, 0),
+            ("cut_width_um", "0.2", LayerKind::Via, 0),
+        ];
+        for format in FORMATS {
+            for (field, old, kind, index) in cases {
+                for (text, value) in [("0", 0.0), ("-1", -1.0)] {
+                    let document = base_renumbered(format, field, old, text);
+                    assert_eq!(
+                        refused(format, &document),
+                        StackupError::NonPositive {
+                            kind,
+                            index,
+                            field,
+                            value,
+                        },
+                        "{format}: {field} = {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn negative_zero_is_refused_where_positive_is_required() {
+        for format in FORMATS {
+            let document = base_renumbered(format, "thickness_um", "0.5", "-0.0");
+            let error = refused(format, &document);
+            assert!(matches!(error, StackupError::NonPositive { value, .. } if value == 0.0));
+        }
+    }
+
+    #[test]
+    fn duplicate_conductor_names_are_refused() {
+        for format in FORMATS {
+            let document = match format {
+                StackupFormat::Toml => edited(base(format), "name = \"M2\"", "name = \"M1\""),
+                StackupFormat::Json => edited(base(format), "\"name\": \"M2\"", "\"name\": \"M1\""),
+            };
+            assert_eq!(
+                refused(format, &document),
+                StackupError::DuplicateConductorName {
+                    name: "M1".to_owned(),
+                    first: 0,
+                    second: 1,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_gds_pairs_are_refused() {
+        for format in FORMATS {
+            let document = base_renumbered(format, "gds_layer", "69", "68");
+            assert_eq!(
+                refused(format, &document),
+                StackupError::DuplicateGdsLayer {
+                    gds_layer: 68,
+                    gds_datatype: 20,
+                    first: "M1".to_owned(),
+                    second: "M2".to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn same_gds_layer_with_a_different_datatype_loads() {
+        for format in FORMATS {
+            let (layer, datatype) = match format {
+                StackupFormat::Toml => (
+                    "gds_layer = 69\ngds_datatype = 20",
+                    "gds_layer = 68\ngds_datatype = 44",
+                ),
+                StackupFormat::Json => (
+                    "\"gds_layer\": 69, \"gds_datatype\": 20",
+                    "\"gds_layer\": 68, \"gds_datatype\": 44",
+                ),
+            };
+            let stackup = ok(format, &edited(base(format), layer, datatype));
+            assert_eq!(
+                (
+                    (
+                        stackup.conductors[0].gds_layer,
+                        stackup.conductors[0].gds_datatype
+                    ),
+                    (
+                        stackup.conductors[1].gds_layer,
+                        stackup.conductors[1].gds_datatype
+                    ),
+                ),
+                ((68, 20), (68, 44))
+            );
+        }
+    }
+
+    #[test]
+    fn vias_naming_an_unknown_conductor_are_refused() {
+        for format in FORMATS {
+            for (field, old) in [("lower", "M1"), ("upper", "M2")] {
+                let document = match format {
+                    StackupFormat::Toml => edited(
+                        base(format),
+                        &format!("{field} = \"{old}\""),
+                        &format!("{field} = \"M9\""),
+                    ),
+                    StackupFormat::Json => edited(
+                        base(format),
+                        &format!("\"{field}\": \"{old}\""),
+                        &format!("\"{field}\": \"M9\""),
+                    ),
+                };
+                assert_eq!(
+                    refused(format, &document),
+                    StackupError::UnknownConductor {
+                        index: 0,
+                        field,
+                        name: "M9".to_owned(),
+                    },
+                    "{format}: {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vias_connecting_a_conductor_to_itself_are_refused() {
+        for format in FORMATS {
+            let document = match format {
+                StackupFormat::Toml => edited(base(format), "upper = \"M2\"", "upper = \"M1\""),
+                StackupFormat::Json => {
+                    edited(base(format), "\"upper\": \"M2\"", "\"upper\": \"M1\"")
+                }
+            };
+            assert_eq!(
+                refused(format, &document),
+                StackupError::SelfConnectedVia {
+                    index: 0,
+                    name: "M1".to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn via_errors_report_the_position_in_vias() {
+        let document = edited(
+            TOML,
+            "cut_width_um = 0.2\n",
+            "cut_width_um = 0.2\n\n[[vias]]\nlower = \"M9\"\nupper = \"M2\"\n\
+             resistance_per_cut_ohm = 5.0\ncut_width_um = 0.2\n",
+        );
+        assert_eq!(
+            refused(StackupFormat::Toml, &document),
+            StackupError::UnknownConductor {
+                index: 1,
+                field: "lower",
+                name: "M9".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_documents_are_refused() {
+        let toml = refused(StackupFormat::Toml, "dielectrics = ");
+        let json = refused(StackupFormat::Json, "{");
+        assert!(matches!(
+            &toml,
+            StackupError::Parse {
+                format: StackupFormat::Toml,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &json,
+            StackupError::Parse {
+                format: StackupFormat::Json,
+                ..
+            }
+        ));
+        assert!(
+            toml.to_string().starts_with("invalid TOML stackup: "),
+            "{toml}"
+        );
+        assert!(
+            json.to_string().starts_with("invalid JSON stackup: "),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn documents_that_do_not_match_the_shape_are_refused() {
+        let missing_field = [
+            edited(TOML, "etch_bias_um = -0.01\n", ""),
+            edited(JSON, "\"etch_bias_um\": -0.01", "\"etch_bias\": -0.01"),
+        ];
+        let missing_array = [
+            edited(
+                TOML,
+                "\n[[vias]]\nlower = \"M1\"\nupper = \"M2\"\nresistance_per_cut_ohm = 5.0\n\
+                 cut_width_um = 0.2\n",
+                "\n",
+            ),
+            edited(
+                JSON,
+                ",\n  \"vias\": [\n    { \"lower\": \"M1\", \"upper\": \"M2\", \
+                 \"resistance_per_cut_ohm\": 5.0,\n      \"cut_width_um\": 0.2 }\n  ]",
+                "",
+            ),
+        ];
+        let wrong_type = [
+            base_renumbered(StackupFormat::Toml, "thickness_um", "0.5", "\"thick\""),
+            base_renumbered(StackupFormat::Json, "thickness_um", "0.5", "\"thick\""),
+        ];
+        let fractional_gds_layer = [
+            base_renumbered(StackupFormat::Toml, "gds_layer", "68", "68.5"),
+            base_renumbered(StackupFormat::Json, "gds_layer", "68", "68.5"),
+        ];
+        let negative_gds_layer = [
+            base_renumbered(StackupFormat::Toml, "gds_layer", "68", "-1"),
+            base_renumbered(StackupFormat::Json, "gds_layer", "68", "-1"),
+        ];
+        let not_a_number = [
+            base_renumbered(StackupFormat::Toml, "epsilon_r", "4.0", "true"),
+            base_renumbered(StackupFormat::Json, "epsilon_r", "4.0", "NaN"),
+        ];
+        for format in FORMATS {
+            let documents: [&str; 6] = match format {
+                StackupFormat::Toml => [
+                    &missing_field[0],
+                    &missing_array[0],
+                    &wrong_type[0],
+                    &fractional_gds_layer[0],
+                    &negative_gds_layer[0],
+                    &not_a_number[0],
+                ],
+                StackupFormat::Json => [
+                    &missing_field[1],
+                    &missing_array[1],
+                    &wrong_type[1],
+                    &fractional_gds_layer[1],
+                    &negative_gds_layer[1],
+                    &not_a_number[1],
+                ],
+            };
+            for document in documents {
+                let error = refused(format, document);
+                assert!(
+                    matches!(&error, StackupError::Parse { format: got, .. } if *got == format),
+                    "{format}: expected a parse error for {document:?}, got {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validation_errors_name_the_entry_and_the_field() {
+        let error = refused(
+            StackupFormat::Json,
+            &base_renumbered(StackupFormat::Json, "cut_width_um", "0.2", "0"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "vias[0]: `cut_width_um` must be > 0, got 0"
+        );
+
+        let error = StackupError::DuplicateGdsLayer {
+            gds_layer: 68,
+            gds_datatype: 20,
+            first: "M1".to_owned(),
+            second: "M2".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "conductors `M1` and `M2` share GDS layer/datatype 68/20"
+        );
+    }
+}
