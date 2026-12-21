@@ -6,8 +6,15 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #8**: feat: add analytic RC benchmarks and matrix validators
+- **Issue #2** (closed): Analytic 2D/3D RC benchmark harness and physical invariant test suite
+
 ### 2026-12-20
 
+- **PR #37**: feat: write an extracted resistor network as a SPICE subcircuit
+- **Issue #36** (closed): Write an extracted resistor network as a SPICE .subckt with deterministic port mapping
 - **PR #31**: feat: extract sheet resistance from polygons of any edge slope
 - **PR #34**: fix: reject resistance extractions with an unjoined SPICE network
 - **Issue #30** (closed): Extract sheet resistance from polygons with edges of any slope
