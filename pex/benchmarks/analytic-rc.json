@@ -1,0 +1,94 @@
+[
+  {
+    "id": "rectangular-bar",
+    "geometry": "Uniform isotropic rectangular sheet with insulating sides. Its DC current density is uniform.",
+    "terminals": "A and B are ideal equipotential contacts across the full width at x=0 and x=L.",
+    "source": "Ohm's law for a uniform bar, R=rho L/(Wt)=R_sheet L/W.",
+    "inputs": { "model": "bar", "length_um": 75, "width_um": 3, "sheet_ohm": 0.12 },
+    "expected": [
+      { "quantity": "resistance", "value": 3, "unit": "ohm", "tolerance": { "absolute": 1e-9 } }
+    ]
+  },
+  {
+    "id": "right-angle-bend",
+    "geometry": "Two equal-width uniform sheet legs meet at a sharp, unmitered W by W corner square. Leg lengths stop at the two faces of that square. The outer edges are insulating.",
+    "terminals": "Full-width equipotential contacts at the remote ends, 8W and 12W from the respective square faces. The faces are counting planes, with continuous sheet current through them.",
+    "source": "P. M. Hall, Resistance calculations for thin film patterns (1968), https://doi.org/10.1016/0040-6090(68)90046-1. Long-leg conformal-mapping limit: the square contributes 1-2 ln(2)/pi, about 0.559 squares. R/R_sheet=(L_a+L_b)/W+0.559 (rounded).",
+    "inputs": { "model": "bend", "leg_a_um": 16, "leg_b_um": 24, "width_um": 2, "sheet_ohm": 0.5 },
+    "expected": [
+      { "quantity": "resistance", "value": 10.2795, "unit": "ohm", "tolerance": { "absolute": 0.0005 } }
+    ]
+  },
+  {
+    "id": "kelvin-via-chain",
+    "geometry": "Three via banks in series joined by two rectangular sheet links. Each bank has four identical 0.2 by 0.2 µm cuts between ideal equipotential landings. The lumped cut resistance includes vertical resistance. The model neglects spreading in the landings.",
+    "terminals": "F+ and F- drive current through access leads outside the chain. High-impedance S+ and S- tap the first bank's input and last bank's output. Report (V_S+ - V_S-)/I_force.",
+    "source": "Kirchhoff's laws for identical parallel branches and series links: R_sense = banks * R_cut / cuts_per_bank + (banks-1) * R_sheet * L_link/W_link. Lead drops lie outside the sense interval.",
+    "inputs": { "model": "via_chain", "banks": 3, "cuts_per_bank": 4, "cut_ohm": 1.6, "link_length_um": 8, "link_width_um": 2, "sheet_ohm": 0.2 },
+    "expected": [
+      { "quantity": "resistance", "value": 2.8, "unit": "ohm", "tolerance": { "relative": 1e-9 } }
+    ]
+  },
+  {
+    "id": "slotted-strap",
+    "geometry": "A centered insulating slot runs the entire strap length, leaving two continuous 4.5 µm strips. The slot opens at both ends. All longitudinal edges are insulating.",
+    "terminals": "At x=0 both strips share equipotential A. At x=L both share equipotential B. The ideal terminal bars have zero access resistance.",
+    "source": "Parallel conductances add. G_i=W_i/(R_sheet L), hence R=R_sheet L/(W-W_slot). This geometry has uniform strip currents along the full slot.",
+    "inputs": { "model": "slotted_strap", "length_um": 90, "width_um": 12, "slot_width_um": 3, "sheet_ohm": 0.08 },
+    "expected": [
+      { "quantity": "resistance", "value": 0.8, "unit": "ohm", "tolerance": { "relative": 1e-9 } }
+    ]
+  },
+  {
+    "id": "parallel-plates",
+    "geometry": "Two aligned, negligibly thin W by L rectangles in a homogeneous unbounded dielectric. The area term assumes a uniform normal field. Palmer's rectangular edge-factor approximation applies to thin plates at small gap relative to both side lengths (here W/d=48, L/d=120).",
+    "terminals": "Apply a potential difference between the equipotential plates, with equal and opposite free charges and no nearby shields.",
+    "source": "Gauss's law: C_area=epsilon W L/d. Palmer (1937), https://doi.org/10.1109/T-AIEE.1937.5057547, rectangular extension as given in https://doi.org/10.1186/s43067-020-00022-7 Eq. (2): C_finite=C_area F(W) F(L), F(x)=1+d/(pi x) [1+ln(2 pi x/d)]. The finite-plate band compares against this approximation.",
+    "inputs": { "model": "plates", "width_um": 12, "length_um": 30, "gap_um": 0.25, "epsilon_r": 3.9 },
+    "expected": [
+      { "quantity": "area_capacitance", "value": 49.725119, "unit": "fF", "tolerance": { "absolute": 0.00001 } },
+      { "quantity": "finite_capacitance", "value": 52.987971, "unit": "fF", "tolerance": { "relative": 0.01 } }
+    ]
+  },
+  {
+    "id": "single-microstrip",
+    "geometry": "One zero-thickness perfect strip on a laterally infinite substrate of thickness h, air above, infinite metal plane below. Quasi-static, translationally invariant cross section, w/h=1.",
+    "terminals": "Signal strip at V relative to the grounded plane. Report charge per unit length divided by V.",
+    "source": "Hammerstad and Jensen, Accurate Models for Microstrip Computer-Aided Design, https://doi.org/10.1109/MWSYM.1980.1124303. Steer, Microwave and RF Design II, §3.5 Eqs. (9)-(14); §5.6 Example 1, Eqs. (29)-(30), reads epsilon_eff=6.71 and Z=48.6 ohm for the isolated line. C'=sqrt(epsilon_eff)/(c Z). The band allows for reading rounded graph values.",
+    "inputs": { "model": "microstrip", "width_um": 500, "height_um": 500, "epsilon_r": 10 },
+    "expected": [
+      { "quantity": "capacitance_per_length", "value": 177.79, "unit": "pF/m", "tolerance": { "relative": 0.01 } }
+    ]
+  },
+  {
+    "id": "coupled-strips",
+    "geometry": "Two identical parallel zero-thickness strips on the same substrate surface with air above and an infinite ground plane below. Each strip is as wide as the substrate is thick. The gap is edge-to-edge. The Hammerstad-Jensen quasi-static fit covers 0.1 <= w/h <= 10 and gap/h > 0.01.",
+    "terminals": "Both strips referenced to ground. With strip 1 at 1 V and strip 2 grounded, self is the charge per length on 1 (C11=C22), and positive mutual is minus the charge per length on 2 (-C21=-C12). The ground branch per strip is C11+C12.",
+    "source": "M. Steer, Microwave and RF Design II, §5.6, Formulas for Impedance of Coupled Microstrip Lines, Eqs. (2)-(26) and Example 1. At w/h=1, gap/h=0.5, epsilon_r=10, the example gives (Z_even,epsilon_even)=(59 ohm,7.28) and (Z_odd,epsilon_odd)=(37 ohm,5.82). C_mode'=sqrt(epsilon_mode)/(c Z_mode); self=(C_even'+C_odd')/2, mutual=(C_odd'-C_even')/2. Bands allow for rounding of the published modal data.",
+    "inputs": { "model": "coupled_strips", "width_and_height_um": 500, "gap_um": 250, "epsilon_r": 10 },
+    "expected": [
+      { "quantity": "self_per_length", "value": 185.02, "unit": "pF/m", "tolerance": { "relative": 0.01 } },
+      { "quantity": "mutual_per_length", "value": 32.473, "unit": "pF/m", "tolerance": { "relative": 0.03 } }
+    ]
+  },
+  {
+    "id": "orthogonal-traces",
+    "geometry": "Two thin traces on different layers cross at 90 degrees in a homogeneous interlayer dielectric. The overlap is 16 by 10 µm, much wider than the gap. Trace ends are remote from the crossing. No shield is present.",
+    "terminals": "Upper and lower traces are equipotentials. Report the positive coupling between them for a 1 V difference, considering only the field normal to the overlap.",
+    "source": "Gauss's law with a uniform overlap field: C_cross ≈ epsilon W_upper W_lower/d. The 10% band is an approximation allowance for this overlap-only benchmark.",
+    "inputs": { "model": "crossing", "lower_width_um": 16, "upper_width_um": 10, "gap_um": 0.2, "epsilon_r": 3.9 },
+    "expected": [
+      { "quantity": "coupling", "value": 27.6251, "unit": "fF", "tolerance": { "relative": 0.1 } }
+    ]
+  },
+  {
+    "id": "distributed-rc-line",
+    "geometry": "Uniform 100 µm line represented by five equal sections. Each carries C_tot/5 to ground at the midpoint of its series resistance, with R_tot/10 on each side.",
+    "terminals": "Ideal voltage step with zero source resistance at x=0. Observe the unloaded far end at x=L. Delay is the first moment of its impulse response.",
+    "source": "W. C. Elmore (1948), https://doi.org/10.1063/1.1697872. Sum each shunt capacitance times the resistance shared with the far-end path. Midpoint sampling gives tau=R_tot C_tot/2; 200 ohm * 30 fF / 2 = 3 ps.",
+    "inputs": { "model": "rc_line", "length_um": 100, "ohm_per_um": 2, "ff_per_um": 0.3, "segments": 5 },
+    "expected": [
+      { "quantity": "elmore_delay", "value": 3, "unit": "ps", "tolerance": { "absolute": 1e-9 } }
+    ]
+  }
+]
