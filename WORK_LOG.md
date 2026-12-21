@@ -8,6 +8,19 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-21
 
+- **PR #56**: feat: write multilayer networks as SPICE subcircuits and JSON reports
+- **Issue #52** (closed): Write SPICE subcircuits and JSON reports from multilayer resistance extractions
+- **PR #55**: refactor: write the extraction report through Serde structs
+- **Issue #53** (closed): Replace the handwritten SPICE report JSON encoder
+- **PR #54**: fix: bound capacitance panels across the whole mesh
+- **Issue #50** (closed): Bound the capacitance panel count across the whole mesh, not per shape
+- **PR #51**: feat: stitch conductor meshes through resistive via cuts
+- **Issue #7** (closed): Stitch multilayer sheet-resistance meshes through via cuts
+- **PR #48**: feat: mesh multilayer conductor polygons into capacitance panels
+- **Issue #40** (closed): Mesh multilayer conductor polygons into capacitance surface panels
+- **PR #47**: test: parse the SPICE report tests' JSON with serde_json
+- **Issue #38** (closed): Replace the SPICE report test JSON parser with serde_json
+- **Issue #3** (closed): Planar dielectric stackup model and 2D polygon finite-volume sheet-resistance solver
 - **PR #9**: feat: add pex::stackup loader for TOML and JSON process stackups
 - **Issue #4** (closed): Load and validate planar process stackups in TOML and JSON
 - **PR #8**: feat: add analytic RC benchmarks and matrix validators
