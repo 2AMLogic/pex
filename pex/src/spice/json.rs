@@ -1,6 +1,7 @@
 //! The JSON report of the [SPICE writers](super), written by Serde.
 //!
-//! The report has a fixed schema, so it is one tree of private Serde structs:
+//! A report has one of two fixed schemas, of a single layer or of a multilayer
+//! network, so it is one tree of private Serde structs:
 //! a struct keeps its fields and a slice its items in the order declared, and
 //! no hash table takes part. [`ReportFormatter`] writes a number as [the SPICE
 //! writers write numbers](super#subcircuit), which is not the shortest decimal
@@ -17,17 +18,25 @@ use serde::Serialize;
 use serde_json::ser::{Formatter, PrettyFormatter};
 use serde_json::Serializer;
 
-use super::Subcircuit;
-use crate::resistance::Extraction;
+use super::{Network, Source, Subcircuit};
 
-/// The report of an extraction, its members in the order they are written.
+/// The report of a network, its members in the order they are written: the
+/// sheet resistance of a single layer, or the coordinate scale, layers and
+/// cuts of a multilayer network, never both and never neither.
 #[derive(Serialize)]
 struct Report<'a> {
     schema: &'static str,
     schema_version: usize,
     pex_version: &'static str,
     subcircuit: &'a str,
-    sheet_resistance_ohm_per_square: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sheet_resistance_ohm_per_square: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinate_scale_um_per_unit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layers: Option<Vec<Layer<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuts: Option<Vec<Cut<'a>>>,
     ports: Vec<Port<'a>>,
     conductance_s: Matrix<'a>,
     effective_resistance_ohm: Matrix<'a>,
@@ -41,6 +50,23 @@ struct Port<'a> {
     index: usize,
     name: &'a str,
     node: &'a str,
+}
+
+/// One conductor layer of `layers`.
+#[derive(Serialize)]
+struct Layer<'a> {
+    index: usize,
+    name: &'a str,
+    sheet_resistance_ohm_per_square: f64,
+}
+
+/// One cut of `cuts`.
+#[derive(Serialize)]
+struct Cut<'a> {
+    index: usize,
+    lower: &'a str,
+    upper: &'a str,
+    resistance_ohm: f64,
 }
 
 /// A matrix object, its entries row by row.
@@ -75,20 +101,63 @@ struct Diagnostics<'a> {
     row_sum_error_s: f64,
 }
 
-/// Writes `extraction` and its `subcircuit` as the JSON report, ending in one
+/// Writes `network` and its `subcircuit` as the JSON report, ending in one
 /// newline.
-pub(super) fn write(extraction: &Extraction, subcircuit: &Subcircuit) -> String {
-    let diagnostics = &extraction.diagnostics;
+pub(super) fn write(network: &impl Network, subcircuit: &Subcircuit) -> String {
+    let diagnostics = network.diagnostics();
     let nodes = &subcircuit.nodes;
-    let n = extraction.terminal_count();
+    let n = network.terminals().len();
+    let (schema, sheet, scale, layers, cuts) = match network.source() {
+        Source::Sheet { sheet_resistance } => (
+            "pex-extraction-report",
+            Some(sheet_resistance),
+            None,
+            None,
+            None,
+        ),
+        Source::Multilayer {
+            coordinate_scale_um_per_unit,
+            layers,
+            cuts,
+        } => (
+            "pex-multilayer-extraction-report",
+            None,
+            Some(coordinate_scale_um_per_unit),
+            Some(
+                layers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, layer)| Layer {
+                        index,
+                        name: layer.name.as_str(),
+                        sheet_resistance_ohm_per_square: layer.sheet_resistance_ohm_per_square,
+                    })
+                    .collect(),
+            ),
+            Some(
+                cuts.iter()
+                    .enumerate()
+                    .map(|(index, cut)| Cut {
+                        index,
+                        lower: cut.lower.as_str(),
+                        upper: cut.upper.as_str(),
+                        resistance_ohm: cut.resistance_ohm,
+                    })
+                    .collect(),
+            ),
+        ),
+    };
     encode(&Report {
-        schema: "pex-extraction-report",
+        schema,
         schema_version: 1,
         pex_version: env!("CARGO_PKG_VERSION"),
         subcircuit: &subcircuit.name,
-        sheet_resistance_ohm_per_square: extraction.sheet_resistance(),
-        ports: extraction
-            .terminals
+        sheet_resistance_ohm_per_square: sheet,
+        coordinate_scale_um_per_unit: scale,
+        layers,
+        cuts,
+        ports: network
+            .terminals()
             .iter()
             .zip(nodes)
             .enumerate()
@@ -101,15 +170,15 @@ pub(super) fn write(extraction: &Extraction, subcircuit: &Subcircuit) -> String 
         conductance_s: Matrix {
             rows: n,
             columns: n,
-            row_major: &extraction.conductance,
+            row_major: network.conductance(),
         },
         effective_resistance_ohm: Matrix {
             rows: n,
             columns: n,
-            row_major: &extraction.effective_resistance,
+            row_major: network.effective_resistance(),
         },
-        resistors: extraction
-            .edges
+        resistors: network
+            .edges()
             .iter()
             .enumerate()
             .map(|(k, edge)| Resistor {
