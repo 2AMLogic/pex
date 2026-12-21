@@ -2737,12 +2737,25 @@ mod multilayer {
         let layers = [("M1", &triangle), ("M2", &plate)];
         // The L-infinity distance from (2,1) to 2x+3y=6 is exactly 1/5.
         // Binary 0.2 is just above it, and the previous float just below.
-        for (width, touches) in [(0.4_f64, true), (0.4_f64.next_down(), false)] {
+        // With a scale of 5/16 µm per unit, a width of 1/8 µm is exactly tangent.
+        for (width, dbu_um, touches) in [
+            (0.4_f64, 1.0, true),
+            (0.4_f64.next_down(), 1.0, false),
+            (0.125_f64.next_down(), 0.3125, false),
+            (0.125, 0.3125, false),
+            (0.125_f64.next_up(), 0.3125, true),
+            // The same 2:5 tangent ratio with both inputs subnormal.
+            (f64::from_bits(2), f64::from_bits(5), false),
+            (f64::from_bits(3), f64::from_bits(5), true),
+            // Physical inputs remain valid when their ratio overflows or underflows.
+            (f64::MAX, f64::from_bits(1), true),
+            (f64::from_bits(1), f64::MAX, false),
+        ] {
             via.cut_width_um = width;
             let result = extract_multilayer(
                 &layers,
                 &[cut(&via, 2, 1)],
-                1.0,
+                dbu_um,
                 &base_mesh(),
                 &Solver::default(),
             );

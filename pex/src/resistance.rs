@@ -308,7 +308,7 @@ pub enum Error {
     TooFewTerminals(usize),
     /// Multilayer geometry requires a finite, positive micrometre scale.
     InvalidCoordinateScale(f64),
-    /// The cut definition or its converted width/conductance is invalid.
+    /// The cut width, conductance or layer pair is invalid.
     InvalidViaCut(usize),
     /// No metal has positive-area overlap with this cut on the named layer.
     MissingLanding {

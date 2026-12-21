@@ -57,14 +57,8 @@ pub fn extract_multilayer(
     for (i, cut) in cuts.iter().enumerate() {
         check_coordinate(cut.centre, i)?;
         let via = cut.layer;
-        let width = via.cut_width_um / dbu_um;
-        let half_width = if width.is_infinite() {
-            (0.5 * via.cut_width_um) / dbu_um
-        } else {
-            0.5 * width
-        };
         let g = via.resistance_per_cut_ohm.recip();
-        if !(g > 0.0 && g.is_finite() && half_width > 0.0 && half_width.is_finite())
+        if !(g > 0.0 && g.is_finite() && via.cut_width_um > 0.0 && via.cut_width_um.is_finite())
             || via.lower == via.upper
         {
             return Err(Error::InvalidViaCut(i));
@@ -72,7 +66,7 @@ pub fn extract_multilayer(
         let a = ports + 2 * i;
         links.push(Link { a, b: a + 1, g });
         for name in [&via.lower, &via.upper] {
-            footprints.push((name, cut.centre, half_width));
+            footprints.push((name, cut.centre, via.cut_width_um));
         }
     }
 
@@ -84,10 +78,11 @@ pub fn extract_multilayer(
             .iter()
             .enumerate()
             .filter(|(_, (layer, _, _))| layer.as_str() == name)
-            .map(|(endpoint, &(_, centre, half_width))| Landing {
+            .map(|(endpoint, &(_, centre, width_um))| Landing {
                 endpoint,
                 centre,
-                half_width,
+                width_um,
+                dbu_um,
                 nodes: Vec::new(),
             })
             .collect();

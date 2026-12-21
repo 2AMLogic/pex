@@ -643,40 +643,41 @@ pub(super) enum Node {
 pub(super) struct Landing {
     pub endpoint: usize,
     pub centre: Point,
-    pub half_width: f64,
+    pub width_um: f64,
+    pub dbu_um: f64,
     pub nodes: Vec<Node>,
 }
 
+/// Exact `units * um` as a lexicographically ordered (exponent, high, low)
+/// key. Both factors are positive and `um` is finite. All keys omit the
+/// same binary64 exponent bias and mantissa scale.
+fn scaled_length(units: u128, um: f64) -> (i32, u128, u128) {
+    let bits = um.to_bits();
+    let exponent = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    // Subnormals have the minimum normal exponent and no implicit leading 1.
+    let significand = u128::from(fraction | (u64::from(exponent != 0) << 52));
+    let unit_shift = units.leading_zeros();
+    let um_shift = significand.leading_zeros();
+    let exponent = exponent.max(1) - (unit_shift + um_shift) as i32;
+
+    // Each factor now has its top bit set, so their full product needs at
+    // most one more left shift to normalize it for comparison.
+    let (low, high) = (units << unit_shift).carrying_mul(significand << um_shift, 0);
+    if high.leading_zeros() == 0 {
+        (exponent, high, low)
+    } else {
+        (exponent - 1, (high << 1) | (low >> 127), low << 1)
+    }
+}
+
 impl Landing {
-    /// Strict comparison of a signed rational gap in layout units against
-    /// the binary width. Rounding a gap to f64 can turn a sliver into a
-    /// tangency. Compare integer parts, then as many fractional bits as differ.
+    /// A positive gap `num / den` in layout units is inside the footprint
+    /// exactly when `2 * num * dbu_um < den * width_um`. Equality is tangency.
     fn reaches(&self, num: i128, den: i128) -> bool {
-        if num <= 0 {
-            return true;
-        }
-        let (num, den) = (num as u128, den as u128);
-        let whole = self.half_width as u128;
-        if num / den != whole {
-            return num / den < whole;
-        }
-        let mut rem = num % den;
-        let mut frac = self.half_width.fract();
-        while frac > 0.0 {
-            if rem == 0 {
-                return true;
-            }
-            rem *= 2; // rem < den <= i128::MAX
-            frac *= 2.0;
-            if (rem >= den) != (frac >= 1.0) {
-                return rem < den;
-            }
-            if rem >= den {
-                rem -= den;
-                frac -= 1.0;
-            }
-        }
-        false
+        num <= 0
+            || scaled_length(2 * num as u128, self.dbu_um)
+                < scaled_length(den as u128, self.width_um)
     }
 
     fn overlaps_box(&self, grid: &GridCell) -> bool {
