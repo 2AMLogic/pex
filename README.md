@@ -8,10 +8,12 @@ stackups into coupled SPICE and IEEE 1481 SPEF netlists.
 with integer vertices, slots and edges of any slope. `extract_multilayer`
 connects those meshes through explicit cuts defined by a process stackup.
 Both extraction paths return a multi-terminal conductance matrix, pairwise
-effective resistances and equivalent resistor edges. For a single layer,
-`pex::spice` writes the network as a SPICE `.subckt` with a JSON report
-of the port mapping, matrices and diagnostics. The `pex::stackup` module loads
-and validates dielectric, conductor and via layers from TOML or JSON, and
+effective resistances and equivalent resistor edges. `pex::spice` writes
+either network as a SPICE `.subckt` with a JSON report of the port mapping,
+matrices and diagnostics; the report of a multilayer network also records
+each layer's sheet resistance, the coordinate scale and the resistance of
+every cut. The `pex::stackup` module loads and validates dielectric, conductor
+and via layers from TOML or JSON, and
 `pex::benchmarks` and `pex::verify` provide analytic RC references and physical
 invariant checks. End-to-end layout extraction,
 capacitance extraction, and SPEF writers are still planned.
@@ -78,7 +80,8 @@ the writers of `pex::spice`: the resistor cards of a written subcircuit
 rebuild the extracted conductance matrix, every resistance reads back bit for
 bit, the subcircuit and the JSON report are byte for byte deterministic, and
 with ngspice on `PATH` the port currents of the written subcircuit match the
-columns of that matrix.
+columns of that matrix, for a single-layer and for a multilayer extraction
+alike.
 
 ## Licence
 

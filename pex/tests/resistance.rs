@@ -12,7 +12,7 @@ use std::process::Command;
 use pex::resistance::{
     extract, Conductor, Error, Extraction, MeshControl, Point, RefineRegion, Solver, Terminal,
 };
-use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError};
+use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError, Network};
 use serde_json::Value;
 
 const R_SQ: f64 = 0.03;
@@ -1826,18 +1826,18 @@ fn nodal_conductance(subckt: &Subckt) -> Vec<f64> {
 /// bit for bit, and that the nodal conductance matrix rebuilt from the cards
 /// is the extracted one, entry by entry: exactly zero where the extraction is
 /// zero, otherwise within 1e-12 relative.
-fn assert_round_trip(label: &str, result: &Extraction, name: &str) -> Subckt {
+fn assert_round_trip(label: &str, result: &impl Network, name: &str) -> Subckt {
     let text = write_subckt(result, name).unwrap();
     let subckt = parse_subckt(&text);
-    let n = result.terminal_count();
+    let n = result.terminals().len();
     assert_eq!(subckt.name, name, "{label}");
     assert_eq!(subckt.ports.len(), n, "{label}");
     assert_eq!(
         subckt.resistors.len(),
-        result.edges.len(),
+        result.edges().len(),
         "{label}: {text}"
     );
-    for (k, (card, edge)) in subckt.resistors.iter().zip(&result.edges).enumerate() {
+    for (k, (card, edge)) in subckt.resistors.iter().zip(result.edges()).enumerate() {
         assert_eq!(card.0, format!("R{}", k + 1), "{label}");
         assert_eq!(card.1, subckt.ports[edge.a], "{label}: {card:?}");
         assert_eq!(card.2, subckt.ports[edge.b], "{label}: {card:?}");
@@ -1851,7 +1851,7 @@ fn assert_round_trip(label: &str, result: &Extraction, name: &str) -> Subckt {
     for i in 0..n {
         for j in 0..n {
             let got = rebuilt[i * n + j];
-            let want = result.conductance_at(i, j);
+            let want = result.conductance()[i * n + j];
             if want == 0.0 {
                 assert_eq!(got, 0.0, "{label}: G[{i}][{j}]");
             } else {
@@ -2215,7 +2215,6 @@ fn json_report_is_the_netlist_and_the_extraction_in_json() {
     assert!(text.starts_with("{\n") && text.ends_with("}\n"), "{text}");
     assert!(!text.contains('\r'), "{text}");
     let report = parse_json(&text).unwrap();
-    let n = result.terminal_count();
     assert_eq!(report.member("schema").string(), "pex-extraction-report");
     assert_eq!(report.member("schema_version").count(), 1);
     assert_eq!(
@@ -2228,24 +2227,33 @@ fn json_report_is_the_netlist_and_the_extraction_in_json() {
         R_SQ
     );
 
+    assert_network_members(&report, &result, &subckt);
+}
+
+/// Panics unless the `ports`, `conductance_s`, `effective_resistance_ohm`,
+/// `resistors` and `diagnostics` members of `report` are those of `network`
+/// and of its subcircuit, read back as `subckt`: the members every report of
+/// a network carries, whatever it was extracted from.
+fn assert_network_members(report: &Value, network: &impl Network, subckt: &Subckt) {
+    let n = network.terminals().len();
     let ports = report.member("ports").array();
     assert_eq!(ports.len(), n);
     for (s, port) in ports.iter().enumerate() {
         assert_eq!(port.member("index").count(), s);
-        assert_eq!(port.member("name").string(), result.terminals[s]);
+        assert_eq!(port.member("name").string(), network.terminals()[s]);
         assert_eq!(port.member("node").string(), subckt.ports[s]);
     }
 
-    assert_matrix(report.member("conductance_s"), &result.conductance, n);
+    assert_matrix(report.member("conductance_s"), network.conductance(), n);
     assert_matrix(
         report.member("effective_resistance_ohm"),
-        &result.effective_resistance,
+        network.effective_resistance(),
         n,
     );
 
     let resistors = report.member("resistors").array();
-    assert_eq!(resistors.len(), result.edges.len());
-    for (k, (json, edge)) in resistors.iter().zip(&result.edges).enumerate() {
+    assert_eq!(resistors.len(), network.edges().len());
+    for (k, (json, edge)) in resistors.iter().zip(network.edges()).enumerate() {
         let card = &subckt.resistors[k];
         assert_eq!(json.member("name").string(), card.0);
         assert_eq!(json.member("a").count(), edge.a);
@@ -2268,7 +2276,7 @@ fn json_report_is_the_netlist_and_the_extraction_in_json() {
         );
     }
 
-    let diagnostics = &result.diagnostics;
+    let diagnostics = network.diagnostics();
     let json = report.member("diagnostics");
     assert_eq!(json.member("cells").count(), diagnostics.cells);
     assert_eq!(json.member("unknowns").count(), diagnostics.unknowns);
@@ -2607,7 +2615,8 @@ fn ngspice_keeps_ports_named_like_its_ground_node() {
 
 mod multilayer {
     use super::*;
-    use pex::resistance::{extract_multilayer, ViaCut};
+    use pex::resistance::{extract_multilayer, TerminalNetwork, ViaCut};
+    use pex::spice::{Cut, Multilayer};
     use pex::stackup::{Stackup, ViaLayer};
 
     fn process() -> Stackup {
@@ -2869,5 +2878,493 @@ mod multilayer {
             }
         );
         assert!(run(0.25).is_ok());
+    }
+
+    /// The three-port network of
+    /// `finite_sheet_three_port_network_matches_a_resistive_star`: the M1 bar
+    /// with terminals `left` and `right`, the M2 pad with terminal `top`,
+    /// joined by one cut at (6, 2).
+    fn star() -> (Conductor, Conductor) {
+        let stack = process();
+        let mut lower = conductor(
+            rect(0, 0, 12, 4),
+            vec![
+                edge_terminal("left", (0, 0), (0, 4)),
+                edge_terminal("right", (12, 4), (12, 0)),
+            ],
+        );
+        let mut upper = conductor(
+            rect(4, 0, 12, 4),
+            vec![edge_terminal("top", (12, 4), (12, 0))],
+        );
+        lower.sheet_resistance = stack.conductors[0].sheet_resistance_ohm_per_sq;
+        upper.sheet_resistance = stack.conductors[1].sheet_resistance_ohm_per_sq;
+        (lower, upper)
+    }
+
+    /// Extracts `layers` and `cuts` at `dbu_um` on `mesh`, hands the result
+    /// to the writers with the same inputs, checks the subcircuit as
+    /// `assert_round_trip` checks a single layer, and returns the network
+    /// with its subcircuit and report, both written as `net`.
+    fn written(
+        layers: &[(&str, &Conductor)],
+        cuts: &[ViaCut<'_>],
+        dbu_um: f64,
+        mesh: &MeshControl,
+    ) -> (TerminalNetwork, String, String) {
+        let net = extract_multilayer(layers, cuts, dbu_um, mesh, &Solver::default()).unwrap();
+        let extracted = Multilayer::new(&net, layers, cuts, dbu_um);
+        assert_round_trip("multilayer", &extracted, "net");
+        let text = write_subckt(&extracted, "net").unwrap();
+        let report = write_report(&extracted, "net").unwrap();
+        (net, text, report)
+    }
+
+    #[test]
+    fn multilayer_written_subckt_is_the_spice_network_of_the_extraction() {
+        // Three networks: two equipotential pads over four parallel cuts, a
+        // three-port star of two layers of different sheet resistance, and two
+        // cuts in series through a layer without terminals. The ports follow
+        // layer input order and then terminal order, each edge is one `R` card
+        // and the cards rebuild the extracted conductance matrix.
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lo, hi) = (pad("lower"), pad("upper"));
+        let pad_cuts = [
+            cut(via, 1, 2),
+            cut(via, 3, 2),
+            cut(via, 6, 2),
+            cut(via, 10, 2),
+        ];
+        let (net, text, _) = written(&[("M2", &hi), ("M1", &lo)], &pad_cuts, 0.25, &cells(1.0));
+        assert_eq!(net.terminals, ["upper", "lower"]);
+        assert_eq!(net.edges.len(), 1);
+        assert!(text.contains("\n.subckt net upper lower\n"), "{text}");
+
+        let (lower, upper) = star();
+        let star_cuts = [cut(via, 6, 2)];
+        let layers = [("M1", &lower), ("M2", &upper)];
+        let (net, text, report) = written(&layers, &star_cuts, 0.1875, &cells(1.0));
+        assert_eq!(net.terminals, ["left", "right", "top"]);
+        assert_eq!(net.edges.len(), 3);
+        assert!(text.contains("\n.subckt net left right top\n"), "{text}");
+        // Two independent extractions of the same inputs are equal inputs:
+        // the subcircuit and the report written from each are the same bytes.
+        let (again, text_again, report_again) = written(&layers, &star_cuts, 0.1875, &cells(1.0));
+        assert_eq!(again.terminals, net.terminals);
+        assert_eq!(text_again, text);
+        assert_eq!(report_again, report);
+
+        let v23 = ViaLayer {
+            lower: "M2".into(),
+            upper: "M3".into(),
+            resistance_per_cut_ohm: 12.0,
+            ..via.clone()
+        };
+        let (source, sink) = (pad("source"), pad("sink"));
+        let middle = conductor(source.outline.clone(), vec![]);
+        let series = [cut(via, 6, 2), cut(&v23, 6, 2)];
+        let (net, text, _) = written(
+            &[("M3", &sink), ("M1", &source), ("M2", &middle)],
+            &series,
+            1.0,
+            &base_mesh(),
+        );
+        assert_eq!(net.terminals, ["sink", "source"]);
+        assert_eq!(net.edges.len(), 1);
+        assert!(text.contains("\n.subckt net sink source\n"), "{text}");
+    }
+
+    #[test]
+    fn multilayer_terminal_names_from_other_layers_reach_the_subckt_and_the_report() {
+        // `1v8` and `a b` on M1, `Top` on M2: the node name rule of the
+        // single layer sanitises each terminal whatever its layer, the ports
+        // follow layer order and then terminal order, and the report keeps
+        // the original names.
+        let stack = process();
+        let via = &stack.vias[0];
+        let (mut lower, mut upper) = star();
+        lower.terminals[0].name = "1v8".into();
+        lower.terminals[1].name = "a b".into();
+        upper.terminals[0].name = "Top".into();
+        let (_, text, report) = written(
+            &[("M1", &lower), ("M2", &upper)],
+            &[cut(via, 6, 2)],
+            0.1875,
+            &cells(1.0),
+        );
+        assert!(text.contains("\n.subckt net n1v8 a_b Top\n"), "{text}");
+        let report = parse_json(&report).unwrap();
+        let ports = report.member("ports").array();
+        let names: Vec<&str> = ports.iter().map(|p| p.member("name").string()).collect();
+        let nodes: Vec<&str> = ports.iter().map(|p| p.member("node").string()).collect();
+        assert_eq!(names, ["1v8", "a b", "Top"]);
+        assert_eq!(nodes, ["n1v8", "a_b", "Top"]);
+    }
+
+    #[test]
+    fn spice_node_collisions_across_layers_are_rejected_with_a_typed_error() {
+        // Terminals on different conductors share one node name space: `Left`
+        // on M1 and `left` on M2 are one SPICE node, as are `a-b` and `a_b`.
+        // The error names both terminals by their index in the multilayer
+        // terminal order and the node as the second spells it, and neither
+        // writer writes anything.
+        let stack = process();
+        let via = &stack.vias[0];
+        let collisions: [(&str, &str, &str, usize, usize, &str); 2] = [
+            ("Left", "right", "left", 0, 2, "left"),
+            ("a-b", "right", "a_b", 0, 2, "a_b"),
+        ];
+        for (first, second, third, a, b, node) in collisions {
+            let (mut lower, mut upper) = star();
+            lower.terminals[0].name = first.into();
+            lower.terminals[1].name = second.into();
+            upper.terminals[0].name = third.into();
+            let layers = [("M1", &lower), ("M2", &upper)];
+            let cuts = [cut(via, 6, 2)];
+            let net = extract_multilayer(&layers, &cuts, 0.1875, &cells(1.0), &Solver::default())
+                .unwrap();
+            let extracted = Multilayer::new(&net, &layers, &cuts, 0.1875);
+            let expected = SpiceError::NodeNameCollision {
+                first: a,
+                second: b,
+                node: node.to_string(),
+            };
+            assert_eq!(
+                write_subckt(&extracted, "net"),
+                Err(expected.clone()),
+                "{first}/{second}/{third}"
+            );
+            assert_eq!(
+                write_report(&extracted, "net"),
+                Err(expected),
+                "{first}/{second}/{third}"
+            );
+        }
+    }
+
+    #[test]
+    fn multilayer_subckt_and_report_record_the_extraction_metadata() {
+        // The star: M1 at 2 ohm per square, M2 at 6, one cut of 5 ohm from M1
+        // to M2, at 0.1875 µm per coordinate unit. Where a single layer writes
+        // its one sheet resistance, the header records the coordinate scale,
+        // then each layer by name and sheet resistance and each cut by the two
+        // layers it joins and its resistance, in input order; the terminal
+        // mapping and the diagnostics block are those of a single layer.
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lower, upper) = star();
+        let layers = [("M1", &lower), ("M2", &upper)];
+        let cuts = [cut(via, 6, 2)];
+        let net =
+            extract_multilayer(&layers, &cuts, 0.1875, &cells(1.0), &Solver::default()).unwrap();
+        let extracted = Multilayer::new(&net, &layers, &cuts, 0.1875);
+        let text = write_subckt(&extracted, "net").unwrap();
+        let report = write_report(&extracted, "net").unwrap();
+        let diagnostics = &net.diagnostics;
+        let header = [
+            format!(
+                "* pex {}: extracted sheet-resistance network",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "* coordinate scale: 0.1875 um per coordinate unit".to_string(),
+            "* layer 0: \"M1\", sheet resistance 2 ohm per square".to_string(),
+            "* layer 1: \"M2\", sheet resistance 6 ohm per square".to_string(),
+            "* cut 0: \"M1\" - \"M2\", 5 ohm".to_string(),
+            "* terminal: \"name\" -> SPICE node".to_string(),
+            "*   0: \"left\" -> left".to_string(),
+            "*   1: \"right\" -> right".to_string(),
+            "*   2: \"top\" -> top".to_string(),
+            format!(
+                "* mesh: {} cells, {} unknowns",
+                diagnostics.cells, diagnostics.unknowns
+            ),
+            format!(
+                "* conjugate gradient iterations per terminal: {}",
+                diagnostics
+                    .iterations
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            format!(
+                "* relative residual per terminal: {}",
+                diagnostics
+                    .residuals
+                    .iter()
+                    .map(|r| spice_number(*r))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            format!(
+                "* symmetry error: {} S",
+                spice_number(diagnostics.symmetry_error)
+            ),
+            format!(
+                "* passivity correction: {} S",
+                spice_number(diagnostics.passivity_correction)
+            ),
+            format!(
+                "* row sum error: {} S",
+                spice_number(diagnostics.row_sum_error)
+            ),
+            ".subckt net left right top".to_string(),
+        ];
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[..header.len()].join("\n"),
+            header.join("\n"),
+            "{text}"
+        );
+        assert_eq!(lines.len(), header.len() + net.edges.len() + 1, "{text}");
+        assert_eq!(lines[lines.len() - 1], ".ends net");
+
+        // The report carries its own schema and the same metadata, the numbers
+        // bit for bit; its other members are those of the network.
+        assert!(
+            report.starts_with("{\n") && report.ends_with("}\n"),
+            "{report}"
+        );
+        let report = parse_json(&report).unwrap();
+        assert_eq!(
+            report.member("schema").string(),
+            "pex-multilayer-extraction-report"
+        );
+        assert_eq!(report.member("schema_version").count(), 1);
+        assert_eq!(
+            report.member("pex_version").string(),
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(report.member("subcircuit").string(), "net");
+        assert!(
+            report
+                .as_object()
+                .unwrap()
+                .get("sheet_resistance_ohm_per_square")
+                .is_none(),
+            "{report}"
+        );
+        assert_eq!(
+            report.member("coordinate_scale_um_per_unit").number(),
+            0.1875
+        );
+        let layers = report.member("layers").array();
+        assert_eq!(layers.len(), 2);
+        for (index, (json, (name, sheet))) in
+            layers.iter().zip([("M1", 2.0), ("M2", 6.0)]).enumerate()
+        {
+            assert_eq!(json.member("index").count(), index);
+            assert_eq!(json.member("name").string(), name);
+            assert_eq!(
+                json.member("sheet_resistance_ohm_per_square").number(),
+                sheet
+            );
+        }
+        let cuts = report.member("cuts").array();
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].member("index").count(), 0);
+        assert_eq!(cuts[0].member("lower").string(), "M1");
+        assert_eq!(cuts[0].member("upper").string(), "M2");
+        assert_eq!(cuts[0].member("resistance_ohm").number(), 5.0);
+        assert_network_members(&report, &extracted, &parse_subckt(&text));
+    }
+
+    #[test]
+    fn multilayer_metadata_numbers_use_the_shared_number_format() {
+        // A scale below 1e-4 and a cut resistance of 1e16 ohm and above are
+        // written in scientific notation, in the header and in the report, as
+        // the resistances of the cards are.
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lower, upper) = star();
+        let layers = [("M1", &lower), ("M2", &upper)];
+        let cuts = [cut(via, 6, 2)];
+        let net =
+            extract_multilayer(&layers, &cuts, 0.1875, &cells(1.0), &Solver::default()).unwrap();
+        let extracted = Multilayer {
+            coordinate_scale_um_per_unit: 1e-5,
+            cuts: vec![Cut {
+                lower: "M1".into(),
+                upper: "M2".into(),
+                resistance_ohm: 2.5e20,
+            }],
+            ..Multilayer::new(&net, &layers, &cuts, 0.1875)
+        };
+        let text = write_subckt(&extracted, "net").unwrap();
+        assert!(
+            text.contains("\n* coordinate scale: 1e-5 um per coordinate unit\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n* cut 0: \"M1\" - \"M2\", 2.5e20 ohm\n"),
+            "{text}"
+        );
+        let report = write_report(&extracted, "net").unwrap();
+        assert!(
+            report.contains("\"coordinate_scale_um_per_unit\": 1e-5,\n"),
+            "{report}"
+        );
+        assert!(report.contains("\"resistance_ohm\": 2.5e20\n"), "{report}");
+        assert_eq!(
+            parse_json(&report).unwrap().member("cuts").array()[0]
+                .member("resistance_ohm")
+                .number()
+                .to_bits(),
+            2.5e20f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn multilayer_subcircuit_names_are_validated() {
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lower, upper) = star();
+        let layers = [("M1", &lower), ("M2", &upper)];
+        let cuts = [cut(via, 6, 2)];
+        let net =
+            extract_multilayer(&layers, &cuts, 0.1875, &cells(1.0), &Solver::default()).unwrap();
+        let extracted = Multilayer::new(&net, &layers, &cuts, 0.1875);
+        for name in ["net", "M1_M2"] {
+            assert!(write_subckt(&extracted, name).is_ok(), "{name:?}");
+            assert!(write_report(&extracted, name).is_ok(), "{name:?}");
+        }
+        for name in ["", "1net", "net.x", "gnd", "GND"] {
+            let expected = SpiceError::InvalidSubcircuitName(name.to_string());
+            assert_eq!(
+                write_subckt(&extracted, name),
+                Err(expected.clone()),
+                "{name:?}"
+            );
+            assert_eq!(write_report(&extracted, name), Err(expected), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn multilayer_spice_writers_refuse_a_number_that_is_not_finite() {
+        // The extraction refuses a scale or a resistance that is not finite,
+        // so the metadata is edited by hand: the error names the member, the
+        // layer or the cut by its index, and the value, and nothing is written.
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lower, upper) = star();
+        let layers = [("M1", &lower), ("M2", &upper)];
+        let cuts = [cut(via, 6, 2)];
+        let net =
+            extract_multilayer(&layers, &cuts, 0.1875, &cells(1.0), &Solver::default()).unwrap();
+        // A NaN is not equal to itself, so the value is compared by its bits.
+        let refuse = |edit: &dyn Fn(&mut Multilayer<'_>), expected: SpiceError| {
+            let mut extracted = Multilayer::new(&net, &layers, &cuts, 0.1875);
+            edit(&mut extracted);
+            for error in [
+                write_subckt(&extracted, "net"),
+                write_report(&extracted, "net"),
+            ] {
+                match (error, &expected) {
+                    (
+                        Err(SpiceError::NonFinite {
+                            field,
+                            index,
+                            value,
+                        }),
+                        SpiceError::NonFinite {
+                            field: want_field,
+                            index: want_index,
+                            value: want_value,
+                        },
+                    ) => {
+                        assert_eq!((field, index), (*want_field, *want_index));
+                        assert_eq!(value.to_bits(), want_value.to_bits());
+                    }
+                    (other, _) => panic!("{other:?} is not {expected:?}"),
+                }
+            }
+        };
+        refuse(
+            &|extracted| extracted.coordinate_scale_um_per_unit = f64::NAN,
+            SpiceError::NonFinite {
+                field: "coordinate_scale",
+                index: None,
+                value: f64::NAN,
+            },
+        );
+        refuse(
+            &|extracted| extracted.layers[1].sheet_resistance_ohm_per_square = f64::INFINITY,
+            SpiceError::NonFinite {
+                field: "layer_sheet_resistance",
+                index: Some(1),
+                value: f64::INFINITY,
+            },
+        );
+        refuse(
+            &|extracted| extracted.cuts[0].resistance_ohm = f64::NEG_INFINITY,
+            SpiceError::NonFinite {
+                field: "cut_resistance",
+                index: Some(0),
+                value: f64::NEG_INFINITY,
+            },
+        );
+    }
+
+    #[test]
+    fn ngspice_port_currents_match_the_multilayer_conductance_matrix_columns() {
+        // As for a single layer: with 1 V on one port of the written
+        // multilayer subcircuit and 0 V on the others, the current entering
+        // each port is its entry of that column of the extracted nodal
+        // conductance matrix, within 1e-9 relative to the largest entry of
+        // the column. Skipped without ngspice on `PATH`.
+        if !ngspice_on_path() {
+            eprintln!("skipped: ngspice is not on PATH");
+            return;
+        }
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lo, hi) = (pad("lower"), pad("upper"));
+        let pad_cuts = [
+            cut(via, 1, 2),
+            cut(via, 3, 2),
+            cut(via, 6, 2),
+            cut(via, 10, 2),
+        ];
+        let (lower, upper) = star();
+        let cases = [
+            (
+                "pads",
+                written(&[("M2", &hi), ("M1", &lo)], &pad_cuts, 0.25, &cells(1.0)),
+            ),
+            (
+                "star",
+                written(
+                    &[("M1", &lower), ("M2", &upper)],
+                    &[cut(via, 6, 2)],
+                    0.1875,
+                    &cells(1.0),
+                ),
+            ),
+        ];
+        let mut worst = 0.0f64;
+        for (label, (net, text, _)) in cases {
+            let n = net.terminal_count();
+            for driven in 0..n {
+                let currents = ngspice_port_currents(&text, driven);
+                let column: Vec<f64> = (0..n).map(|s| net.conductance_at(s, driven)).collect();
+                let scale = column.iter().fold(0.0f64, |m, y| m.max(y.abs()));
+                for s in 0..n {
+                    let relative = (currents[s] - column[s]).abs() / scale;
+                    assert!(
+                        relative <= 1e-9,
+                        "{label}, 1 V on port {driven}: port {s} draws {} A, the matrix \
+                         column says {} A",
+                        currents[s],
+                        column[s]
+                    );
+                    worst = worst.max(relative);
+                }
+                eprintln!(
+                    "{label}, 1 V on port {driven}: port currents {currents:?} A against {column:?} A"
+                );
+            }
+        }
+        eprintln!("largest relative difference of a port current: {worst:e}");
     }
 }
