@@ -1,6 +1,6 @@
 [package]
 name = "pex"
-description = "From-scratch MIT Rust 2.5D and 3D layout parasitic RC extraction engine. Placeholder release: no functionality yet."
+description = "Analytic benchmarks and physical checks for layout parasitic RC extraction."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
