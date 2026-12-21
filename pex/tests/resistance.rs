@@ -1,7 +1,7 @@
 //! Acceptance tests for `pex::resistance`, and for the `pex::spice` writers
 //! that turn its result into a SPICE subcircuit and a JSON report.
 //!
-//! Every coordinate in this file is a micrometre. The extracted resistances
+//! Unless a test specifies a layout-unit scale, each coordinate is a micrometre. The extracted resistances
 //! depend only on coordinate ratios, so the unit matters for the geometry a
 //! test cites and for the sheet current density, never for the ohms.
 
@@ -2724,5 +2724,259 @@ fn ngspice_keeps_ports_named_like_its_ground_node() {
                 );
             }
         }
+    }
+}
+
+mod multilayer {
+    use super::*;
+    use pex::resistance::{extract_multilayer, ViaCut};
+    use pex::stackup::{Stackup, ViaLayer};
+
+    fn process() -> Stackup {
+        Stackup::from_toml(
+            r#"
+            dielectrics = []
+            [[conductors]]
+            name = "M1"
+            gds_layer = 1
+            gds_datatype = 0
+            z_bottom_um = 0
+            thickness_um = 1
+            sheet_resistance_ohm_per_sq = 2
+            etch_bias_um = 0
+            [[conductors]]
+            name = "M2"
+            gds_layer = 2
+            gds_datatype = 0
+            z_bottom_um = 2
+            thickness_um = 1
+            sheet_resistance_ohm_per_sq = 6
+            etch_bias_um = 0
+            [[vias]]
+            lower = "M1"
+            upper = "M2"
+            resistance_per_cut_ohm = 5
+            cut_width_um = 0.75
+        "#,
+        )
+        .unwrap()
+    }
+
+    fn pad(name: &str) -> Conductor {
+        conductor(
+            rect(0, 0, 12, 4),
+            vec![Terminal::rect(name, Point::new(0, 0), Point::new(12, 4))],
+        )
+    }
+
+    fn cut(layer: &ViaLayer, x: i64, y: i64) -> ViaCut<'_> {
+        ViaCut {
+            layer,
+            centre: Point::new(x, y),
+        }
+    }
+
+    #[test]
+    fn parallel_cuts_between_equipotential_pads() {
+        let stack = process();
+        let via = &stack.vias[0];
+        let (lo, hi) = (pad("lower"), pad("upper"));
+        // At 0.25 µm per unit the 3-unit footprints can share cells.
+        let cuts = [
+            cut(via, 1, 2),
+            cut(via, 3, 2),
+            cut(via, 6, 2),
+            cut(via, 10, 2),
+        ];
+        for k in 1..=cuts.len() {
+            let net = extract_multilayer(
+                &[("M2", &hi), ("M1", &lo)],
+                &cuts[..k],
+                0.25,
+                &cells(1.0),
+                &Solver::default(),
+            )
+            .unwrap();
+            let expected = via.resistance_per_cut_ohm / k as f64;
+            assert_eq!(net.terminals, ["upper", "lower"]);
+            assert_eq!(net.edges.len(), 1);
+            // Relative tolerance 1e-12 on all three views of the same network.
+            assert!((net.effective_resistance_at(0, 1) / expected - 1.0).abs() < 1e-12);
+            assert!((net.edges[0].resistance / expected - 1.0).abs() < 1e-12);
+            assert!((net.conductance_at(1, 0) * expected + 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn footprint_contacts_clipped_metal_on_each_named_layer() {
+        let stack = process();
+        let via = &stack.vias[0];
+        let mut triangle = pad("triangle");
+        triangle.outline = vec![Point::new(0, 0), Point::new(8, 0), Point::new(0, 8)];
+        triangle.terminals[0] = Terminal::rect("triangle", Point::new(0, 0), Point::new(8, 8));
+        let mut plate = pad("plate");
+        plate.outline = rect(0, 0, 8, 8);
+        plate.terminals[0] = Terminal::rect("plate", Point::new(0, 0), Point::new(8, 8));
+        for (a, b) in [("M1", "M2"), ("M2", "M1")] {
+            let layers = [(a, &triangle), (b, &plate)];
+            // A 1.5-unit cut at (5,4) overlaps the diagonal below x+y=8
+            // although its centre misses it. Moving right one unit misses.
+            let run = |x, units| {
+                extract_multilayer(
+                    &layers,
+                    &[cut(via, x, 4)],
+                    units,
+                    &base_mesh(),
+                    &Solver::default(),
+                )
+            };
+            assert!(run(5, 0.5).is_ok());
+            assert_eq!(
+                run(6, 0.5).unwrap_err(),
+                Error::MissingLanding {
+                    cut: 0,
+                    layer: a.into()
+                }
+            );
+            // A 2-unit footprint at (6,4) just touches one point of metal.
+            assert_eq!(
+                run(6, 0.375).unwrap_err(),
+                Error::MissingLanding {
+                    cut: 0,
+                    layer: a.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn sub_ulp_overlap_at_an_oblique_boundary() {
+        let stack = process();
+        let mut via = stack.vias[0].clone();
+        let mut triangle = pad("lower");
+        triangle.outline = vec![Point::new(0, 0), Point::new(3, 0), Point::new(0, 2)];
+        let plate = pad("upper");
+        let layers = [("M1", &triangle), ("M2", &plate)];
+        // The L-infinity distance from (2,1) to 2x+3y=6 is exactly 1/5.
+        // Binary 0.2 is just above it, and the previous float just below.
+        for (width, touches) in [(0.4_f64, true), (0.4_f64.next_down(), false)] {
+            via.cut_width_um = width;
+            let result = extract_multilayer(
+                &layers,
+                &[cut(&via, 2, 1)],
+                1.0,
+                &base_mesh(),
+                &Solver::default(),
+            );
+            if touches {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    Error::MissingLanding {
+                        cut: 0,
+                        layer: "M1".into()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finite_sheet_three_port_network_matches_a_resistive_star() {
+        let stack = process();
+        let via = &stack.vias[0];
+        let mut lower = conductor(
+            rect(0, 0, 12, 4),
+            vec![
+                edge_terminal("left", (0, 0), (0, 4)),
+                edge_terminal("right", (12, 4), (12, 0)),
+            ],
+        );
+        let mut upper = conductor(
+            rect(4, 0, 12, 4),
+            vec![edge_terminal("top", (12, 4), (12, 0))],
+        );
+        lower.sheet_resistance = stack.conductors[0].sheet_resistance_ohm_per_sq;
+        upper.sheet_resistance = stack.conductors[1].sheet_resistance_ohm_per_sq;
+        // The footprint covers x=4..8 across the entire strip width.
+        // At cell size h, the first tied centroid is 4+h/2 from the end
+        // terminal on each arm. The upper arm adds the cut in series.
+        for h in [1.0, 0.5] {
+            let net = extract_multilayer(
+                &[("M1", &lower), ("M2", &upper)],
+                &[cut(via, 6, 2)],
+                0.1875,
+                &cells(h),
+                &Solver::default(),
+            )
+            .unwrap();
+            let squares = (4.0 + h / 2.0) / 4.0;
+            let lo = lower.sheet_resistance * squares;
+            let hi = upper.sheet_resistance * squares + via.resistance_per_cut_ohm;
+            for (a, b, expected) in [(0, 1, lo + lo), (0, 2, lo + hi), (1, 2, lo + hi)] {
+                let measured = net.effective_resistance_at(a, b);
+                assert!(
+                    (measured - expected).abs() < 1e-9,
+                    "R[{a},{b}] = {measured}, expected {expected}"
+                );
+            }
+            assert_eq!(net.edges.len(), 3);
+            assert!(net.diagnostics.symmetry_error < 1e-10);
+            assert!(net.diagnostics.row_sum_error < 1e-10);
+        }
+    }
+
+    #[test]
+    fn cuts_in_series_through_a_layer_without_external_terminals() {
+        let stack = process();
+        let v12 = &stack.vias[0];
+        let v23 = ViaLayer {
+            lower: "M2".into(),
+            upper: "M3".into(),
+            resistance_per_cut_ohm: 12.0,
+            ..v12.clone()
+        };
+        let (lo, hi) = (pad("source"), pad("sink"));
+        let middle = conductor(lo.outline.clone(), vec![]);
+        let cuts = [cut(v12, 6, 2), cut(&v23, 6, 2)];
+        let run = |layers: &[(&str, &Conductor)]| {
+            extract_multilayer(layers, &cuts, 1.0, &base_mesh(), &Solver::default())
+        };
+        let net = run(&[("M3", &hi), ("M1", &lo), ("M2", &middle)]).unwrap();
+        assert!((net.effective_resistance_at(0, 1) - 17.0).abs() < 1e-12);
+        assert_eq!(
+            run(&[("M1", &lo), ("M2", &middle), ("other", &hi)]).unwrap_err(),
+            Error::MissingLanding {
+                cut: 1,
+                layer: "M3".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_hole_cannot_land_a_cut() {
+        let stack = process();
+        let via = &stack.vias[0];
+        let (mut lo, hi) = (pad("lo"), pad("hi"));
+        lo.holes.push(rect(5, 1, 7, 3));
+        let run = |units| {
+            extract_multilayer(
+                &[("M1", &lo), ("M2", &hi)],
+                &[cut(via, 6, 2)],
+                units,
+                &cells(0.5),
+                &Solver::default(),
+            )
+        };
+        // Width two fills the hole exactly. A wider cut reaches its rim.
+        assert_eq!(
+            run(0.375).unwrap_err(),
+            Error::MissingLanding {
+                cut: 0,
+                layer: "M1".into()
+            }
+        );
+        assert!(run(0.25).is_ok());
     }
 }
