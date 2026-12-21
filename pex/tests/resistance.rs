@@ -13,6 +13,7 @@ use pex::resistance::{
     extract, Conductor, Error, Extraction, MeshControl, Point, RefineRegion, Solver, Terminal,
 };
 use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError};
+use serde_json::Value;
 
 const R_SQ: f64 = 0.03;
 
@@ -1961,12 +1962,12 @@ fn spice_ports_follow_the_terminal_order() {
         "{text}"
     );
     let text = write_report(&result, "plate").unwrap();
-    let report = parse_json(&text);
+    let report = parse_json(&text).unwrap();
     let nodes: Vec<&str> = report
-        .get("ports")
+        .member("ports")
         .array()
         .iter()
-        .map(|port| port.get("node").string())
+        .map(|port| port.member("node").string())
         .collect();
     assert_eq!(nodes, ["bottom", "right", "left"]);
 }
@@ -2101,10 +2102,10 @@ fn sanitised_terminal_names_reach_the_subckt_and_the_report_ports() {
     let result = plate_named(&["1v8", "0", "a b"]);
     let text = write_subckt(&result, "plate").unwrap();
     assert!(text.contains("\n.subckt plate n1v8 n0 a_b\n"), "{text}");
-    let report = parse_json(&write_report(&result, "plate").unwrap());
-    let ports = report.get("ports").array();
-    let names: Vec<&str> = ports.iter().map(|p| p.get("name").string()).collect();
-    let nodes: Vec<&str> = ports.iter().map(|p| p.get("node").string()).collect();
+    let report = parse_json(&write_report(&result, "plate").unwrap()).unwrap();
+    let ports = report.member("ports").array();
+    let names: Vec<&str> = ports.iter().map(|p| p.member("name").string()).collect();
+    let nodes: Vec<&str> = ports.iter().map(|p| p.member("node").string()).collect();
     assert_eq!(names, ["1v8", "0", "a b"]);
     assert_eq!(nodes, ["n1v8", "n0", "a_b"]);
     assert_round_trip("sanitised plate", &result, "plate");
@@ -2117,12 +2118,12 @@ fn json_report_keeps_unusual_terminal_names_lossless() {
     let subckt = parse_subckt(&write_subckt(&result, "plate").unwrap());
     assert_eq!(subckt.ports, ["n1v8", "a_b_c__", "n_plate"]);
     let text = write_report(&result, "plate").unwrap();
-    let report = parse_json(&text);
-    let ports = report.get("ports").array();
+    let report = parse_json(&text).unwrap();
+    let ports = report.member("ports").array();
     assert_eq!(ports.len(), names.len());
     for (port, (name, node)) in ports.iter().zip(names.iter().zip(&subckt.ports)) {
-        assert_eq!(port.get("name").string(), *name);
-        assert_eq!(port.get("node").string(), node.as_str());
+        assert_eq!(port.member("name").string(), *name);
+        assert_eq!(port.member("node").string(), node.as_str());
     }
 }
 
@@ -2213,91 +2214,112 @@ fn json_report_is_the_netlist_and_the_extraction_in_json() {
     let text = write_report(&result, "plate").unwrap();
     assert!(text.starts_with("{\n") && text.ends_with("}\n"), "{text}");
     assert!(!text.contains('\r'), "{text}");
-    let report = parse_json(&text);
+    let report = parse_json(&text).unwrap();
     let n = result.terminal_count();
-    assert_eq!(report.get("schema").string(), "pex-extraction-report");
-    assert_eq!(report.get("schema_version").count(), 1);
+    assert_eq!(report.member("schema").string(), "pex-extraction-report");
+    assert_eq!(report.member("schema_version").count(), 1);
     assert_eq!(
-        report.get("pex_version").string(),
+        report.member("pex_version").string(),
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(report.get("subcircuit").string(), subckt.name);
-    assert_eq!(report.get("sheet_resistance_ohm_per_square").number(), R_SQ);
+    assert_eq!(report.member("subcircuit").string(), subckt.name);
+    assert_eq!(
+        report.member("sheet_resistance_ohm_per_square").number(),
+        R_SQ
+    );
 
-    let ports = report.get("ports").array();
+    let ports = report.member("ports").array();
     assert_eq!(ports.len(), n);
     for (s, port) in ports.iter().enumerate() {
-        assert_eq!(port.get("index").count(), s);
-        assert_eq!(port.get("name").string(), result.terminals[s]);
-        assert_eq!(port.get("node").string(), subckt.ports[s]);
+        assert_eq!(port.member("index").count(), s);
+        assert_eq!(port.member("name").string(), result.terminals[s]);
+        assert_eq!(port.member("node").string(), subckt.ports[s]);
     }
 
-    assert_matrix(report.get("conductance_s"), &result.conductance, n);
+    assert_matrix(report.member("conductance_s"), &result.conductance, n);
     assert_matrix(
-        report.get("effective_resistance_ohm"),
+        report.member("effective_resistance_ohm"),
         &result.effective_resistance,
         n,
     );
 
-    let resistors = report.get("resistors").array();
+    let resistors = report.member("resistors").array();
     assert_eq!(resistors.len(), result.edges.len());
     for (k, (json, edge)) in resistors.iter().zip(&result.edges).enumerate() {
         let card = &subckt.resistors[k];
-        assert_eq!(json.get("name").string(), card.0);
-        assert_eq!(json.get("a").count(), edge.a);
-        assert_eq!(json.get("b").count(), edge.b);
-        assert_eq!(json.get("node_a").string(), card.1);
-        assert_eq!(json.get("node_b").string(), card.2);
+        assert_eq!(json.member("name").string(), card.0);
+        assert_eq!(json.member("a").count(), edge.a);
+        assert_eq!(json.member("b").count(), edge.b);
+        assert_eq!(json.member("node_a").string(), card.1);
+        assert_eq!(json.member("node_b").string(), card.2);
         assert_eq!(
-            json.get("conductance_s").number().to_bits(),
+            json.member("conductance_s").number().to_bits(),
             edge.conductance.to_bits(),
             "resistor {k}"
         );
         assert_eq!(
-            json.get("resistance_ohm").number().to_bits(),
+            json.member("resistance_ohm").number().to_bits(),
             edge.resistance.to_bits(),
             "resistor {k}"
         );
         assert_eq!(
-            json.get("resistance_ohm").number().to_bits(),
+            json.member("resistance_ohm").number().to_bits(),
             card.3.to_bits()
         );
     }
 
     let diagnostics = &result.diagnostics;
-    let json = report.get("diagnostics");
-    assert_eq!(json.get("cells").count(), diagnostics.cells);
-    assert_eq!(json.get("unknowns").count(), diagnostics.unknowns);
-    let iterations = json.get("iterations").array();
+    let json = report.member("diagnostics");
+    assert_eq!(json.member("cells").count(), diagnostics.cells);
+    assert_eq!(json.member("unknowns").count(), diagnostics.unknowns);
+    let iterations = json.member("iterations").array();
     assert_eq!(iterations.len(), n);
     for (json, done) in iterations.iter().zip(&diagnostics.iterations) {
         assert_eq!(json.count(), *done);
     }
-    assert_numbers(json.get("residuals"), &diagnostics.residuals);
+    assert_numbers(json.member("residuals"), &diagnostics.residuals);
     assert_eq!(
-        json.get("symmetry_error_s").number().to_bits(),
+        json.member("symmetry_error_s").number().to_bits(),
         diagnostics.symmetry_error.to_bits()
     );
     assert_eq!(
-        json.get("passivity_correction_s").number().to_bits(),
+        json.member("passivity_correction_s").number().to_bits(),
         diagnostics.passivity_correction.to_bits()
     );
     assert_eq!(
-        json.get("row_sum_error_s").number().to_bits(),
+        json.member("row_sum_error_s").number().to_bits(),
         diagnostics.row_sum_error.to_bits()
     );
 }
 
+#[test]
+fn the_report_reader_refuses_malformed_json() {
+    // The reader follows RFC 8259, not the looser parsers of Rust: a count
+    // with a leading zero, a raw line break in a name and a second document
+    // after the first are refused, while the report itself is read.
+    let result = plate_named(&["a\nb", "left", "right"]);
+    let text = write_report(&result, "plate").unwrap();
+    assert!(parse_json(&text).is_ok(), "{text}");
+    let malformed = [
+        text.replacen("\"schema_version\": 1,", "\"schema_version\": 01,", 1),
+        text.replacen(r#""name": "a\nb""#, "\"name\": \"a\nb\"", 1),
+        format!("{text}{text}"),
+    ];
+    for malformed in malformed {
+        assert!(parse_json(&malformed).is_err(), "{malformed}");
+    }
+}
+
 /// Panics unless `json` is the row-major matrix `entries` of `n` by `n`.
-fn assert_matrix(json: &Json, entries: &[f64], n: usize) {
-    assert_eq!(json.get("rows").count(), n);
-    assert_eq!(json.get("columns").count(), n);
-    assert_numbers(json.get("row_major"), entries);
+fn assert_matrix(json: &Value, entries: &[f64], n: usize) {
+    assert_eq!(json.member("rows").count(), n);
+    assert_eq!(json.member("columns").count(), n);
+    assert_numbers(json.member("row_major"), entries);
 }
 
 /// Panics unless `json` is the array `values`, every entry reading back bit
 /// for bit.
-fn assert_numbers(json: &Json, values: &[f64]) {
+fn assert_numbers(json: &Value, values: &[f64]) {
     let numbers = json.array();
     assert_eq!(numbers.len(), values.len());
     for (json, value) in numbers.iter().zip(values) {
@@ -2309,209 +2331,65 @@ fn assert_numbers(json: &Json, values: &[f64]) {
     }
 }
 
-/// A JSON document read back by the report tests; the reports carry no
+/// The readback of a JSON value of a report, where an accessor panics unless
+/// the value is what it asks for: `member` a member of an object, `number` a
+/// number, `count` a whole number that is not negative and fits a `usize`,
+/// `string` a string and `array` the items of an array. The reports carry no
 /// literals.
-#[derive(Debug)]
-enum Json {
-    Number(f64),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
+trait Readback {
+    fn member(&self, key: &str) -> &Value;
+
+    fn number(&self) -> f64;
+
+    fn count(&self) -> usize;
+
+    fn string(&self) -> &str;
+
+    fn array(&self) -> &[Value];
 }
 
-impl Json {
-    fn get(&self, key: &str) -> &Json {
-        let Self::Object(entries) = self else {
+impl Readback for Value {
+    fn member(&self, key: &str) -> &Value {
+        let Some(object) = self.as_object() else {
             panic!("not a JSON object: {self:?}")
         };
-        let (_, value) = entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .unwrap_or_else(|| panic!("no key {key:?} in {self:?}"));
-        value
+        object
+            .get(key)
+            .unwrap_or_else(|| panic!("no member {key:?} in {self:?}"))
     }
 
     fn number(&self) -> f64 {
-        let Self::Number(value) = self else {
-            panic!("not a JSON number: {self:?}")
-        };
-        *value
+        self.as_f64()
+            .unwrap_or_else(|| panic!("not a JSON number: {self:?}"))
     }
 
     fn count(&self) -> usize {
-        let value = self.number();
-        assert!(
-            value.is_finite() && value >= 0.0 && value.fract() == 0.0,
-            "{value}"
-        );
-        value as usize
+        let value = self
+            .as_u64()
+            .unwrap_or_else(|| panic!("not a JSON count: {self:?}"));
+        usize::try_from(value)
+            .unwrap_or_else(|error| panic!("{value} is too large for a usize: {error}"))
     }
 
     fn string(&self) -> &str {
-        let Self::String(text) = self else {
-            panic!("not a JSON string: {self:?}")
-        };
-        text
+        self.as_str()
+            .unwrap_or_else(|| panic!("not a JSON string: {self:?}"))
     }
 
-    fn array(&self) -> &[Json] {
-        let Self::Array(items) = self else {
-            panic!("not a JSON array: {self:?}")
-        };
-        items
+    fn array(&self) -> &[Value] {
+        self.as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| panic!("not a JSON array: {self:?}"))
     }
 }
 
-/// Reads the JSON documents the report writer emits: objects, arrays, strings
-/// with their escapes and numbers, and nothing after the document.
-fn parse_json(text: &str) -> Json {
-    let mut parser = JsonParser {
-        text: text.as_bytes(),
-        at: 0,
-    };
-    let value = parser.value();
-    parser.whitespace();
-    assert_eq!(parser.at, parser.text.len(), "bytes after the document");
-    value
-}
-
-struct JsonParser<'a> {
-    text: &'a [u8],
-    at: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> u8 {
-        *self.text.get(self.at).unwrap_or(&b'\0')
-    }
-
-    fn take(&mut self) -> u8 {
-        let byte = self.peek();
-        assert!(
-            self.at < self.text.len(),
-            "document ends at byte {}",
-            self.at
-        );
-        self.at += 1;
-        byte
-    }
-
-    fn eat(&mut self, byte: u8) {
-        assert_eq!(
-            self.take(),
-            byte,
-            "expected {} at byte {}",
-            byte as char,
-            self.at - 1
-        );
-    }
-
-    fn whitespace(&mut self) {
-        while matches!(self.peek(), b' ' | b'\t' | b'\n' | b'\r') {
-            self.at += 1;
-        }
-    }
-
-    fn hex4(&mut self) -> u32 {
-        let end = self.at + 4;
-        let digits = std::str::from_utf8(&self.text[self.at..end]).unwrap();
-        self.at = end;
-        u32::from_str_radix(digits, 16).unwrap()
-    }
-
-    fn value(&mut self) -> Json {
-        self.whitespace();
-        match self.peek() {
-            b'{' => self.object(),
-            b'[' => self.array(),
-            b'"' => Json::String(self.string()),
-            b'-' | b'0'..=b'9' => Json::Number(self.number()),
-            other => panic!("unexpected byte {other} at byte {}", self.at),
-        }
-    }
-
-    fn object(&mut self) -> Json {
-        self.eat(b'{');
-        let mut entries = Vec::new();
-        self.whitespace();
-        if self.peek() == b'}' {
-            self.at += 1;
-        } else {
-            loop {
-                let key = self.string();
-                self.whitespace();
-                self.eat(b':');
-                entries.push((key, self.value()));
-                self.whitespace();
-                match self.take() {
-                    b',' => self.whitespace(),
-                    b'}' => break,
-                    other => panic!("unexpected byte {other} after an object entry"),
-                }
-            }
-        }
-        Json::Object(entries)
-    }
-
-    fn array(&mut self) -> Json {
-        self.eat(b'[');
-        let mut items = Vec::new();
-        self.whitespace();
-        if self.peek() == b']' {
-            self.at += 1;
-        } else {
-            loop {
-                items.push(self.value());
-                self.whitespace();
-                match self.take() {
-                    b',' => self.whitespace(),
-                    b']' => break,
-                    other => panic!("unexpected byte {other} after an array item"),
-                }
-            }
-        }
-        Json::Array(items)
-    }
-
-    fn string(&mut self) -> String {
-        self.eat(b'"');
-        let mut text = Vec::new();
-        loop {
-            match self.take() {
-                b'"' => break,
-                b'\\' => match self.take() {
-                    b'"' => text.push(b'"'),
-                    b'\\' => text.push(b'\\'),
-                    b'/' => text.push(b'/'),
-                    b'b' => text.push(0x08),
-                    b'f' => text.push(0x0c),
-                    b'n' => text.push(b'\n'),
-                    b'r' => text.push(b'\r'),
-                    b't' => text.push(b'\t'),
-                    b'u' => {
-                        let point = self.hex4();
-                        let c = char::from_u32(point).expect("lone surrogate");
-                        let mut buffer = [0; 4];
-                        text.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
-                    }
-                    other => panic!("unknown escape \\{}", other as char),
-                },
-                byte => text.push(byte),
-            }
-        }
-        String::from_utf8(text).unwrap()
-    }
-
-    fn number(&mut self) -> f64 {
-        let start = self.at;
-        while matches!(self.peek(), b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E') {
-            self.at += 1;
-        }
-        std::str::from_utf8(&self.text[start..self.at])
-            .unwrap()
-            .parse()
-            .unwrap()
-    }
+/// Reads the JSON document `text` as `serde_json` does, by RFC 8259: a number
+/// with a leading zero or an unescaped control character in a string is an
+/// error and nothing but whitespace may follow the document. A number reads
+/// back as the binary64 it was written from, which takes the `float_roundtrip`
+/// feature `pex` builds `serde_json` with.
+fn parse_json(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text)
 }
 
 /// Whether `ngspice` can be started from `PATH`.
@@ -2700,12 +2578,12 @@ fn ngspice_keeps_ports_named_like_its_ground_node() {
         );
         let result = extract(&bar, &cells(5.0), &Solver::default()).unwrap();
         let text = write_subckt(&result, "wire").unwrap();
-        let report = parse_json(&write_report(&result, "wire").unwrap());
+        let report = parse_json(&write_report(&result, "wire").unwrap()).unwrap();
         let names: Vec<&str> = report
-            .get("ports")
+            .member("ports")
             .array()
             .iter()
-            .map(|p| p.get("name").string())
+            .map(|p| p.member("name").string())
             .collect();
         assert_eq!(names, [first, second]);
         let scale = result.conductance_at(0, 0);
