@@ -595,10 +595,11 @@ impl Field {
     }
 }
 
+/// One directed edge of a validated ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Segment {
-    a: Point,
-    b: Point,
+pub(crate) struct Segment {
+    pub(crate) a: Point,
+    pub(crate) b: Point,
 }
 
 impl Segment {
@@ -607,7 +608,7 @@ impl Segment {
             - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
     }
 
-    fn meets(self, other: Self) -> bool {
+    pub(crate) fn meets(self, other: Self) -> bool {
         let overlaps =
             |a: i64, b: i64, c: i64, d: i64| a.min(b) <= c.max(d) && c.min(d) <= a.max(b);
         overlaps(self.a.x, self.b.x, other.a.x, other.b.x)
@@ -642,14 +643,14 @@ impl Segment {
 
 /// Axis-aligned extent of a validated polygon.
 #[derive(Debug, Clone, Copy)]
-struct Extent {
-    min: Point,
-    max: Point,
+pub(crate) struct Extent {
+    pub(crate) min: Point,
+    pub(crate) max: Point,
 }
 
 impl Extent {
     /// Extent of the validated polygon `segments`.
-    fn of(segments: &[Segment]) -> Self {
+    pub(crate) fn of(segments: &[Segment]) -> Self {
         let mut extent = Self {
             min: segments[0].a,
             max: segments[0].a,
@@ -666,7 +667,7 @@ impl Extent {
     /// Whether polygons of the extents `self` and `other` can meet: neither
     /// extent is strictly to one side of the other on any axis. Extents that
     /// only touch still overlap.
-    fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         self.min.x <= other.max.x
             && other.min.x <= self.max.x
             && self.min.y <= other.max.y
@@ -678,9 +679,10 @@ fn in_range(x: i64, y: i64) -> bool {
     x.unsigned_abs() <= COORDINATE_LIMIT as u64 && y.unsigned_abs() <= COORDINATE_LIMIT as u64
 }
 
-fn check_coordinate(p: Point, index: usize) -> Result<(), Error> {
+fn check_coordinate(p: Point, index: usize) -> Result<(), RegionError> {
     if !in_range(p.x, p.y) {
-        return Err(Error::CoordinateOutOfRange {
+        return Err(RegionError::CoordinateOutOfRange {
+            hole: None,
             index,
             value: p.x.wrapping_abs().max(p.y.wrapping_abs()),
         });
@@ -688,8 +690,60 @@ fn check_coordinate(p: Point, index: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment>, Error> {
-    let degenerate = |index| Err(Error::DegeneratePolygon { hole, index });
+/// A fault of one outline-with-holes region, before any extractor adds
+/// its own checks. [`From`] turns each variant into the matching
+/// [`Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionError {
+    /// A coordinate exceeds `2^40` in magnitude, at vertex `index`;
+    /// `hole` names the hole for a hole polygon.
+    CoordinateOutOfRange {
+        hole: Option<usize>,
+        index: usize,
+        value: i64,
+    },
+    /// Fewer than three vertices, a repeated vertex or a zero-length
+    /// edge, at vertex `index`; `hole` names the hole for a hole
+    /// polygon.
+    DegeneratePolygon { hole: Option<usize>, index: usize },
+    /// Two outline edges that are not neighbours meet; `first` and
+    /// `second` are their indices.
+    SelfIntersecting { first: usize, second: usize },
+    /// Hole `hole` touches the outline or another hole.
+    HoleTouchesBoundary { hole: usize },
+}
+
+impl RegionError {
+    /// The same fault, reported inside hole `hole`.
+    fn in_ring(self, hole: Option<usize>) -> Self {
+        match self {
+            Self::CoordinateOutOfRange { index, value, .. } => {
+                Self::CoordinateOutOfRange { hole, index, value }
+            }
+            other => other,
+        }
+    }
+}
+
+impl From<RegionError> for Error {
+    fn from(error: RegionError) -> Self {
+        match error {
+            RegionError::CoordinateOutOfRange { index, value, .. } => {
+                Error::CoordinateOutOfRange { index, value }
+            }
+            RegionError::DegeneratePolygon { hole, index } => {
+                Error::DegeneratePolygon { hole, index }
+            }
+            RegionError::SelfIntersecting { first, second } => {
+                Error::SelfIntersecting { first, second }
+            }
+            RegionError::HoleTouchesBoundary { hole } => Error::HoleTouchesBoundary { hole },
+        }
+    }
+}
+
+fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment>, RegionError> {
+    let degenerate = |index| Err(RegionError::DegeneratePolygon { hole, index });
     if points.len() < 3 {
         return degenerate(points.len());
     }
@@ -701,7 +755,7 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
         return degenerate(vertices.len());
     }
     for (i, &p) in vertices.iter().enumerate() {
-        check_coordinate(p, i)?;
+        check_coordinate(p, i).map_err(|error| error.in_ring(hole))?;
     }
     let mut segments = Vec::with_capacity(vertices.len());
     for index in 0..vertices.len() {
@@ -721,7 +775,7 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
                 continue;
             }
             if segments[first].meets(segments[second]) {
-                return Err(Error::SelfIntersecting { first, second });
+                return Err(RegionError::SelfIntersecting { first, second });
             }
         }
     }
@@ -729,7 +783,7 @@ fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment
 }
 
 /// Ray crossing with a half-open y interval counts each vertex once.
-fn contains(segments: &[Segment], p: Point) -> bool {
+pub(crate) fn contains(segments: &[Segment], p: Point) -> bool {
     segments
         .iter()
         .filter(|s| (s.a.y > p.y) != (s.b.y > p.y) && (s.side(p) > 0) == (s.b.y > s.a.y))
@@ -790,30 +844,41 @@ fn validate_conductor(conductor: &Conductor) -> Result<(Vec<Segment>, Vec<Vec<Se
     if !(conductor.sheet_resistance.is_finite() && conductor.sheet_resistance > 0.0) {
         return Err(Error::SheetResistance(conductor.sheet_resistance));
     }
-    let outline = validate_polygon(&conductor.outline, None)?;
-    let mut holes: Vec<Vec<Segment>> = Vec::with_capacity(conductor.holes.len());
-    let mut extents: Vec<Extent> = Vec::with_capacity(conductor.holes.len());
-    for (h, hole) in conductor.holes.iter().enumerate() {
+    Ok(validate_region(&conductor.outline, &conductor.holes)?)
+}
+
+/// Checks one outline-with-holes region and hands back its edge lists,
+/// the outline first and then each hole in input order. The outline is a
+/// simple ring; every hole is a simple ring strictly inside the outline
+/// that meets neither the outline nor another hole, at a point included.
+pub(crate) fn validate_region(
+    outline: &[Point],
+    holes: &[Vec<Point>],
+) -> Result<(Vec<Segment>, Vec<Vec<Segment>>), RegionError> {
+    let outline = validate_polygon(outline, None)?;
+    let mut validated: Vec<Vec<Segment>> = Vec::with_capacity(holes.len());
+    let mut extents: Vec<Extent> = Vec::with_capacity(holes.len());
+    for (h, hole) in holes.iter().enumerate() {
         let segments = validate_polygon(hole, Some(h))?;
         if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s)))
             || !contains(&outline, segments[0].a)
         {
-            return Err(Error::HoleTouchesBoundary { hole: h });
+            return Err(RegionError::HoleTouchesBoundary { hole: h });
         }
         let extent = Extent::of(&segments);
-        for (other, earlier) in holes.iter().zip(&extents) {
+        for (other, earlier) in validated.iter().zip(&extents) {
             if extent.overlaps(*earlier)
                 && (segments.iter().any(|s| other.iter().any(|t| s.meets(*t)))
                     || contains(&segments, other[0].a)
                     || contains(other, segments[0].a))
             {
-                return Err(Error::HoleTouchesBoundary { hole: h });
+                return Err(RegionError::HoleTouchesBoundary { hole: h });
             }
         }
-        holes.push(segments);
+        validated.push(segments);
         extents.push(extent);
     }
-    Ok((outline, holes))
+    Ok((outline, validated))
 }
 
 fn is_max_cell(max_cell: f64) -> bool {
