@@ -114,13 +114,103 @@
 //! [`Diagnostics`]. A name is an exact JSON
 //! string of the original, escapes included, so it reads back as it was.
 //!
+//! # Shunt networks
+//!
+//! [`write_rc_subckt`] writes the other result of an extraction, a shunt
+//! admittance between named ports and the reference node `0`, as one
+//! subcircuit of resistor and capacitor cards. It takes a [`Shunt`]: the
+//! Maxwell capacitance matrix of
+//! [`solve`](crate::capacitance::solve) or
+//! [`solve_stratified`](crate::capacitance::solve_stratified), which has
+//! no conductance, or the admittance of
+//! [`solve_admittance`](crate::capacitance::solve_admittance) at the
+//! frequency it was solved at. The ports are mapped onto node names by
+//! [the rule above](#node-names), with the same
+//! [`Error::NodeNameCollision`], and the subcircuit name is checked as for
+//! [`write_subckt`].
+//!
+//! ```text
+//! * pex <version>: extracted Maxwell capacitance network
+//! * model: q = C v, lossless, the same at every frequency
+//! * capacitance C in farads as capacitors
+//! * branches: between two ports the negative of the matrix entry, to ground the row sum
+//! * port: "name" -> SPICE node
+//! *   <index>: "<port name>" -> <node>
+//! .subckt <name> <node>...
+//! C<k> <node a> <node b> <farads>
+//! .ends <name>
+//! ```
+//!
+//! For an admittance at the extraction frequency `f`, the header names
+//! the narrowband model instead, and the resistors come first:
+//!
+//! ```text
+//! * pex <version>: extracted narrowband RC network
+//! * model: Y = G + j*2*pi*f*C, exact at the extraction frequency f alone
+//! * extraction frequency: <hertz> Hz
+//! * conductance G in siemens as resistors of 1/g ohm, capacitance C in farads as capacitors
+//! * branches: between two ports the negative of the matrix entry, to ground the row sum
+//! * port: "name" -> SPICE node
+//! *   <index>: "<port name>" -> <node>
+//! .subckt <name> <node>...
+//! R<k> <node a> <node b> <ohms>
+//! C<k> <node a> <node b> <farads>
+//! .ends <name>
+//! ```
+//!
+//! The header names the model, its frequency and the units of its cards;
+//! the port mapping and the numbers are written as the resistor network
+//! writes them.
+//!
+//! # Branches
+//!
+//! Each matrix `M`, the conductance `G` and the capacitance `C`, is
+//! written as the passive network whose nodal matrix it is: between ports
+//! `i` and `j` a branch of `-M[i][j]`, the negative of the mean of the two
+//! reciprocal entries, and from port `i` to the reference a branch of the
+//! row sum `Σ_j M[i][j]`. For the Maxwell matrix these are the
+//! capacitance between the two conductors and the capacitance of conductor
+//! `i` to the reference. For the admittance, `G` gives a conductance
+//! `g`, written as a resistor of `1/g` ohm, and `C = C_eff = Im(Y) / ω` a
+//! capacitance in farads, under `exp(jωt)`. A resistor and a capacitor in
+//! parallel between the same two nodes, the written network has the
+//! admittance `G + jωC` at every frequency. That is the extracted `Y` at
+//! the extraction frequency and nowhere else, since the `G` and `C_eff` of
+//! an extraction over a conductive slab depend on the frequency: the model
+//! is narrowband.
+//!
+//! The cards follow a fixed order: every resistor card, then every
+//! capacitor card; within each, the branches between two ports, `i` before
+//! `j`, row by row, then the branch of each port to the reference in port
+//! order. `R<k>` and `C<k>` number the cards of their kind from 1, and a
+//! branch that is zero has no card.
+//!
+//! # Passive branches
+//!
+//! That a matrix is positive semidefinite does not make its branches
+//! passive. Over a lossy substrate the current into one port can rise with
+//! the voltage of another, through the conduction of the substrate, and
+//! the entry of `G` between the two is positive: a negative resistor. The
+//! coupling of `C_eff` over an open lossy substrate can be positive the
+//! same way, a negative capacitor. No network of passive branches has such
+//! an admittance. So every matrix is
+//! checked before anything is written. Its reciprocal entries must agree,
+//! and no branch may be below zero, each within a tolerance of `1e-12` of
+//! the largest diagonal entry of the matrix, the rounding of the solve. A
+//! branch below zero within the tolerance is rounding and has no card. A
+//! pair beyond it is an [`Error::NotReciprocal`] and a branch beyond it an
+//! [`Error::NegativeBranch`], each naming the matrix, the ports and the
+//! tolerance. Beyond the tolerance no entry is adjusted, clamped or
+//! symmetrised to make a matrix fit: the error is the whole result, and
+//! the caller keeps the extracted admittance.
+//!
 //! # Errors
 //!
-//! Both writers first check the same things and write nothing on a fault:
+//! The writers first check the same things and write nothing on a fault:
 //! the subcircuit name, the node names, and that every number they print is
 //! finite, since neither a card nor JSON carries an infinity or a NaN; one
-//! that is not is an [`Error::NonFinite`] naming its field and entry. Both
-//! outputs depend on the network and the name alone, so equal input gives
+//! that is not is an [`Error::NonFinite`] naming its field and entry. Every
+//! output depends on its input and the name alone, so equal input gives
 //! the same bytes.
 
 use std::fmt;
@@ -131,6 +221,9 @@ use crate::resistance::{
 };
 
 mod json;
+mod rc;
+
+pub use rc::{write_rc_subckt, Shunt};
 
 /// An error of the writers.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,11 +246,36 @@ pub enum Error {
     /// `cut_resistance` of a cut, `index` numbering the layers or the cuts;
     /// `conductance`, `effective_resistance`, the `edge_conductance` or
     /// `edge_resistance` of the edges, `residuals`, `symmetry_error`,
-    /// `passivity_correction` or `row_sum_error`.
+    /// `passivity_correction` or `row_sum_error`. Of a shunt network it is
+    /// an entry of its `conductance` or `capacitance` matrix, `index` its
+    /// row and column row-major, its `frequency`, or the `resistance` of a
+    /// resistor card, `index` numbering the cards.
     NonFinite {
         field: &'static str,
         index: Option<usize>,
         value: f64,
+    },
+    /// Entries (`first`, `second`) and (`second`, `first`) of `field`, the
+    /// `conductance` or the `capacitance` of a shunt network, differ by
+    /// `difference`, more than the `tolerance`: no network of branches has
+    /// such a matrix.
+    NotReciprocal {
+        field: &'static str,
+        first: usize,
+        second: usize,
+        difference: f64,
+        tolerance: f64,
+    },
+    /// The branch of `field`, the `conductance` or the `capacitance` of a
+    /// shunt network, between ports `first` and `second`, or from port
+    /// `first` to the reference when `second` is `None`, is `value`, below
+    /// zero by more than the `tolerance`: no passive branch carries it.
+    NegativeBranch {
+        field: &'static str,
+        first: usize,
+        second: Option<usize>,
+        value: f64,
+        tolerance: f64,
     },
 }
 
@@ -191,6 +309,42 @@ impl fmt::Display for Error {
                 }
                 None => write!(f, "{field} is {value}, which cannot be written"),
             },
+            Self::NotReciprocal {
+                field,
+                first,
+                second,
+                difference,
+                tolerance,
+            } => write!(
+                f,
+                "{field} entries ({first}, {second}) and ({second}, {first}) differ by {}, \
+                 more than the tolerance {}",
+                number(*difference),
+                number(*tolerance)
+            ),
+            Self::NegativeBranch {
+                field,
+                first,
+                second,
+                value,
+                tolerance,
+            } => {
+                let (value, tolerance) = (number(*value), number(*tolerance));
+                match second {
+                    Some(second) => write!(
+                        f,
+                        "branch {field} between ports {first} and {second} is {value}, below \
+                         zero by more than the tolerance {tolerance}: not a passive branch \
+                         network"
+                    ),
+                    None => write!(
+                        f,
+                        "branch {field} from port {first} to the reference is {value}, below \
+                         zero by more than the tolerance {tolerance}: not a passive branch \
+                         network"
+                    ),
+                }
+            }
         }
     }
 }

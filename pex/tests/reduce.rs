@@ -7,12 +7,12 @@
 //! reduction.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::ops::{Add, Div, Mul, Sub};
 use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod common;
+
+use common::ngspice_on_path;
 use pex::reduce::{Element, Eliminated, End, Error, Kind, Network, Node};
 use pex::verify;
 
@@ -520,15 +520,6 @@ fn response_error(
         .unwrap()
 }
 
-/// Whether `ngspice` can be started from `PATH`.
-fn ngspice_on_path() -> bool {
-    match Command::new("ngspice").arg("--version").output() {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => panic!("cannot start ngspice: {error}"),
-    }
-}
-
 /// A SPICE deck of `network`: a voltage source from each port to ground
 /// holding it at its element of `volts`, every element as a resistor or a
 /// capacitor card, and an AC analysis over the frequency grid of the
@@ -565,32 +556,7 @@ fn deck(network: &Network, ports: &[&str], volts: &[f64], raw: &Path) -> String 
 /// The AC analysis ngspice ran on the deck of `network`: for each frequency
 /// in hertz, the current entering each port in the order of `ports`.
 fn ngspice_ac(network: &Network, ports: &[&str], volts: &[f64]) -> Vec<(f64, Vec<Complex>)> {
-    static RUN: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "pex-reduce-ngspice-{}-{}",
-        std::process::id(),
-        RUN.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let raw = dir.join("ac.raw");
-    let path = dir.join("deck.cir");
-    fs::write(&path, deck(network, ports, volts, &raw)).unwrap();
-    let output = Command::new("ngspice")
-        .arg("-b")
-        .arg(&path)
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    let text = fs::read_to_string(&raw);
-    fs::remove_dir_all(&dir).unwrap();
-    let text = text.unwrap_or_else(|error| {
-        panic!(
-            "ngspice wrote no AC analysis ({error}), exit status {}:\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
+    let text = common::ngspice_raw(|raw| deck(network, ports, volts, raw));
     assert!(text.contains("Flags: complex\n"), "{text}");
     let header = text
         .split_once("Variables:\n")
