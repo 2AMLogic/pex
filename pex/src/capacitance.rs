@@ -109,6 +109,11 @@
 //!
 //! # Field solve
 //!
+//! [`solve_stratified`] resolves the dielectric layers of a [`Stackup`]
+//! through [`StratifiedMedium::new`], with an open upper half-space
+//! and either an open or grounded [`Backside`]. The [`stratified`]
+//! module gives the Green function, quadrature and benchmark results.
+//!
 //! [`solve`] places the conductors in one uniform dielectric of relative
 //! permittivity `epsilon_r` and returns their Maxwell capacitance matrix.
 //! The fields are static. Each conductor is an equipotential and carries
@@ -426,6 +431,10 @@
 //! assert!((c[0][1] - c[1][0]).abs() < 1e-12 * c[0][0]);
 //! assert!(-c[0][1] > 11.5e-15 && c[0][0] + c[0][1] > 0.0);
 //! ```
+
+/// Planar lossless dielectrics and their spectral Green function.
+pub mod stratified;
+pub use stratified::{solve_stratified, Backside, StratifiedMedium};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -1459,6 +1468,14 @@ pub struct Maxwell {
 pub enum SolveError {
     /// `epsilon_r` is not finite and strictly positive.
     InvalidPermittivity(f64),
+    /// A stratified solve needs at least one dielectric slab.
+    NoDielectrics,
+    /// A slab has invalid or unrepresentable faces.
+    InvalidSlab { slab: usize },
+    /// Adjacent dielectric faces leave a gap or overlap (heights in µm).
+    SlabDiscontinuity { top_um: f64, bottom_um: f64 },
+    /// A single panel spans two dielectric regions.
+    CrossesInterface { panel: usize, z_um: f64 },
     /// The height of the ground plane is not finite.
     InvalidGroundPlane(f64),
     /// `integral_tolerance` or `potential_tolerance` is not finite and
@@ -1481,8 +1498,8 @@ pub enum SolveError {
     /// Panels `first` and `second` belong to different conductors and
     /// touch, cross or overlap, which shorts the two conductors.
     ConductorsTouch { first: usize, second: usize },
-    /// An edge integral of the kernel over panels `first` and `second`
-    /// did not reach `integral_tolerance` within `max_bisections`.
+    /// Kernel quadrature over panels `first` and `second` exceeded a numerical
+    /// limit, or the adaptive rule failed to reach its tolerance.
     IntegralNotConverged { first: usize, second: usize },
     /// The potential matrix is singular, or not positive definite, to
     /// working precision: the potential of panel `panel` is fixed by the
@@ -1511,6 +1528,16 @@ impl fmt::Display for SolveError {
             Self::InvalidPermittivity(epsilon_r) => write!(
                 f,
                 "relative permittivity must be finite and positive, got {epsilon_r}"
+            ),
+            Self::NoDielectrics => write!(f, "the stackup has no dielectric slabs"),
+            Self::InvalidSlab { slab } => write!(f, "dielectric slab {slab} has invalid faces"),
+            Self::SlabDiscontinuity { top_um, bottom_um } => write!(
+                f,
+                "adjacent slab faces at {top_um} and {bottom_um} µm leave a gap or overlap"
+            ),
+            Self::CrossesInterface { panel, z_um } => write!(
+                f,
+                "panel {panel} crosses the dielectric interface at {z_um} µm"
             ),
             Self::InvalidGroundPlane(z_um) => {
                 write!(f, "ground plane height must be finite, got {z_um}")
@@ -2217,6 +2244,16 @@ pub fn solve(
         Boundary::GroundPlane { z_um } if z_um.is_finite() => Some(z_um * MICROMETRE),
         Boundary::GroundPlane { z_um } => return Err(SolveError::InvalidGroundPlane(z_um)),
     };
+    solve_with(panels, control, ground, medium.epsilon_r, None)
+}
+
+fn solve_with(
+    panels: &PanelMesh,
+    control: &SolveControl,
+    ground: Option<f64>,
+    epsilon_scale: f64,
+    layered: Option<&StratifiedMedium>,
+) -> Result<Maxwell, SolveError> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !(positive(control.integral_tolerance) && positive(control.potential_tolerance)) {
         return Err(SolveError::InvalidControl);
@@ -2242,9 +2279,15 @@ pub fn solve(
         occupied[panel.conductor] = true;
         let invalid = SolveError::InvalidPanel { panel: index };
         facets.push(Facet::new(&panel.vertices).ok_or(invalid.clone())?);
+        if let Some(medium) = layered {
+            medium.validate_panel(index, &panel.vertices)?;
+        }
         if let Some(z) = ground {
             if panel.vertices.iter().any(|vertex| vertex[2] <= z) {
                 return Err(SolveError::PanelNotAboveGround { panel: index });
+            }
+            if layered.is_some() {
+                continue;
             }
             let mirrored: Vec<[f64; 3]> = panel
                 .vertices
@@ -2274,15 +2317,19 @@ pub fn solve(
         }
     }
 
-    // The integrals of the kernel, less those of its image.
+    // Symmetric Galerkin integrals for the chosen dielectric and reference.
     let rules = Rules::new();
+    let mut kernel = layered.map(|medium| stratified::Kernel::new(medium, &facets));
     let mut matrix = vec![0.0; count * count];
     for first in 0..count {
         for second in first..count {
             let not_converged = |()| SolveError::IntegralNotConverged { first, second };
-            let value = match ground {
-                None => pair_integral(&facets[first], &facets[second], &rules, control),
-                Some(z) => grounded_integral(
+            let value = match (&mut kernel, ground) {
+                (Some(kernel), _) => {
+                    kernel.integral(&facets[first], &facets[second], &rules, control)
+                }
+                (None, None) => pair_integral(&facets[first], &facets[second], &rules, control),
+                (None, Some(z)) => grounded_integral(
                     (&facets[first], &images[first]),
                     (&facets[second], &images[second]),
                     z,
@@ -2290,12 +2337,16 @@ pub fn solve(
                     control,
                 ),
             };
-            matrix[first * count + second] = value.map_err(not_converged)?;
+            let value = value.map_err(not_converged)?;
+            if kernel.is_some() && !(value.is_finite() && value > 0.0) {
+                return Err(not_converged(()));
+            }
+            matrix[first * count + second] = value;
         }
     }
     let diagonal = factor(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
 
-    let scale = 4.0 * PI * EPSILON_0 * medium.epsilon_r;
+    let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
     let mut columns = Vec::with_capacity(conductors);
     let mut charges = Vec::with_capacity(conductors);
     for excited in 0..conductors {
