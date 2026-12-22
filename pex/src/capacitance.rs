@@ -206,7 +206,27 @@
 //! panels that are not near, (4) of the larger is integrated over the
 //! smaller by a Gauss-Legendre rule on each axis of the bilinear map of
 //! the unit square onto the panel: 4 nodes an axis up to a ratio of 2,
-//! 3 up to 3.5, 2 up to 30, and the centroid alone beyond.
+//! 3 up to 3.5 and 2 up to 30. Beyond 30 it is (4) at the centroid of
+//! the smaller, the mean of its area, times that area, which is the same
+//! whichever vertex of the panel is listed first.
+//!
+//! *Panels apart over a ground plane.* The integral over a pair and the
+//! one over the first and the image of the second agree to more digits
+//! the further apart the panels are, so their difference is not taken
+//! from two rules that err apart. Up to a ratio of 30 the difference of
+//! (4) of the larger and (4) of its image is integrated over the smaller
+//! by the one rule that the ratio of the two panels themselves picks.
+//! Beyond 30 the kernel of (2) is integrated in the form
+//!
+//! ```text
+//!   1 / |r − r′| − 1 / |r − r̄′| = 4 h h′ / (R R̄ (R + R̄)),
+//!   R = |r − r′|,   R̄² = R² + 4 h h′,                                     (7)
+//! ```
+//!
+//! with `h` and `h′` the heights of `r` and `r′` over the plane, by the
+//! two-node rule on each axis of both panels. No term of (7) cancels, so
+//! the coupling of two conductors keeps its sign however far apart they
+//! are.
 //!
 //! *Panels near, at an angle.* A face and a wall that hangs from its
 //! edge, or two walls round a corner. Along an edge of its panel (4) has
@@ -260,6 +280,18 @@
 //! dense, one double for each pair of panels, and a mesh above 8192
 //! panels is a [`SolveError::TooManyPanels`].
 //!
+//! Two checks bracket the solve. Before it, panels of two conductors
+//! that come within 1e-9 of the sum of their radii of one another,
+//! touching at a corner or along an edge, crossing or overlapping, are a
+//! [`SolveError::ConductorsTouch`]: the conductors are shorted and no
+//! excitation holds one at a volt and the other at zero. After it, the
+//! Maxwell matrix must have no entry off its diagonal above zero and no
+//! row sum below it, each by more than 1e-12 of its largest diagonal
+//! entry. The exact matrix meets both, but constant charge on panels
+//! too coarse for the field between close conductors need not, and such
+//! a matrix is a [`SolveError::Underresolved`] that asks for a finer
+//! mesh, not a result.
+//!
 //! # Accuracy of the solve
 //!
 //! `cargo test --lib capacitance -- --nocapture` checks the integrals
@@ -281,9 +313,11 @@
 //! | One panel over ground | the same, 0.001 to 300 µm over the plane | 1 panel | the closed form with the image term, to 2.7e-9 at 0.001 µm and 2.8e-8 at 4 µm |
 //! | Square plate | 2 µm thin sheet, open | 1, 2, 4, 8, 16 panels an edge | 0.33634, 0.33634, 0.34998, 0.35766, 0.36198 of `4π ε a`; reference 0.3667874 |
 //! | Cube | 0.3 µm, open | 1, 2, 4, 6 panels an edge | 0.64882, 0.64882, 0.65573, 0.65767 of `4π ε a`; reference 0.6606785 |
+//! | Coupling over ground | two thin squares of 0.01 µm, 0.1 µm over the plane and 10 000 µm apart, `ε_r` 1 | 1 panel each | the coupling of two point charges over the plane, −2.6041e-35 F, to 7.6e-13 |
+//! | Coupling over ground | two thin 0.7 by 2.4 µm sheets 0.2 µm over the plane, 74.998, 74.999 and 75.001 µm apart, either side of the change of rule | 1 panel each | −2.93713e-23, −2.93701e-23 and −2.93677e-23 F, each within 1.7e-4 of the point charges |
 //! | Parallel plates | thin, 12 by 30 µm, 0.25 µm apart, `ε_r` 3.9, floating | even cells of 6, 3, 1.5 µm | 52.1397, 52.1761, 52.2303 fF |
 //! | Parallel plates | the same | 6 µm cells, those at the edges halved 0, 2, 4, 6 times: 20, 108, 260, 476 panels | 52.1397, 52.2303, 52.3979, 52.5744 fF; reference 52.9880 fF |
-//! | Coupled strips | thin, 500 µm wide, 250 µm apart, 500 µm over ground, `ε_r` 1 | cells one width long, two across, those at the edges halved 0 to 4 times | self 27.1769, 28.1483, 28.6486, 28.9105, 29.0438 pF/m, reference 29.1056; coupling 6.8506, 7.4826, 7.8077, 7.9764, 8.0616 pF/m, reference 8.1900 |
+//! | Coupled strips | thin, 500 µm wide, 250 µm apart, 500 µm over ground, `ε_r` 1 | cells one width long, two across, those at the edges halved 0 to 4 times | self 27.1769, 28.1483, 28.6486, 28.9105, 29.0437 pF/m, reference 29.1056; coupling 6.8506, 7.4826, 7.8077, 7.9764, 8.0616 pF/m, reference 8.1900 |
 //!
 //! The references of the square plate and of the cube are F. H. Read,
 //! *Improved extrapolation technique in the boundary element method to
@@ -1345,6 +1379,15 @@ const FLATNESS: f64 = 1e-9;
 /// the potential matrix singular.
 const PIVOT_FLOOR: f64 = 1e-12;
 
+/// Panels of two conductors touch when they come within this fraction of
+/// the sum of their radii.
+const CONTACT: f64 = 1e-9;
+
+/// A branch of the solved network, a coupling or a capacitance to the
+/// reference, may be negative by this fraction of the largest diagonal
+/// entry of the matrix, the rounding of the substitutions, and no more.
+const BRANCH_FLOOR: f64 = 1e-12;
+
 /// What bounds the dielectric around the conductors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Boundary {
@@ -1435,6 +1478,9 @@ pub enum SolveError {
     EmptyConductor { conductor: usize },
     /// Panel `panel` touches the ground plane or lies below it.
     PanelNotAboveGround { panel: usize },
+    /// Panels `first` and `second` belong to different conductors and
+    /// touch, cross or overlap, which shorts the two conductors.
+    ConductorsTouch { first: usize, second: usize },
     /// An edge integral of the kernel over panels `first` and `second`
     /// did not reach `integral_tolerance` within `max_bisections`.
     IntegralNotConverged { first: usize, second: usize },
@@ -1446,6 +1492,17 @@ pub enum SolveError {
     /// `residual` volts per volt on some panel, above
     /// `potential_tolerance`, after `max_refinements` refinements.
     NotConverged { conductor: usize, residual: f64 },
+    /// The mesh is too coarse for the solved network to be physical, and
+    /// needs refining. For `row` other than `column`, `value` is the
+    /// entry of the matrix between those two conductors, in farads,
+    /// which came out positive: a negative coupling capacitance. For
+    /// `row` equal to `column` it is the sum of that row, which came out
+    /// negative: a negative capacitance to the reference.
+    Underresolved {
+        row: usize,
+        column: usize,
+        value: f64,
+    },
 }
 
 impl fmt::Display for SolveError {
@@ -1481,6 +1538,20 @@ impl fmt::Display for SolveError {
             Self::PanelNotAboveGround { panel } => {
                 write!(f, "panel {panel} touches or lies below the ground plane")
             }
+            Self::ConductorsTouch { first, second } => write!(
+                f,
+                "panels {first} and {second} of different conductors touch or overlap"
+            ),
+            Self::Underresolved { row, column, value } if row == column => write!(
+                f,
+                "the mesh is too coarse: the capacitance of conductor {row} to the reference \
+                 came out at {value} F; refine the mesh"
+            ),
+            Self::Underresolved { row, column, value } => write!(
+                f,
+                "the mesh is too coarse: the matrix entry of conductors {row} and {column} \
+                 came out at {value} F, a negative coupling; refine the mesh"
+            ),
             Self::IntegralNotConverged { first, second } => write!(
                 f,
                 "the kernel integral over panels {first} and {second} did not converge"
@@ -1557,9 +1628,9 @@ fn gauss_legendre(order: usize) -> Vec<(f64, f64)> {
 
 /// The quadrature rules of one solve, each on `[0, 1]`.
 struct Rules {
-    /// Gauss-Legendre rules of one to four nodes, for the two axes of a
+    /// Gauss-Legendre rules of two to four nodes, for the two axes of a
     /// panel away from the source.
-    far: [Vec<(f64, f64)>; 4],
+    far: [Vec<(f64, f64)>; 3],
     /// Eight Gauss-Legendre nodes drawn towards both ends by the
     /// substitution `t = s² (3 − 2 s)`, for the two axes of a panel near
     /// the source.
@@ -1571,7 +1642,7 @@ struct Rules {
 impl Rules {
     fn new() -> Self {
         Self {
-            far: [1, 2, 3, 4].map(gauss_legendre),
+            far: [2, 3, 4].map(gauss_legendre),
             near: gauss_legendre(8)
                 .into_iter()
                 .map(|(s, w)| (s * s * (3.0 - 2.0 * s), w * 6.0 * s * (1.0 - s)))
@@ -1701,6 +1772,19 @@ impl Facet {
         sum
     }
 
+    /// The height of `r` over the plane of the facet, when the foot of the
+    /// perpendicular dropped from `r` lies on the facet or its outline.
+    fn over(&self, r: [f64; 3]) -> Option<f64> {
+        let offset = minus(r, self.centroid);
+        let (x, y) = (dot(offset, self.axes[0]), dot(offset, self.axes[1]));
+        (0..self.count)
+            .all(|k| {
+                let (a, [tx, ty]) = (self.flat[k], self.tangent[k]);
+                (a[0] - x) * ty - (a[1] - y) * tx >= 0.0
+            })
+            .then(|| dot(offset, self.normal))
+    }
+
     /// `∫ f dS` over the facet by `rule` on each axis of the bilinear map
     /// of the unit square onto its corners; a triangle is the
     /// quadrilateral whose last two corners coincide.
@@ -1724,6 +1808,64 @@ impl Facet {
         }
         sum
     }
+}
+
+/// The least distance between the segments from `p0` to `p1` and from
+/// `q0` to `q1`, both of positive length: the minimum of
+/// `|p0 + s u − q0 − t v|` over the unit square of `(s, t)`, with `u` and
+/// `v` the two segments, from the stationary point on the two lines and,
+/// where that leaves a segment, the nearest point to the end it left by.
+fn segment_gap(p0: [f64; 3], p1: [f64; 3], q0: [f64; 3], q1: [f64; 3]) -> f64 {
+    let (u, v, w) = (minus(p1, p0), minus(q1, q0), minus(p0, q0));
+    let (a, b, e) = (dot(u, u), dot(u, v), dot(v, v));
+    let (c, f) = (dot(u, w), dot(v, w));
+    let denominator = a * e - b * b;
+    let mut s = if denominator > 0.0 {
+        ((b * f - c * e) / denominator).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut t = (b * s + f) / e;
+    if t < 0.0 {
+        t = 0.0;
+        s = (-c / a).clamp(0.0, 1.0);
+    } else if t > 1.0 {
+        t = 1.0;
+        s = ((b - c) / a).clamp(0.0, 1.0);
+    }
+    norm(std::array::from_fn(|k| w[k] + s * u[k] - t * v[k]))
+}
+
+/// The least distance between two facets, zero where an edge of one
+/// passes through the other: otherwise the least of the distances
+/// between their edges and of the heights of the vertices of each that
+/// stand over the other.
+fn gap(first: &Facet, second: &Facet) -> f64 {
+    let mut least = f64::INFINITY;
+    for (a, b) in [(first, second), (second, first)] {
+        for i in 0..a.count {
+            let (p, q) = (a.corners[i], a.corners[(i + 1) % a.count]);
+            if let Some(height) = b.over(p) {
+                least = least.min(height.abs());
+            }
+            let (start, end) = (
+                dot(minus(p, b.centroid), b.normal),
+                dot(minus(q, b.centroid), b.normal),
+            );
+            if start * end < 0.0 {
+                let t = start / (start - end);
+                let crossing: [f64; 3] = std::array::from_fn(|k| p[k] + t * (q[k] - p[k]));
+                if b.over(crossing).is_some() {
+                    return 0.0;
+                }
+            }
+            for j in 0..b.count {
+                let (from, to) = (b.corners[j], b.corners[(j + 1) % b.count]);
+                least = least.min(segment_gap(p, q, from, to));
+            }
+        }
+    }
+    least
 }
 
 /// `∫₀ᵘ f(√(t² + p²)) dt` for `f(ρ) = R − a ln((R + a) / a)` with
@@ -1870,12 +2012,43 @@ fn contour(
     Ok(total)
 }
 
+/// Whether [`pair_integral`] integrates over `first` of two facets: the
+/// smaller in area, and of two equal ones the first by centroid.
+fn leads(first: &Facet, second: &Facet) -> bool {
+    first
+        .area
+        .total_cmp(&second.area)
+        .then_with(|| {
+            (0..3)
+                .map(|axis| first.centroid[axis].total_cmp(&second.centroid[axis]))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+        .is_le()
+}
+
+/// The Gauss-Legendre rule for the axes of a facet whose centroid lies
+/// `separation` sums of radii from that of the source, beyond [`NEAR`];
+/// `None` where the pair is far enough apart for the centroid alone.
+fn rule_apart(separation: f64, rules: &Rules) -> Option<&[(f64, f64)]> {
+    if separation <= 2.0 {
+        Some(&rules.far[2])
+    } else if separation <= 3.5 {
+        Some(&rules.far[1])
+    } else if separation <= 30.0 {
+        Some(&rules.far[0])
+    } else {
+        None
+    }
+}
+
 /// The Galerkin integral `∫∫ dS dS′ / |r − r′|` over two facets, in m³.
 /// Near facets in parallel planes, a facet and itself among them, go
 /// through [`contour`]. Every other pair integrates the closed-form
 /// potential of one facet over the other, by a tensor rule whose order
-/// the separation picks. The facet integrated over is the smaller in
-/// area, and of two equal ones the first by centroid, so the value does
+/// the separation picks, and furthest apart as that potential at the
+/// centroid times the area, which no order of the vertices changes. The
+/// facet integrated over is the one that [`leads`], so the value does
 /// not depend on the order of the arguments. `Err` when an adaptive edge
 /// integral does not converge.
 fn pair_integral(
@@ -1884,35 +2057,71 @@ fn pair_integral(
     rules: &Rules,
     control: &SolveControl,
 ) -> Result<f64, ()> {
-    let order = first.area.total_cmp(&second.area).then_with(|| {
-        (0..3)
-            .map(|axis| first.centroid[axis].total_cmp(&second.centroid[axis]))
-            .find(|order| order.is_ne())
-            .unwrap_or(Ordering::Equal)
-    });
-    let (test, source) = if order.is_le() {
+    let (test, source) = if leads(first, second) {
         (first, second)
     } else {
         (second, first)
     };
     let distance = norm(minus(test.centroid, source.centroid));
     let separation = distance / (test.radius + source.radius);
-    let near = separation <= NEAR;
-    if near && dot(test.normal, source.normal).abs() >= 1.0 - PARALLEL {
-        return contour(test, source, distance, rules, control);
+    if separation <= NEAR {
+        if dot(test.normal, source.normal).abs() >= 1.0 - PARALLEL {
+            return contour(test, source, distance, rules, control);
+        }
+        return Ok(test.integrate(&rules.near, |r| source.potential(r)));
     }
-    let rule = if near {
-        &rules.near
-    } else if separation <= 2.0 {
-        &rules.far[3]
-    } else if separation <= 3.5 {
-        &rules.far[2]
-    } else if separation <= 30.0 {
-        &rules.far[1]
+    Ok(match rule_apart(separation, rules) {
+        Some(rule) => test.integrate(rule, |r| source.potential(r)),
+        None => test.area * source.potential(test.centroid),
+    })
+}
+
+/// [`pair_integral`] of two facets less that of the first and the mirror
+/// image of the second in the plane at height `ground`, in m³: the entry
+/// of the potential matrix over a grounded plane. `first` and `second`
+/// are each a facet and its image.
+///
+/// The two integrals of a pair apart can agree to many digits, so their
+/// difference is not left to two rules that err apart. Near pairs take
+/// both integrals at full accuracy. Pairs apart integrate the difference
+/// of the two closed-form potentials by one rule at one set of nodes,
+/// which the separation of the facets themselves picks. Pairs furthest
+/// apart, where the closed forms round away what is left, integrate
+/// `1/R − 1/R′ = 4 h h′ / (R R′ (R + R′))` over both facets by the
+/// two-node rule, with `h` and `h′` the heights of the two points over
+/// the plane and `R′² = R² + 4 h h′`: no term of it cancels.
+fn grounded_integral(
+    first: (&Facet, &Facet),
+    second: (&Facet, &Facet),
+    ground: f64,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<f64, ()> {
+    let (test, source, image) = if leads(first.0, second.0) {
+        (first.0, second.0, second.1)
     } else {
-        &rules.far[0]
+        (second.0, first.0, first.1)
     };
-    Ok(test.integrate(rule, |r| source.potential(r)))
+    let distance = norm(minus(test.centroid, source.centroid));
+    let separation = distance / (test.radius + source.radius);
+    if separation <= NEAR {
+        return Ok(pair_integral(first.0, second.0, rules, control)?
+            - pair_integral(first.0, second.1, rules, control)?);
+    }
+    Ok(match rule_apart(separation, rules) {
+        Some(rule) => test.integrate(rule, |r| source.potential(r) - image.potential(r)),
+        None => {
+            let rule = &rules.far[0];
+            test.integrate(rule, |r| {
+                source.integrate(rule, |q| {
+                    let heights = 4.0 * (r[2] - ground) * (q[2] - ground);
+                    let direct = norm(minus(r, q));
+                    let mirrored = (direct * direct + heights).sqrt();
+                    heights / (direct * mirrored * (direct + mirrored))
+                })
+            })
+        }
+    })
 }
 
 /// Factors the symmetric matrix whose upper triangle `matrix` holds, row
@@ -1989,9 +2198,11 @@ fn residual(matrix: &[f64], n: usize, x: &[f64], rhs: &[f64]) -> Vec<f64> {
 /// # Errors
 ///
 /// A medium, a setting or a panel that is not valid, a conductor without
-/// a panel, a panel on or below the ground plane, a mesh above the size
-/// of a dense solve, an edge integral or an excitation that does not
-/// converge, and a singular potential matrix are each a [`SolveError`];
+/// a panel, a panel on or below the ground plane, panels of two
+/// conductors that touch, a mesh above the size of a dense solve, an edge
+/// integral or an excitation that does not converge, a singular potential
+/// matrix, and a mesh too coarse for every coupling and every capacitance
+/// to the reference to come out non-negative are each a [`SolveError`];
 /// nothing is returned for a mesh that was not solved.
 pub fn solve(
     panels: &PanelMesh,
@@ -2046,6 +2257,22 @@ pub fn solve(
     if let Some(conductor) = occupied.iter().position(|&has_panel| !has_panel) {
         return Err(SolveError::EmptyConductor { conductor });
     }
+    // Panels of two conductors that touch short them: no excitation
+    // holds one at a volt and the other at zero.
+    for first in 0..count {
+        for second in first + 1..count {
+            if panels.panels[first].conductor == panels.panels[second].conductor {
+                continue;
+            }
+            let (a, b) = (&facets[first], &facets[second]);
+            let reach = a.radius + b.radius;
+            if norm(minus(a.centroid, b.centroid)) <= reach * (1.0 + CONTACT)
+                && gap(a, b) <= CONTACT * reach
+            {
+                return Err(SolveError::ConductorsTouch { first, second });
+            }
+        }
+    }
 
     // The integrals of the kernel, less those of its image.
     let rules = Rules::new();
@@ -2053,13 +2280,17 @@ pub fn solve(
     for first in 0..count {
         for second in first..count {
             let not_converged = |()| SolveError::IntegralNotConverged { first, second };
-            let mut value = pair_integral(&facets[first], &facets[second], &rules, control)
-                .map_err(not_converged)?;
-            if ground.is_some() {
-                value -= pair_integral(&facets[first], &images[second], &rules, control)
-                    .map_err(not_converged)?;
-            }
-            matrix[first * count + second] = value;
+            let value = match ground {
+                None => pair_integral(&facets[first], &facets[second], &rules, control),
+                Some(z) => grounded_integral(
+                    (&facets[first], &images[first]),
+                    (&facets[second], &images[second]),
+                    z,
+                    &rules,
+                    control,
+                ),
+            };
+            matrix[first * count + second] = value.map_err(not_converged)?;
         }
     }
     let diagonal = factor(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
@@ -2122,11 +2353,32 @@ pub fn solve(
         columns.push(sums);
         charges.push(column);
     }
+    let matrix: Vec<Vec<f64>> = (0..conductors)
+        .map(|row| columns.iter().map(|column| column[row]).collect())
+        .collect();
+    // The exact matrix has no positive entry off its diagonal and no
+    // negative row sum. Constant charge on panels too coarse for the
+    // field between close conductors can break either.
+    let floor = BRANCH_FLOOR * (0..conductors).map(|i| matrix[i][i]).fold(0.0, f64::max);
+    for row in 0..conductors {
+        let value: f64 = matrix[row].iter().sum();
+        if value < -floor {
+            return Err(SolveError::Underresolved {
+                row,
+                column: row,
+                value,
+            });
+        }
+        for column in row + 1..conductors {
+            let value = 0.5 * (matrix[row][column] + matrix[column][row]);
+            if value > floor {
+                return Err(SolveError::Underresolved { row, column, value });
+            }
+        }
+    }
     Ok(Maxwell {
         conductors: panels.conductors.clone(),
-        matrix: (0..conductors)
-            .map(|row| columns.iter().map(|column| column[row]).collect())
-            .collect(),
+        matrix,
         charges,
     })
 }

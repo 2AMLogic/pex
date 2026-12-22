@@ -1974,7 +1974,11 @@ fn capacitance_scales_with_permittivity_and_size_and_ignores_placement() {
 fn a_grounded_plane_acts_as_the_mirror_image_of_the_conductor() {
     // M1 and M2 sheets lie 0.325 µm either side of a plane at 0.975 µm.
     // A plate on M2 at V over the grounded plane holds the charge it
-    // holds, free, at V against its mirror image on M1 at -V.
+    // holds, free, at V against its mirror image on M1 at -V. The two
+    // solves agree as far as the tensor rules do: over the plane a pair
+    // of panels apart takes its image term by the rule of the pair
+    // itself, and free by the rule that the distance to the mirror
+    // panel picks.
     for edge in [f64::INFINITY, 2.0, 1.0] {
         let plate = |layer: &str, name: &str| shape(layer, name, rect(0.0, 0.0, 6.0, 4.0));
         let pair = ok(
@@ -1997,7 +2001,7 @@ fn a_grounded_plane_acts_as_the_mirror_image_of_the_conductor() {
         let grounded = solved(&alone, &over_ground(1.0, 0.975)).matrix[0][0];
         let error = relative_error(grounded, free[0][0] - free[0][1]);
         eprintln!("image, edge {edge} µm: {grounded:e} F, error {error:e}");
-        assert!(error < KERNEL_RTOL, "{edge} {error}");
+        assert!(error < PLACEMENT_RTOL, "{edge} {error}");
     }
 }
 
@@ -2442,7 +2446,8 @@ fn integrals_and_excitations_that_do_not_converge_are_refused() {
 #[test]
 fn coincident_panels_are_a_singular_solve() {
     // Two conductors drawn as one and the same panel cannot hold
-    // different potentials.
+    // different potentials: they touch, which is refused before the
+    // factorisation meets the repeated row.
     let square = [
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -2455,9 +2460,12 @@ fn coincident_panels_are_a_singular_solve() {
     );
     assert_eq!(
         refused_solve(&panels, &OPEN, &SolveControl::default()),
-        SolveError::Singular { panel: 1 }
+        SolveError::ConductorsTouch {
+            first: 0,
+            second: 1
+        }
     );
-    // One and the same conductor drawn twice is no better.
+    // One and the same conductor drawn twice is a singular matrix.
     let panels = named(&["a"], vec![hand_panel(0, &square), hand_panel(0, &square)]);
     assert_eq!(
         refused_solve(&panels, &over_ground(1.0, -1.0), &SolveControl::default()),
@@ -2480,4 +2488,228 @@ fn repeated_solves_are_identical() {
     let panels = three_conductors(SurfaceConvention::FiniteThickness, [0, 1, 2, 3]);
     let medium = over_ground(3.9, 0.0);
     assert_eq!(solved(&panels, &medium), solved(&panels, &medium));
+}
+
+/// The corners of an `a` by `b` rectangle at height `z` whose lowest
+/// corner is `(x, y)`, counter-clockwise from above, in micrometres.
+fn rectangle_at(x: f64, y: f64, a: f64, b: f64, z: f64) -> [[f64; 3]; 4] {
+    [[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]
+}
+
+#[test]
+fn a_mesh_too_coarse_for_its_branches_is_refused() {
+    // A 1 by 1 sheet 0.05 under the middle of a 2 by 2 sheet. One panel
+    // a sheet puts more charge on the small sheet than the large one
+    // answers, a negative capacitance to infinity.
+    let coarse = named(
+        &["small", "large"],
+        vec![
+            hand_panel(0, &rectangle_at(0.5, 0.5, 1.0, 1.0, 0.0)),
+            hand_panel(1, &rectangle_at(0.0, 0.0, 2.0, 2.0, 0.05)),
+        ],
+    );
+    match refused_solve(&coarse, &OPEN, &SolveControl::default()) {
+        SolveError::Underresolved {
+            row: 0,
+            column: 0,
+            value,
+        } => {
+            println!("one panel a sheet: row sum {value:e} F");
+            assert!(value < 0.0, "row sum {value:e}");
+        }
+        other => panic!("expected a mesh too coarse, got {other}"),
+    }
+    // Cells of 0.25 resolve it.
+    let mut panels = sheet(0, &even(1.0, 4), &even(1.0, 4), (0.5, 0.5), 0.0);
+    panels.extend(sheet(1, &even(2.0, 8), &even(2.0, 8), (0.0, 0.0), 0.05));
+    let fine = named(&["small", "large"], panels);
+    let maxwell = solved(&fine, &OPEN);
+    check_maxwell(&fine, &maxwell, "sheets in cells of 0.25");
+    let to_infinity: f64 = maxwell.matrix[0].iter().sum();
+    println!("cells of 0.25: row sum {to_infinity:e} F");
+    assert!(to_infinity > 0.0, "row sum {to_infinity:e}");
+
+    // Two 1 by 1 sheets under the ends of a 10 by 1 sheet 0.05 above
+    // them, one panel each: the two small sheets, 8 apart and screened,
+    // come out with a positive entry between them.
+    let coarse = named(
+        &["left", "right", "over"],
+        vec![
+            hand_panel(0, &rectangle_at(0.0, 0.0, 1.0, 1.0, 0.0)),
+            hand_panel(1, &rectangle_at(9.0, 0.0, 1.0, 1.0, 0.0)),
+            hand_panel(2, &rectangle_at(0.0, 0.0, 10.0, 1.0, 0.05)),
+        ],
+    );
+    match refused_solve(&coarse, &OPEN, &SolveControl::default()) {
+        SolveError::Underresolved {
+            row: 0,
+            column: 1,
+            value,
+        } => {
+            println!("screened sheets: entry {value:e} F");
+            assert!(value > 0.0, "entry {value:e}");
+        }
+        other => panic!("expected a mesh too coarse, got {other}"),
+    }
+}
+
+#[test]
+fn coupling_over_a_grounded_plane_keeps_its_sign_at_any_distance() {
+    // Two equal sheets of one panel each, `h` over the plane and `d`
+    // apart. With one panel a conductor the charge is uniform, so
+    // `C₀₁ = −C₀₀ C₁₁ p₀₁` to the square of the coupling, and at a
+    // distance the potential coefficient `p₀₁` is that of two point
+    // charges over the plane, `(1/d − 1/√(d² + 4h²)) / (4π ε₀)`, written
+    // here as it does not cancel. The first three distances straddle the
+    // change of rule at 30 sums of radii, where two rules for the kernel
+    // and its image once left a positive entry. The last has the two
+    // terms agree to 10 digits.
+    let point = |c: &[Vec<f64>], h: f64, d: f64| {
+        let (h, d) = (m(h), m(d));
+        let mirrored = (d * d + 4.0 * h * h).sqrt();
+        let p = 4.0 * h * h / (d * mirrored * (d + mirrored)) / (4.0 * PI * EPSILON_0);
+        -c[0][0] * c[1][1] * p
+    };
+    let cases: [(f64, f64, f64, &[f64], f64); 2] = [
+        (0.7, 2.4, 0.2, &[74.998, 74.999, 75.001], 1e-3),
+        (0.01, 0.01, 0.1, &[10_000.0], 1e-9),
+    ];
+    for (a, b, h, distances, rtol) in cases {
+        let mut couplings = Vec::new();
+        for &d in distances {
+            let panels = named(
+                &["a", "b"],
+                vec![
+                    hand_panel(0, &rectangle_at(0.0, 0.0, a, b, h)),
+                    hand_panel(1, &rectangle_at(d, 0.0, a, b, h)),
+                ],
+            );
+            let maxwell = solved(&panels, &over_ground(1.0, 0.0));
+            let what = format!("{a} by {b} sheets {h} over ground, {d} apart");
+            check_maxwell(&panels, &maxwell, &what);
+            let c = &maxwell.matrix;
+            let expected = point(c, h, d);
+            println!("{what}: C01 {:e} F, point charges {expected:e} F", c[0][1]);
+            assert!(c[0][1] < 0.0 && c[1][0] < 0.0, "{what}: {:e}", c[0][1]);
+            assert!(
+                relative_error(c[0][1], expected) <= rtol,
+                "{what}: {:e} against {expected:e}",
+                c[0][1]
+            );
+            couplings.push(c[0][1]);
+        }
+        // A nanometre or two in 75 µm moves `d⁻³` by 1.2e-4 at most.
+        for pair in couplings.windows(2) {
+            assert!(
+                relative_error(pair[1], pair[0]) <= 2e-4,
+                "{:e} against {:e}",
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn panels_of_two_conductors_that_touch_are_refused() {
+    let unit = rectangle_at(0.0, 0.0, 1.0, 1.0, 0.0);
+    let cases: [(&str, [[f64; 3]; 4]); 7] = [
+        ("the same panel", unit),
+        ("overlapping by half", rectangle_at(0.5, 0.0, 1.0, 1.0, 0.0)),
+        ("sharing an edge", rectangle_at(1.0, 0.0, 1.0, 1.0, 0.0)),
+        ("sharing a corner", rectangle_at(1.0, 1.0, 1.0, 1.0, 0.0)),
+        (
+            "one inside the other",
+            rectangle_at(0.25, 0.25, 0.5, 0.5, 0.0),
+        ),
+        (
+            "crossing",
+            [
+                [0.5, -1.0, -0.5],
+                [0.5, 2.0, -0.5],
+                [0.5, 2.0, 0.5],
+                [0.5, -1.0, 0.5],
+            ],
+        ),
+        (
+            "standing on it",
+            [
+                [0.5, 0.2, 0.0],
+                [0.5, 0.8, 0.0],
+                [0.5, 0.8, 1.0],
+                [0.5, 0.2, 1.0],
+            ],
+        ),
+    ];
+    for (what, other) in cases {
+        for medium in [OPEN, over_ground(1.0, -1.0)] {
+            // In either order of the panels, and so of the conductors.
+            for swap in [false, true] {
+                let (first, second) = if swap { (other, unit) } else { (unit, other) };
+                let panels = named(
+                    &["a", "b"],
+                    vec![hand_panel(0, &first), hand_panel(1, &second)],
+                );
+                assert_eq!(
+                    refused_solve(&panels, &medium, &SolveControl::default()),
+                    SolveError::ConductorsTouch {
+                        first: 0,
+                        second: 1
+                    },
+                    "{what}"
+                );
+            }
+        }
+    }
+    // Half a side apart the two conductors are separate.
+    let apart = named(
+        &["a", "b"],
+        vec![
+            hand_panel(0, &unit),
+            hand_panel(1, &rectangle_at(1.5, 0.0, 1.0, 1.0, 0.0)),
+        ],
+    );
+    check_maxwell(&apart, &solved(&apart, &OPEN), "sheets half a side apart");
+    // Panels of one conductor that share an edge are its mesh.
+    let joined = named(
+        &["a"],
+        vec![
+            hand_panel(0, &unit),
+            hand_panel(0, &rectangle_at(1.0, 0.0, 1.0, 1.0, 0.0)),
+        ],
+    );
+    check_maxwell(&joined, &solved(&joined, &OPEN), "two panels of one sheet");
+}
+
+#[test]
+fn the_coupling_of_distant_panels_does_not_depend_on_the_first_vertex() {
+    // A triangle and a square 50 apart, past 30 sums of their radii. The
+    // rule there once sampled the bilinear map of the triangle at its
+    // middle, a point that moves with the corner the map repeats, and
+    // the coupling moved by 0.5% with it.
+    let triangle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let square = rectangle_at(50.0, 0.0, 1.0, 1.0, 0.0);
+    for (medium, rtol) in [(OPEN, KERNEL_RTOL), (over_ground(1.0, -0.5), FAR_RTOL)] {
+        let couplings: Vec<f64> = (0..3)
+            .map(|turn| {
+                let mut corners = triangle;
+                corners.rotate_left(turn);
+                let panels = named(
+                    &["a", "b"],
+                    vec![hand_panel(0, &corners), hand_panel(1, &square)],
+                );
+                let maxwell = solved(&panels, &medium);
+                check_maxwell(&panels, &maxwell, "a triangle and a square");
+                maxwell.matrix[0][1]
+            })
+            .collect();
+        println!("{medium:?}: C01 {couplings:?} F");
+        for coupling in &couplings[1..] {
+            assert!(
+                relative_error(*coupling, couplings[0]) <= rtol,
+                "{medium:?}: {coupling:e} against {:e}",
+                couplings[0]
+            );
+        }
+    }
 }
