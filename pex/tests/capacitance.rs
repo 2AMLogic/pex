@@ -4158,6 +4158,121 @@ fn spice_rc_subckt_refuses_a_matrix_that_is_not_a_branch_network() {
     }
 }
 
+/// The branch that the card of a branch of `value` carries: a capacitor
+/// its capacitance, a resistor the reciprocal of the resistance `1/g` on
+/// its card.
+fn carried(field: &str, value: f64) -> f64 {
+    if field == "conductance" {
+        1.0 / (1.0 / value)
+    } else {
+        value
+    }
+}
+
+#[test]
+fn spice_rc_subckt_refuses_rounding_that_adds_up_beyond_the_tolerance() {
+    // Three ports with the same coupling between every two, of the sign no
+    // passive branch carries. Within the tolerance of 1e-12 of the largest
+    // diagonal entry, here 1, each is rounding and has no card, yet each
+    // stays in the row sums that are the branches to ground.
+    let coupled = |coupling: f64| {
+        vec![
+            vec![1.0, coupling, coupling],
+            vec![coupling, 1.0, coupling],
+            vec![coupling, coupling, 1.0],
+        ]
+    };
+    let ports = ["a", "b", "c"];
+    let valid = unit3();
+    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
+        conductors: ports.iter().map(|&name| name.to_owned()).collect(),
+        matrix: matrix.to_vec(),
+        charges: Vec::new(),
+    };
+
+    // Two couplings of 7.5e-13 in a row: no branch is beyond the
+    // tolerance, and the diagonal entry that the three cards to ground
+    // carry is 1.5e-12 from the matrix.
+    let beyond = coupled(7.5e-13);
+    let row_sum: f64 = beyond[0].iter().sum();
+    assert!(beyond[0][1] < SPICE_BRANCH_RTOL && row_sum - 1.0 > SPICE_BRANCH_RTOL);
+    let expected = |field: &'static str| SpiceError::NotRepresented {
+        field,
+        row: 0,
+        column: 0,
+        written: carried(field, row_sum),
+        extracted: 1.0,
+        tolerance: 1e-12,
+    };
+    for (conductance, capacitance, field) in [
+        (&beyond, &beyond, "conductance"),
+        (&beyond, &valid, "conductance"),
+        (&valid, &beyond, "capacitance"),
+    ] {
+        let y = admittance(&ports, 1e9, conductance, capacitance);
+        let kept = y.clone();
+        assert_eq!(write_rc_subckt(&y, "rc"), Err(expected(field)), "{field}");
+        // Nothing is adjusted to fit: the admittance is as extracted.
+        assert_eq!(y, kept);
+    }
+    assert_eq!(
+        write_rc_subckt(&maxwell(&beyond), "rc"),
+        Err(expected("capacitance"))
+    );
+    assert_eq!(
+        SpiceError::NotRepresented {
+            field: "capacitance",
+            row: 2,
+            column: 1,
+            written: 0.0,
+            extracted: 2.5e-15,
+            tolerance: 1e-15,
+        }
+        .to_string(),
+        "the cards of capacitance carry 0 at entry (2, 1) against the extracted 2.5e-15, \
+         further apart than the tolerance 1e-15: the branches are not the matrix"
+    );
+
+    // Two couplings of 2.5e-13 add up to 5e-13, within the tolerance: the
+    // three cards to ground of each matrix are written and rebuild it.
+    let within = coupled(2.5e-13);
+    let subckt = assert_rc_round_trip(
+        "rounding within the tolerance",
+        &admittance(&ports, 1e9, &within, &within),
+        "rc",
+    );
+    assert_eq!((subckt.resistors.len(), subckt.capacitors.len()), (3, 3));
+    let subckt = assert_rc_round_trip("rounding within the tolerance", &maxwell(&within), "rc");
+    assert_eq!((subckt.resistors.len(), subckt.capacitors.len()), (0, 3));
+
+    // The mean of two reciprocal entries can be rounding where one of them
+    // is not: 5e-13 and 1.3e-12 agree within the tolerance and their mean
+    // of 9e-13 has no card, which leaves entry (1, 0) 1.3e-12 from the
+    // zero that the cards carry.
+    let uneven = vec![vec![1.0, 5e-13], vec![1.3e-12, 1.0]];
+    let pair = unit2();
+    for (conductance, capacitance, field) in [
+        (&uneven, &pair, "conductance"),
+        (&pair, &uneven, "capacitance"),
+    ] {
+        assert_eq!(
+            write_rc_subckt(
+                &admittance(&["a", "b"], 1e9, conductance, capacitance),
+                "rc"
+            ),
+            Err(SpiceError::NotRepresented {
+                field,
+                row: 1,
+                column: 0,
+                written: 0.0,
+                extracted: 1.3e-12,
+                tolerance: 1e-12,
+            }),
+            "{field}"
+        );
+    }
+}
+
 #[test]
 fn spice_rc_subckt_refuses_what_it_cannot_write() {
     let valid = unit2();
@@ -4277,6 +4392,99 @@ fn spice_rc_subckt_refuses_what_it_cannot_write() {
             value: f64::INFINITY
         })
     );
+}
+
+#[test]
+fn spice_rc_subckt_refuses_finite_entries_that_overflow() {
+    // Every entry is finite, and the coupling of 1e295 is within the
+    // tolerance of 1e-12 of the diagonal entry, the largest binary64
+    // number, so it is rounding with no card. The row sum overflows: the
+    // branch to ground would be a capacitor of `inf` farads and, its
+    // conductance inverted, a resistor of 0 ohm.
+    let huge = vec![vec![f64::MAX, 1e295], vec![1e295, f64::MAX]];
+    assert!(huge.iter().flatten().all(|entry| entry.is_finite()));
+    assert!(huge[0][1] < SPICE_BRANCH_RTOL * largest_diagonal(&huge));
+    assert_eq!(huge[0].iter().sum::<f64>(), f64::INFINITY);
+    let valid = unit2();
+    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
+        conductors: vec!["a".to_owned(), "b".to_owned()],
+        matrix: matrix.to_vec(),
+        charges: Vec::new(),
+    };
+    let overflow = |field: &'static str, port: usize, value: f64| SpiceError::NonFinite {
+        field,
+        index: Some(port),
+        value,
+    };
+    for (conductance, capacitance, field) in [
+        (&huge, &huge, "conductance_row_sum"),
+        (&huge, &valid, "conductance_row_sum"),
+        (&valid, &huge, "capacitance_row_sum"),
+    ] {
+        let y = admittance(&["a", "b"], 1e9, conductance, capacitance);
+        let kept = y.clone();
+        assert_eq!(
+            write_rc_subckt(&y, "rc"),
+            Err(overflow(field, 0, f64::INFINITY)),
+            "{field}"
+        );
+        assert_eq!(y, kept);
+    }
+    assert_eq!(
+        write_rc_subckt(&maxwell(&huge), "rc"),
+        Err(overflow("capacitance_row_sum", 0, f64::INFINITY))
+    );
+    assert_eq!(
+        overflow("conductance_row_sum", 0, f64::INFINITY).to_string(),
+        "entry 0 of conductance_row_sum is inf, which cannot be written"
+    );
+
+    // The error names the port of the row, here the second of three, and
+    // a row sum below every number is refused the same way.
+    let second = vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, f64::MAX, 1e295],
+        vec![0.0, 1e295, 1.0],
+    ];
+    let below = vec![
+        vec![1.0, -f64::MAX, -f64::MAX],
+        vec![-f64::MAX, f64::MAX, 0.0],
+        vec![-f64::MAX, 0.0, f64::MAX],
+    ];
+    let unit = unit3();
+    for (matrix, port, value) in [(&second, 1, f64::INFINITY), (&below, 0, f64::NEG_INFINITY)] {
+        let ports = ["a", "b", "c"];
+        assert_eq!(
+            write_rc_subckt(&admittance(&ports, 1e9, matrix, &unit), "rc"),
+            Err(overflow("conductance_row_sum", port, value))
+        );
+        assert_eq!(
+            write_rc_subckt(&admittance(&ports, 1e9, &unit, matrix), "rc"),
+            Err(overflow("capacitance_row_sum", port, value))
+        );
+    }
+
+    // A conductance of the largest binary64 number has a finite card, the
+    // resistance of 2^-1024 ohm that `1/g` rounds to, and that card
+    // carries 2^1024 S, which overflows: the card is not the matrix. The
+    // same matrix in farads is written as it is.
+    let largest = vec![vec![f64::MAX, 0.0], vec![0.0, f64::MAX]];
+    let resistance = 1.0 / largest[0][0];
+    assert!(resistance.is_finite() && resistance > 0.0 && (1.0 / resistance).is_infinite());
+    assert_eq!(
+        write_rc_subckt(&admittance(&["a", "b"], 1e9, &largest, &valid), "rc"),
+        Err(SpiceError::NotRepresented {
+            field: "conductance",
+            row: 0,
+            column: 0,
+            written: f64::INFINITY,
+            extracted: f64::MAX,
+            tolerance: 1e-12 * f64::MAX,
+        })
+    );
+    let subckt = assert_rc_round_trip("largest capacitance", &maxwell(&largest), "rc");
+    assert_eq!(subckt.capacitors.len(), 2);
+    assert!(subckt.capacitors.iter().all(|card| card.3 == f64::MAX));
 }
 
 #[test]

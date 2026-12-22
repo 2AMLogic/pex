@@ -69,8 +69,14 @@ impl Shunt for Admittance {
 
 /// A branch of a matrix may fall below zero by this fraction of the
 /// largest diagonal entry of the matrix, the rounding of the solve, and no
-/// more.
+/// more; and no entry of the matrix that the written cards carry may be
+/// further than it from the entry of the matrix.
 const BRANCH_TOLERANCE: f64 = 1e-12;
+
+/// The resistance in ohms on the card of a branch of `siemens`.
+fn ohms(siemens: f64) -> f64 {
+    1.0 / siemens
+}
 
 /// One branch of the written network: from port `first` to port `second`,
 /// or to the reference when `second` is `None`, with its conductance in
@@ -81,21 +87,62 @@ struct Branch {
     value: f64,
 }
 
-/// One matrix of a shunt, with the field its errors name.
+/// One matrix of a shunt, with the fields its errors name and what its
+/// cards carry.
 struct Matrix<'a> {
     field: &'static str,
+    /// The field of a row sum that is not finite.
+    row_sum: &'static str,
     entries: &'a [Vec<f64>],
+    /// The branch that the card of a branch carries, in the unit of the
+    /// matrix: a capacitor its capacitance, a resistor the reciprocal of
+    /// the resistance on its card.
+    carried: fn(f64) -> f64,
 }
 
 impl<'a> Matrix<'a> {
-    /// The matrix of a shunt of `ports` ports. Every port has a row and
-    /// an entry of each row.
-    fn new(field: &'static str, entries: &'a [Vec<f64>], ports: usize) -> Self {
+    /// The conductance matrix of a shunt of `ports` ports, in siemens,
+    /// written as resistors.
+    fn conductance(entries: &'a [Vec<f64>], ports: usize) -> Self {
+        Self::new(
+            "conductance",
+            "conductance_row_sum",
+            entries,
+            ports,
+            |siemens| 1.0 / ohms(siemens),
+        )
+    }
+
+    /// The capacitance matrix of a shunt of `ports` ports, in farads,
+    /// written as capacitors.
+    fn capacitance(entries: &'a [Vec<f64>], ports: usize) -> Self {
+        Self::new(
+            "capacitance",
+            "capacitance_row_sum",
+            entries,
+            ports,
+            |farads| farads,
+        )
+    }
+
+    /// Every port has a row and an entry of each row.
+    fn new(
+        field: &'static str,
+        row_sum: &'static str,
+        entries: &'a [Vec<f64>],
+        ports: usize,
+        carried: fn(f64) -> f64,
+    ) -> Self {
         assert!(
             entries.len() == ports && entries.iter().all(|row| row.len() == ports),
             "the {field} matrix must have one row of one entry per port"
         );
-        Self { field, entries }
+        Self {
+            field,
+            row_sum,
+            entries,
+            carried,
+        }
     }
 
     /// The branches of the matrix in card order, [the passive network
@@ -106,14 +153,14 @@ impl<'a> Matrix<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::NonFinite`] for an entry that is not finite;
-    /// [`Error::NotReciprocal`] for a pair whose entries differ by more
-    /// than the tolerance; [`Error::NegativeBranch`] for a branch below
-    /// zero by more than the tolerance, which is [`BRANCH_TOLERANCE`] of
-    /// the largest diagonal entry.
+    /// [`Error::NonFinite`] for an entry that is not finite, or for a row
+    /// sum of finite entries that is not; [`Error::NotReciprocal`] for a
+    /// pair whose entries differ by more than [the
+    /// tolerance](Self::tolerance); [`Error::NegativeBranch`] for a branch
+    /// below zero by more than the tolerance.
     fn branches(&self) -> Result<Vec<Branch>, Error> {
         let n = self.entries.len();
-        let tolerance = BRANCH_TOLERANCE * (0..n).map(|i| self.entries[i][i]).fold(0.0, f64::max);
+        let tolerance = self.tolerance();
         for (i, row) in self.entries.iter().enumerate() {
             for (j, &entry) in row.iter().enumerate() {
                 check_finite(self.field, Some(i * n + j), entry)?;
@@ -153,7 +200,10 @@ impl<'a> Matrix<'a> {
             }
         }
         for (i, row) in self.entries.iter().enumerate() {
+            // The mean of two finite entries is finite. Their sum over a
+            // row need not be.
             let value = row.iter().sum();
+            check_finite(self.row_sum, Some(i), value)?;
             if value < -tolerance {
                 return Err(Error::NegativeBranch {
                     field: self.field,
@@ -172,6 +222,57 @@ impl<'a> Matrix<'a> {
             }
         }
         Ok(branches)
+    }
+
+    /// [`BRANCH_TOLERANCE`] of the largest diagonal entry.
+    fn tolerance(&self) -> f64 {
+        let diagonal = (0..self.entries.len()).map(|i| self.entries[i][i]);
+        BRANCH_TOLERANCE * diagonal.fold(0.0, f64::max)
+    }
+
+    /// Checks the matrix that the cards of `branches` carry, each branch
+    /// added to the diagonal entries of its ports and taken from the two
+    /// entries between them, against this matrix.
+    /// [`branches`](Self::branches) allows each branch its own rounding.
+    /// Together the branches left out as rounding, the mean taken of two
+    /// reciprocal entries and the rounding of a resistance can move an
+    /// entry further.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRepresented`] for the first entry, row by row, further
+    /// than [the tolerance](Self::tolerance) from the entry that the cards
+    /// carry.
+    fn check_written(&self, branches: &[Branch]) -> Result<(), Error> {
+        let n = self.entries.len();
+        let tolerance = self.tolerance();
+        let mut carried = vec![vec![0.0; n]; n];
+        for branch in branches {
+            let value = (self.carried)(branch.value);
+            carried[branch.first][branch.first] += value;
+            if let Some(second) = branch.second {
+                carried[second][second] += value;
+                carried[branch.first][second] -= value;
+                carried[second][branch.first] -= value;
+            }
+        }
+        for (row, (written, extracted)) in carried.iter().zip(self.entries).enumerate() {
+            for (column, (&written, &extracted)) in written.iter().zip(extracted).enumerate() {
+                // The conductance of a resistance too small to invert is
+                // an infinity, beyond every tolerance.
+                if (written - extracted).abs() > tolerance {
+                    return Err(Error::NotRepresented {
+                        field: self.field,
+                        row,
+                        column,
+                        written,
+                        extracted,
+                        tolerance,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -212,7 +313,9 @@ fn cards(
 /// [`Error::InvalidSubcircuitName`], [`Error::NodeNameCollision`],
 /// [`Error::NonFinite`], [`Error::NotReciprocal`] or
 /// [`Error::NegativeBranch`], the last three for the conductance matrix
-/// first and then the capacitance matrix; nothing is written.
+/// first and then the capacitance matrix, and after them
+/// [`Error::NotRepresented`] for the cards of the two matrices in the same
+/// order; nothing is written.
 ///
 /// # Panics
 ///
@@ -229,11 +332,24 @@ pub fn write_rc_subckt(shunt: &impl Shunt, name: &str) -> Result<String, Error> 
     }
     let conductance = shunt
         .conductance()
-        .map(|g| Matrix::new("conductance", g, ports.len()))
-        .map(|matrix| matrix.branches())
+        .map(|g| Matrix::conductance(g, ports.len()));
+    let capacitance = Matrix::capacitance(shunt.capacitance(), ports.len());
+    let resistors = conductance
+        .as_ref()
+        .map(Matrix::branches)
         .transpose()?
         .unwrap_or_default();
-    let capacitance = Matrix::new("capacitance", shunt.capacitance(), ports.len()).branches()?;
+    let capacitors = capacitance.branches()?;
+    let resistor_cards = cards("R", &resistors, &nodes, |k, g| {
+        let resistance = ohms(g);
+        check_finite("resistance", Some(k), resistance)?;
+        Ok(number(resistance))
+    })?;
+    let capacitor_cards = cards("C", &capacitors, &nodes, |_, c| Ok(number(c)))?;
+    if let Some(conductance) = &conductance {
+        conductance.check_written(&resistors)?;
+    }
+    capacitance.check_written(&capacitors)?;
 
     let mut lines = vec![match frequency {
         Some(_) => format!(
@@ -271,12 +387,8 @@ pub fn write_rc_subckt(shunt: &impl Shunt, name: &str) -> Result<String, Error> 
             .map(|(index, (port, node))| format!("*   {index}: \"{}\" -> {node}", comment(port))),
     );
     lines.push(format!(".subckt {name} {}", nodes.join(" ")));
-    lines.extend(cards("R", &conductance, &nodes, |k, g| {
-        let ohms = 1.0 / g;
-        check_finite("resistance", Some(k), ohms)?;
-        Ok(number(ohms))
-    })?);
-    lines.extend(cards("C", &capacitance, &nodes, |_, c| Ok(number(c)))?);
+    lines.extend(resistor_cards);
+    lines.extend(capacitor_cards);
     lines.push(format!(".ends {name}"));
     Ok(lines.join("\n") + "\n")
 }

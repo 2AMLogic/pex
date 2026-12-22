@@ -200,7 +200,17 @@
 //! branch below zero within the tolerance is rounding and has no card. A
 //! pair beyond it is an [`Error::NotReciprocal`] and a branch beyond it an
 //! [`Error::NegativeBranch`], each naming the matrix, the ports and the
-//! tolerance. Beyond the tolerance no entry is adjusted, clamped or
+//! tolerance.
+//!
+//! Those checks allow each branch its own rounding, and several can add
+//! up: every coupling left out of a row stays in the row sum that is the
+//! branch to the reference. So the cards are checked as a whole too. The
+//! matrix they carry, each capacitance and the reciprocal of each
+//! resistance added to the diagonal entries of its ports and taken from
+//! the two entries between them, must meet every entry of the extracted
+//! matrix within the same tolerance. An entry beyond it is an
+//! [`Error::NotRepresented`] naming the matrix, the entry, both values and
+//! the tolerance. Beyond the tolerance no entry is adjusted, clamped or
 //! symmetrised to make a matrix fit: the error is the whole result, and
 //! the caller keeps the extracted admittance.
 //!
@@ -209,9 +219,11 @@
 //! The writers first check the same things and write nothing on a fault:
 //! the subcircuit name, the node names, and that every number they print is
 //! finite, since neither a card nor JSON carries an infinity or a NaN; one
-//! that is not is an [`Error::NonFinite`] naming its field and entry. Every
-//! output depends on its input and the name alone, so equal input gives
-//! the same bytes.
+//! that is not is an [`Error::NonFinite`] naming its field and entry. That
+//! holds for a number they derive as for one they are given: the sum of a
+//! row of finite entries, the branch of a port to the reference, can
+//! overflow. Every output depends on its input and the name alone, so
+//! equal input gives the same bytes.
 
 use std::fmt;
 use std::ops::Deref;
@@ -248,8 +260,10 @@ pub enum Error {
     /// `edge_resistance` of the edges, `residuals`, `symmetry_error`,
     /// `passivity_correction` or `row_sum_error`. Of a shunt network it is
     /// an entry of its `conductance` or `capacitance` matrix, `index` its
-    /// row and column row-major, its `frequency`, or the `resistance` of a
-    /// resistor card, `index` numbering the cards.
+    /// row and column row-major, the `conductance_row_sum` or
+    /// `capacitance_row_sum` of the finite entries of a row, `index` the
+    /// port of the row, its `frequency`, or the `resistance` of a resistor
+    /// card, `index` numbering the cards.
     NonFinite {
         field: &'static str,
         index: Option<usize>,
@@ -275,6 +289,20 @@ pub enum Error {
         first: usize,
         second: Option<usize>,
         value: f64,
+        tolerance: f64,
+    },
+    /// The cards of `field`, the `conductance` or the `capacitance` of a
+    /// shunt network, carry `written` at entry (`row`, `column`) of the
+    /// matrix, which holds `extracted`, further apart than the
+    /// `tolerance`: the branches left out as rounding, the mean of two
+    /// reciprocal entries and the rounding of the cards add up to more
+    /// than rounding.
+    NotRepresented {
+        field: &'static str,
+        row: usize,
+        column: usize,
+        written: f64,
+        extracted: f64,
         tolerance: f64,
     },
 }
@@ -345,6 +373,22 @@ impl fmt::Display for Error {
                     ),
                 }
             }
+            Self::NotRepresented {
+                field,
+                row,
+                column,
+                written,
+                extracted,
+                tolerance,
+            } => write!(
+                f,
+                "the cards of {field} carry {} at entry ({row}, {column}) against the \
+                 extracted {}, further apart than the tolerance {}: the branches are not \
+                 the matrix",
+                number(*written),
+                number(*extracted),
+                number(*tolerance)
+            ),
         }
     }
 }
