@@ -15,8 +15,10 @@ each layer's sheet resistance, the coordinate scale and the resistance of
 every cut. The `pex::stackup` module loads and validates dielectric, conductor
 and via layers from TOML or JSON, and
 `pex::benchmarks` and `pex::verify` provide analytic RC references and physical
-invariant checks. End-to-end layout extraction,
-capacitance extraction, and SPEF writers are still planned.
+invariant checks. `pex::capacitance` computes the Maxwell capacitance matrix
+from conductor surface panels in homogeneous media and lossless planar
+dielectric stacks. End-to-end layout extraction, lossy-substrate admittance,
+capacitor cards in SPICE and SPEF output remain planned.
 
 ## Why build this
 
@@ -54,11 +56,13 @@ geometry, dielectric stackup descriptions, and
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.
-4. **2.5D and 3D capacitance extractor.** Windowed coupling + ground
-   capacitance extraction with shield/fill awareness and symmetry/reciprocity
-   invariants (`C_ij == C_ji`, positive definiteness).
-5. **RC network reduction (TICER).** Configurable time-constant threshold
-   preserving DC conductance and total node/coupling charge.
+4. **2.5D and 3D capacitance extractor (partially implemented).** The panel
+   solver handles lossless planar stacks with an open or grounded backside.
+   Windowed coupling and ground capacitance with shield/fill awareness remain
+   planned.
+5. **RC network reduction (TICER).** `pex::reduce` eliminates internal nodes
+   below a configurable time-constant threshold and preserves DC conductance
+   between retained nodes. Elimination can change the total coupling capacitance.
 6. **SPICE `.subckt` and IEEE 1481 SPEF writers (SPICE `.subckt`
    implemented)** with back-annotated port mapping and JSON extraction
    reports; the SPEF writer waits for the capacitance extractor.
