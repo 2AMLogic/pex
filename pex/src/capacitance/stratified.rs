@@ -1,5 +1,10 @@
 //! Electrostatic Green function for a stack of planar lossless dielectrics.
 //!
+//! The same recursion on complex permittivities gives the quasi-static
+//! Green function of slabs that conduct, the model of
+//! [`crate::capacitance::admittance`]. Everything below is written for
+//! real permittivities and holds for complex ones with the same formulas.
+//!
 //! After a lateral Fourier transform with radial wavenumber `k`, Laplace's
 //! equation in each slab becomes `φ'' = k²φ`. Matching `φ` and `εφ'`
 //! gives the potential reflection coefficient `r = (ε₁−ε₂)/(ε₁+ε₂)`
@@ -68,6 +73,35 @@ use super::{
     Rules, SolveControl, SolveError, Stackup, MICROMETRE, PI,
 };
 use std::collections::BTreeMap;
+use std::ops::{Add, Div, Mul, Sub};
+
+/// A spectral amplitude: real between lossless slabs, complex once a slab
+/// conducts. The Green function is the same rational function of the
+/// permittivities either way, so one kernel serves both.
+pub(super) trait Scalar:
+    Copy
+    + Default
+    + PartialEq
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Mul<f64, Output = Self>
+    + Div<f64, Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    /// The absolute value; not finite when any part is not.
+    fn modulus(self) -> f64;
+}
+
+impl Scalar for f64 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+    fn modulus(self) -> f64 {
+        self.abs()
+    }
+}
 
 /// Reference below the lowest slab.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,9 +115,11 @@ pub enum Backside {
 /// A validated stack in increasing height. Coordinates used by the kernel are metres.
 #[derive(Clone, Debug)]
 pub struct StratifiedMedium {
-    // bounds[i] separates eps[i] and eps[i+1]. Ground terminates region 0.
+    // bounds[i] separates region i from region i+1. Ground terminates region 0.
     bounds: Vec<f64>,
     eps: Vec<f64>,
+    // Conductivity of each region in S/m; zero in both exterior half-spaces.
+    sigma: Vec<f64>,
     ground: Option<f64>,
 }
 
@@ -92,10 +128,13 @@ fn same_height(a: f64, b: f64) -> bool {
 }
 
 impl StratifiedMedium {
-    /// Resolve the insulating slabs in a stackup and the two exterior conditions.
+    /// Resolve the dielectric slabs in a stackup and the two exterior conditions.
     /// Adjacent faces may differ by 16 machine epsilons times the larger of
     /// 1 µm and their absolute heights. The upper slab's bottom fixes the
-    /// shared height. Equal-permittivity neighbors have zero reflection.
+    /// shared height. Neighbors equal in permittivity and in conductivity
+    /// form one region. Both exterior half-spaces are lossless. A slab's
+    /// `conductivity_s_per_m` must be finite and not negative, or the stack
+    /// is a [`SolveError::InvalidConductivity`].
     pub fn new(
         stackup: &Stackup,
         top_epsilon_r: f64,
@@ -112,12 +151,17 @@ impl StratifiedMedium {
         let mut slabs: Vec<_> = stackup.dielectrics.iter().enumerate().collect();
         slabs.sort_by(|a, b| a.1.z_bottom_um.total_cmp(&b.1.z_bottom_um));
         let (_, first) = slabs.first().ok_or(SolveError::NoDielectrics)?;
-        let (base, ground) = match backside {
-            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, None),
-            Backside::Ground => (first.epsilon_r, Some(first.z_bottom_um * MICROMETRE)),
+        let (base, base_sigma, ground) = match backside {
+            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, 0.0, None),
+            Backside::Ground => (
+                first.epsilon_r,
+                first.conductivity_s_per_m,
+                Some(first.z_bottom_um * MICROMETRE),
+            ),
         };
         let mut medium = Self {
             eps: vec![base],
+            sigma: vec![base_sigma],
             bounds: vec![],
             ground,
         };
@@ -125,6 +169,10 @@ impl StratifiedMedium {
         let mut previous_bottom = f64::NEG_INFINITY;
         for (index, slab) in slabs {
             check_eps(slab.epsilon_r)?;
+            let sigma = slab.conductivity_s_per_m;
+            if !(sigma.is_finite() && sigma >= 0.0) {
+                return Err(SolveError::InvalidConductivity(sigma));
+            }
             let bottom = slab.z_bottom_um * MICROMETRE;
             let top = (slab.z_bottom_um + slab.thickness_um) * MICROMETRE;
             if !bottom.is_finite() || !top.is_finite() || top <= bottom || bottom <= previous_bottom
@@ -139,19 +187,53 @@ impl StratifiedMedium {
                     });
                 }
             }
-            medium.interface(bottom, slab.epsilon_r);
+            medium.interface(bottom, slab.epsilon_r, sigma);
             previous_bottom = bottom;
             previous = Some(top);
         }
-        medium.interface(previous.unwrap(), top_epsilon_r);
+        medium.interface(previous.unwrap(), top_epsilon_r, 0.0);
         Ok(medium)
     }
 
-    fn interface(&mut self, z: f64, epsilon: f64) {
-        if Some(&epsilon) != self.eps.last() {
+    // Epi and bulk silicon share a permittivity and differ in conductivity
+    // alone, so a face is dropped only when neither changes across it.
+    fn interface(&mut self, z: f64, epsilon: f64, sigma: f64) {
+        if Some(&epsilon) != self.eps.last() || Some(&sigma) != self.sigma.last() {
             self.bounds.push(z);
             self.eps.push(epsilon);
+            self.sigma.push(sigma);
         }
+    }
+
+    /// Whether no region conducts.
+    pub(super) fn is_lossless(&self) -> bool {
+        self.sigma.iter().all(|&sigma| sigma == 0.0)
+    }
+
+    /// The same stack with every conductivity set to zero: the regions an
+    /// electrostatic solve sees, in which neighbors of one permittivity are
+    /// one region whatever they conducted.
+    fn electrostatic(&self) -> Self {
+        let mut medium = Self {
+            eps: vec![self.eps[0]],
+            sigma: vec![0.0],
+            bounds: vec![],
+            ground: self.ground,
+        };
+        for (i, &z) in self.bounds.iter().enumerate() {
+            medium.interface(z, self.eps[i + 1], 0.0);
+        }
+        medium
+    }
+
+    /// Relative permittivity and conductivity in S/m of each region, from
+    /// the lowest up.
+    pub(super) fn regions(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.eps.iter().copied().zip(self.sigma.iter().copied())
+    }
+
+    pub(super) fn ground(&self) -> Option<f64> {
+        self.ground
     }
 
     pub(super) fn validate_panel(
@@ -209,55 +291,79 @@ impl StratifiedMedium {
 /// Green functions. A panel may lie on an interface or end there. A panel
 /// straddling a permittivity jump must be split by the caller. Contiguous
 /// slabs with the same permittivity form a single dielectric region.
+///
+/// This is the electrostatic solve with the real permittivities. A slab's
+/// conductivity is ignored, and with it a face across which the
+/// conductivity alone changes.
+/// [`solve_admittance`](crate::capacitance::solve_admittance) accounts for
+/// conduction at a positive frequency.
 pub fn solve_stratified(
     panels: &PanelMesh,
     medium: &StratifiedMedium,
     control: &SolveControl,
 ) -> Result<Maxwell, SolveError> {
+    let insulating;
+    let medium = if medium.is_lossless() {
+        medium
+    } else {
+        insulating = medium.electrostatic();
+        &insulating
+    };
     if medium.bounds.is_empty() {
         return solve_with(panels, control, medium.ground, medium.eps[0], None);
     }
     solve_with(panels, control, medium.ground, 1.0, Some(medium))
 }
 
-fn reflection(a: f64, b: f64) -> f64 {
-    let scale = a.max(b);
+fn reflection<T: Scalar>(a: T, b: T) -> T {
+    let scale = a.modulus().max(b.modulus());
     (a / scale - b / scale) / (a / scale + b / scale)
 }
 
 /// For source in lo, receiver in hi: direct, lower bounce, upper bounce,
 /// and double bounce. In the same region the direct wave is extracted
 /// exactly and the last coefficient applies to both translated images.
-fn coefficients(m: &StratifiedMedium, lo: usize, hi: usize, k: f64) -> [f64; 4] {
+/// `eps` is the permittivity of each region, complex where it conducts.
+fn coefficients<T: Scalar>(
+    m: &StratifiedMedium,
+    eps: &[T],
+    lo: usize,
+    hi: usize,
+    k: f64,
+) -> [T; 4] {
     let propagation = |i| (-2.0 * k * m.depth(i)).exp();
-    let mut lower = if m.ground.is_some() { -1.0 } else { 0.0 };
+    let mut lower = if m.ground.is_some() {
+        T::ZERO - T::ONE
+    } else {
+        T::ZERO
+    };
     for i in 0..lo {
-        let r = reflection(m.eps[i + 1], m.eps[i]);
+        let r = reflection(eps[i + 1], eps[i]);
         let s = lower * propagation(i);
-        lower = (r + s) / (1.0 + r * s);
+        lower = (r + s) / (T::ONE + r * s);
     }
-    let mut upper = 0.0;
-    let mut upper_hi = 0.0;
-    let mut transmission = 1.0;
+    let mut upper = T::ZERO;
+    let mut upper_hi = T::ZERO;
+    let mut transmission = T::ONE;
     for i in (lo..m.bounds.len()).rev() {
         if i + 1 == hi {
             upper_hi = upper;
         }
         let s = upper * propagation(i + 1);
-        let r = reflection(m.eps[i], m.eps[i + 1]);
+        let r = reflection(eps[i], eps[i + 1]);
         if i < hi {
-            let scale = m.eps[i].max(m.eps[i + 1]);
-            let transmitted = 2.0 * (m.eps[i] / scale) / (m.eps[i] / scale + m.eps[i + 1] / scale);
-            transmission *= transmitted / (1.0 + r * s);
+            let scale = eps[i].modulus().max(eps[i + 1].modulus());
+            let transmitted = (eps[i] / scale) * 2.0 / (eps[i] / scale + eps[i + 1] / scale);
+            transmission = transmission * (transmitted / (T::ONE + r * s));
         }
-        upper = (r + s) / (1.0 + r * s);
+        upper = (r + s) / (T::ONE + r * s);
     }
     if lo == hi {
         upper_hi = upper;
     }
-    let gain = transmission / (m.eps[lo] * (1.0 - lower * upper * propagation(lo)));
+    let gain = transmission / (eps[lo] * (T::ONE - lower * upper * propagation(lo)));
     [
-        if lo == hi { 0.0 } else { gain },
+        if lo == hi { T::ZERO } else { gain },
         gain * lower,
         gain * upper_hi,
         gain * lower * upper_hi,
@@ -391,16 +497,18 @@ fn j0(x: f64) -> f64 {
     (2.0 / (PI * x)).sqrt() * (p * cos - q * sin)
 }
 
-struct Spectrum {
+struct Spectrum<T> {
     paths: Vec<Image>,
-    constant: [f64; 4],
+    constant: [T; 4],
     // (wavenumber, quadrature-weighted four residual coefficients)
-    nodes: Vec<(f64, [f64; 4])>,
+    nodes: Vec<(f64, [T; 4])>,
 }
 
-impl Spectrum {
+impl<T: Scalar> Spectrum<T> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         m: &StratifiedMedium,
+        eps: &[T],
         lo: usize,
         hi: usize,
         length: f64,
@@ -408,8 +516,8 @@ impl Spectrum {
         height_span: f64,
         rule: &[(f64, f64)],
     ) -> Result<Self, ()> {
-        let constant = coefficients(m, lo, hi, f64::INFINITY);
-        if !constant.iter().all(|c| c.is_finite()) {
+        let constant = coefficients(m, eps, lo, hi, f64::INFINITY);
+        if !constant.iter().all(|c| c.modulus().is_finite()) {
             return Err(());
         }
         let mut spectrum = Self {
@@ -425,8 +533,8 @@ impl Spectrum {
         // the origin and keep k*rho to at most four radians per block.
         let end = 48.0 / length;
         let max_step = 4.0 / lateral_span.max(length);
-        let contrast = m.eps.iter().copied().fold(0.0, f64::max)
-            / m.eps.iter().copied().fold(f64::INFINITY, f64::min);
+        let moduli = || eps.iter().map(|e| e.modulus());
+        let contrast = moduli().fold(0.0, f64::max) / moduli().fold(f64::INFINITY, f64::min);
         const MAX_BLOCKS: usize = 8192;
         if end / max_step > MAX_BLOCKS as f64 {
             return Err(());
@@ -442,12 +550,12 @@ impl Spectrum {
             }
             for &(t, w) in rule {
                 let k = a + t * (b - a);
-                let c = coefficients(m, lo, hi, k);
-                let weights = std::array::from_fn(|i| w * (b - a) * (c[i] - constant[i]));
-                if weights.iter().any(|v| !v.is_finite()) {
+                let c = coefficients(m, eps, lo, hi, k);
+                let weights: [T; 4] = std::array::from_fn(|i| (c[i] - constant[i]) * (w * (b - a)));
+                if weights.iter().any(|v| !v.modulus().is_finite()) {
                     return Err(());
                 }
-                if weights.iter().any(|&v| v != 0.0) {
+                if weights.iter().any(|&v| v != T::ZERO) {
                     spectrum.nodes.push((k, weights));
                 }
             }
@@ -457,46 +565,43 @@ impl Spectrum {
         Ok(spectrum)
     }
 
-    fn at_heights(&self, a: f64, b: f64) -> Vec<(f64, f64)> {
+    fn at_heights(&self, a: f64, b: f64) -> Vec<(f64, T)> {
         self.nodes
             .iter()
             .map(|&(k, weights)| {
-                let w = self
-                    .paths
-                    .iter()
-                    .map(|p| weights[p.channel] * (-k * p.distance(a, b)).exp())
-                    .sum();
+                let w = self.paths.iter().fold(T::ZERO, |sum, p| {
+                    sum + weights[p.channel] * (-k * p.distance(a, b)).exp()
+                });
                 (k, w)
             })
             .collect()
     }
 
-    fn correction(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
+    fn correction(&self, a: [f64; 3], b: [f64; 3]) -> T {
         let rho = (a[0] - b[0]).hypot(a[1] - b[1]);
         let mut heights = [(0, 0.0); 5];
         for (slot, path) in heights.iter_mut().zip(&self.paths) {
             *slot = (path.channel, path.distance(a[2], b[2]));
         }
         let heights = &heights[..self.paths.len()];
-        self.nodes
-            .iter()
-            .map(|&(k, w)| {
-                let amplitude: f64 = heights.iter().map(|&(c, h)| w[c] * (-k * h).exp()).sum();
-                j0(k * rho) * amplitude
-            })
-            .sum()
+        self.nodes.iter().fold(T::ZERO, |sum, &(k, w)| {
+            let amplitude = heights
+                .iter()
+                .fold(T::ZERO, |sum, &(c, h)| sum + w[c] * (-k * h).exp());
+            sum + amplitude * j0(k * rho)
+        })
     }
 }
 
 // On parallel sheets the smooth remainder depends on lateral distance
 // alone. Tabulate it once per height pair. Intervals grow with distance
 // at most as one eighth of (rho + shortest slab thickness).
-struct RadialTable {
+struct RadialTable<T> {
     ends: Vec<f64>,
-    polynomials: Vec<[f64; 8]>,
+    polynomials: Vec<[T; 8]>,
 }
-impl RadialTable {
-    fn new(nodes: &[(f64, f64)], length: f64, reach: f64) -> Self {
+impl<T: Scalar> RadialTable<T> {
+    fn new(nodes: &[(f64, T)], length: f64, reach: f64) -> Self {
         let mut table = Self {
             ends: vec![0.0],
             polynomials: vec![],
@@ -506,9 +611,11 @@ impl RadialTable {
             let width = 0.125 * (length + lo);
             let samples = std::array::from_fn(|i| {
                 let rho = lo + width * (i as f64 / 7.0);
-                nodes.iter().map(|&(k, w)| w * j0(k * rho)).sum::<f64>()
+                nodes
+                    .iter()
+                    .fold(T::ZERO, |sum, &(k, w)| sum + w * j0(k * rho))
             });
-            let mut diff: [f64; 8] = samples;
+            let mut diff: [T; 8] = samples;
             // Newton coefficients on the equidistant nodes 0..7.
             for n in 1..8 {
                 for j in (n..8).rev() {
@@ -521,13 +628,13 @@ impl RadialTable {
         }
         table
     }
-    fn at(&self, rho: f64) -> f64 {
+    fn at(&self, rho: f64) -> T {
         let i = self.ends[1..]
             .partition_point(|&end| end < rho)
             .min(self.polynomials.len() - 1);
         let t = 7.0 * (rho - self.ends[i]) / (self.ends[i + 1] - self.ends[i]);
         let p = &self.polynomials[i];
-        (0..7).rev().fold(p[7], |v, j| p[j] + (t - j as f64) * v)
+        (0..7).rev().fold(p[7], |v, j| p[j] + v * (t - j as f64))
     }
 }
 
@@ -585,17 +692,26 @@ fn overlap_rule(a: [f64; 2], b: [f64; 2], length: f64, rule: &[(f64, f64)]) -> V
         .collect()
 }
 
-pub(super) struct Kernel<'a> {
+pub(super) struct Kernel<'a, T> {
     medium: &'a StratifiedMedium,
+    // Permittivity of each region of `medium`, relative to vacuum.
+    eps: Vec<T>,
     length: f64,
     lateral_span: f64,
     height_span: f64,
-    spectra: BTreeMap<(usize, usize), Spectrum>,
-    tables: BTreeMap<(usize, usize, u64, u64), RadialTable>,
+    spectra: BTreeMap<(usize, usize), Spectrum<T>>,
+    tables: BTreeMap<(usize, usize, u64, u64), RadialTable<T>>,
     radial_rule: Vec<(f64, f64)>,
 }
-impl<'a> Kernel<'a> {
-    pub(super) fn new(medium: &'a StratifiedMedium, facets: &[Facet]) -> Self {
+impl<'a> Kernel<'a, f64> {
+    /// The electrostatic kernel of the real permittivities.
+    pub(super) fn lossless(medium: &'a StratifiedMedium, facets: &[Facet]) -> Self {
+        Self::new(medium, medium.eps.clone(), facets)
+    }
+}
+impl<'a, T: Scalar> Kernel<'a, T> {
+    /// `eps` holds one permittivity for each region of `medium`.
+    pub(super) fn new(medium: &'a StratifiedMedium, eps: Vec<T>, facets: &[Facet]) -> Self {
         let length = (0..medium.eps.len())
             .map(|i| medium.depth(i))
             .fold(f64::INFINITY, f64::min);
@@ -613,6 +729,7 @@ impl<'a> Kernel<'a> {
         }
         Self {
             medium,
+            eps,
             length,
             lateral_span: (max[0] - min[0]).hypot(max[1] - min[1]),
             height_span: max[2] - min[2],
@@ -628,7 +745,7 @@ impl<'a> Kernel<'a> {
         b: &Facet,
         rules: &Rules,
         control: &SolveControl,
-    ) -> Result<f64, ()> {
+    ) -> Result<T, ()> {
         let (a, b) =
             if a.centroid[2] < b.centroid[2] || (a.centroid[2] == b.centroid[2] && leads(a, b)) {
                 (a, b)
@@ -645,6 +762,7 @@ impl<'a> Kernel<'a> {
         let spec = match self.spectra.entry((lo, hi)) {
             std::collections::btree_map::Entry::Vacant(e) => e.insert(Spectrum::new(
                 self.medium,
+                &self.eps,
                 lo,
                 hi,
                 self.length,
@@ -654,15 +772,16 @@ impl<'a> Kernel<'a> {
             )?),
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
         };
-        let mut result = 0.0;
+        let mut result = T::ZERO;
         for &p in &spec.paths {
             let weight = if lo == hi && p.channel == 0 {
-                1.0 / self.medium.eps[lo]
+                T::ONE / self.eps[lo]
             } else {
                 spec.constant[p.channel]
             };
-            if weight != 0.0 {
-                result += weight * p.integral(a, b, rules, control, !spec.nodes.is_empty())?;
+            if weight != T::ZERO {
+                result =
+                    result + weight * p.integral(a, b, rules, control, !spec.nodes.is_empty())?;
             }
         }
         if spec.nodes.is_empty() {
@@ -682,10 +801,10 @@ impl<'a> Kernel<'a> {
             let xs = overlap_rule(ra[0], rb[0], self.length, &self.radial_rule);
             let ys = overlap_rule(ra[1], rb[1], self.length, &self.radial_rule);
             for (x, wx) in xs {
-                result += wx
-                    * ys.iter()
-                        .map(|&(y, wy)| wy * table.at(x.hypot(y)))
-                        .sum::<f64>();
+                let column = ys
+                    .iter()
+                    .fold(T::ZERO, |sum, &(y, wy)| sum + table.at(x.hypot(y)) * wy);
+                result = result + column * wx;
             }
             return Ok(result);
         }
@@ -704,7 +823,9 @@ impl<'a> Kernel<'a> {
         let mut previous = spatial(2);
         for order in [4, 6, 8, 12, 16] {
             let next = spatial(order);
-            if (previous - next).abs() <= control.integral_tolerance * (result.abs() + next.abs()) {
+            if (previous - next).modulus()
+                <= control.integral_tolerance * (result.modulus() + next.modulus())
+            {
                 return Ok(result + next);
             }
             previous = next;
@@ -716,11 +837,14 @@ impl<'a> Kernel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacitance::admittance::Complex;
     use crate::capacitance::gauss;
+    use crate::stackup::DielectricLayer;
 
     // Unit-length layers for the kernel tests; this bypasses µm conversion.
     fn medium(bounds: Vec<f64>, eps: Vec<f64>, ground: Option<f64>) -> StratifiedMedium {
         StratifiedMedium {
+            sigma: vec![0.0; eps.len()],
             bounds,
             eps,
             ground,
@@ -728,22 +852,35 @@ mod tests {
     }
     // Invert the point kernel independently of panel averaging/tabulation.
     fn green(m: &StratifiedMedium, a: f64, b: f64, rho: f64) -> f64 {
+        green_with(m, &m.eps, a, b, rho)
+    }
+    // The same with the permittivity of each region given, real or complex.
+    fn green_with<T: Scalar>(m: &StratifiedMedium, eps: &[T], a: f64, b: f64, rho: f64) -> T {
         let (a, b) = (a.min(b), a.max(b));
         let (lo, hi) = (m.region(a), m.region(b));
         let length = (0..m.eps.len())
             .map(|i| m.depth(i))
             .fold(f64::INFINITY, f64::min);
-        let spec = Spectrum::new(m, lo, hi, length, 8.0, 8.0, &gauss_legendre(8)).unwrap();
+        let spec = Spectrum::new(m, eps, lo, hi, length, 8.0, 8.0, &gauss_legendre(8)).unwrap();
         let mut g = spec.correction([0., 0., a], [rho, 0., b]);
         for p in &spec.paths {
             let weight = if p.channel == 0 && lo == hi {
-                1. / m.eps[lo]
+                T::ONE / eps[lo]
             } else {
                 spec.constant[p.channel]
             };
-            g += weight / rho.hypot(p.distance(a, b));
+            g = g + weight / rho.hypot(p.distance(a, b));
         }
         g
+    }
+    fn c(re: f64, im: f64) -> Complex {
+        Complex { re, im }
+    }
+    fn close_complex(x: Complex, y: Complex, rtol: f64) {
+        assert!(
+            (x - y).modulus() <= rtol * x.modulus().max(y.modulus()),
+            "{x:?} vs {y:?}"
+        );
     }
     fn close(x: f64, y: f64, rtol: f64) {
         assert!(
@@ -813,7 +950,7 @@ mod tests {
         let square =
             |x| Facet::new(&[[x, 0., h], [x + 1., 0., h], [x + 1., 1., h], [x, 1., h]]).unwrap();
         let facets = [square(0.), square(50.)];
-        let value = Kernel::new(&film, &facets)
+        let value = Kernel::lossless(&film, &facets)
             .integral(
                 &facets[0],
                 &facets[1],
@@ -867,6 +1004,110 @@ mod tests {
             }
             close(green(&film, 1., 1., rho), g, 1e-10);
             assert!(green(&film, 0., 1.2, rho).abs() < 5e-14);
+        }
+    }
+
+    #[test]
+    fn complex_point_kernel_matches_half_spaces_and_grounded_film() {
+        // The real fixtures of the test above with a conductive lower
+        // region: every image weight is the same rational function of the
+        // permittivities, now complex.
+        let m = medium(vec![0.], vec![8., 2.], None);
+        let (below, above) = (c(8., -3.), c(2., 0.));
+        let eps = [below, above];
+        let r = (above - below) / (above + below);
+        let rho: f64 = 0.7;
+        for (a, b, z, e, sign) in [(0.1, 0.5, 0.6, above, 1.), (-0.7, -0.3, 1., below, -1.)] {
+            let expected = (Complex::ONE / rho.hypot(a - b) + r * sign / rho.hypot(z)) / e;
+            close_complex(green_with(&m, &eps, a, b, rho), expected, 1e-12);
+        }
+        close_complex(
+            green_with(&m, &eps, -0.3, 0.5, rho),
+            c(2., 0.) / (above + below) / rho.hypot(0.8),
+            1e-12,
+        );
+
+        // A grounded conductive film of depth one, observed from air: the
+        // geometric series of its images, |r| = 0.79.
+        let film = medium(vec![1.], vec![3., 1.], Some(0.));
+        let eps = [c(3., -4.), c(1., 0.)];
+        let r = (eps[1] - eps[0]) / (eps[1] + eps[0]);
+        assert_eq!(r, c(-0.75, 0.25));
+        for rho in [0.01_f64, 0.2, 1., 3.] {
+            let mut g = (Complex::ONE + r) / rho;
+            let mut power = Complex::ONE;
+            for n in 1..400 {
+                g = g - (Complex::ONE - r * r) * power / rho.hypot(f64::from(2 * n));
+                power = power * r;
+            }
+            close_complex(green_with(&film, &eps, 1., 1., rho), g, 1e-10);
+            assert!(green_with(&film, &eps, 0., 1.2, rho).modulus() < 5e-14);
+        }
+        // With no conduction the complex kernel is the real one.
+        let real = [c(3., 0.), c(1., 0.)];
+        for rho in [0.2, 3.] {
+            let g = green_with(&film, &real, 0.4, 1.3, rho);
+            close(g.re, green(&film, 0.4, 1.3, rho), 1e-14);
+            assert_eq!(g.im, 0.0);
+        }
+    }
+
+    #[test]
+    fn slabs_that_differ_in_conductivity_alone_stay_apart() {
+        let stack = |slabs: &[(f64, f64, f64, f64)]| Stackup {
+            dielectrics: slabs
+                .iter()
+                .map(
+                    |&(z_bottom_um, thickness_um, epsilon_r, conductivity_s_per_m)| {
+                        DielectricLayer {
+                            z_bottom_um,
+                            thickness_um,
+                            epsilon_r,
+                            conductivity_s_per_m,
+                        }
+                    },
+                )
+                .collect(),
+            conductors: vec![],
+            vias: vec![],
+        };
+        // Bulk and epi silicon under an oxide, written out of order.
+        let epi_on_bulk = stack(&[(3., 2., 11.9, 10.), (5., 1., 3.9, 0.), (0., 3., 11.9, 1e4)]);
+        let m = StratifiedMedium::new(&epi_on_bulk, 1., Backside::Ground).unwrap();
+        assert_eq!(m.bounds, [3., 5., 6.].map(|z| z * MICROMETRE));
+        assert_eq!(
+            m.regions().collect::<Vec<_>>(),
+            [(11.9, 1e4), (11.9, 10.), (3.9, 0.), (1., 0.)]
+        );
+        assert_eq!(m.ground(), Some(0.));
+        assert!(!m.is_lossless());
+        // The electrostatic solve sees one silicon region.
+        let insulating = m.electrostatic();
+        assert_eq!(insulating.bounds, [5., 6.].map(|z| z * MICROMETRE));
+        assert_eq!(
+            insulating.regions().collect::<Vec<_>>(),
+            [(11.9, 0.), (3.9, 0.), (1., 0.)]
+        );
+        assert!(insulating.is_lossless());
+
+        // Equal in both, two slabs are one region; an open backside and
+        // the upper half-space are lossless.
+        let split = stack(&[(0., 1., 11.9, 10.), (1., 1., 11.9, 10.), (2., 1., 11.9, 0.)]);
+        let m = StratifiedMedium::new(&split, 11.9, Backside::Open { epsilon_r: 11.9 }).unwrap();
+        assert_eq!(m.bounds, [0., 2. * MICROMETRE]);
+        assert_eq!(
+            m.regions().collect::<Vec<_>>(),
+            [(11.9, 0.), (11.9, 10.), (11.9, 0.)]
+        );
+        assert!(m.electrostatic().bounds.is_empty());
+
+        for sigma in [-1., -1e-300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = StratifiedMedium::new(&stack(&[(0., 1., 3., sigma)]), 1., Backside::Ground)
+                .unwrap_err();
+            assert!(
+                matches!(error, SolveError::InvalidConductivity(s) if s.to_bits() == sigma.to_bits()),
+                "{sigma}: {error:?}"
+            );
         }
     }
 }

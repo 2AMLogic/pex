@@ -114,6 +114,12 @@
 //! and either an open or grounded [`Backside`]. The [`stratified`]
 //! module gives the Green function, quadrature and benchmark results.
 //!
+//! [`solve_admittance`] takes the same stack with the conductivity of
+//! each slab and a frequency, and returns the complex shunt admittance
+//! `Y = G + jω C_eff` of the conductors over a lossy substrate. The
+//! [`admittance`] module gives the model, its conventions and units, and
+//! its checks against the series admittance of an oxide on silicon.
+//!
 //! [`solve`] places the conductors in one uniform dielectric of relative
 //! permittivity `epsilon_r` and returns their Maxwell capacitance matrix.
 //! The fields are static. Each conductor is an equipotential and carries
@@ -432,8 +438,11 @@
 //! assert!(-c[0][1] > 11.5e-15 && c[0][0] + c[0][1] > 0.0);
 //! ```
 
-/// Planar lossless dielectrics and their spectral Green function.
+/// Complex shunt admittance over conductive dielectric slabs.
+pub mod admittance;
+/// Planar dielectric slabs and their spectral Green function.
 pub mod stratified;
+pub use admittance::{solve_admittance, Admittance};
 pub use stratified::{solve_stratified, Backside, StratifiedMedium};
 
 use std::cmp::Ordering;
@@ -1468,6 +1477,11 @@ pub struct Maxwell {
 pub enum SolveError {
     /// `epsilon_r` is not finite and strictly positive.
     InvalidPermittivity(f64),
+    /// A slab's `conductivity_s_per_m` is not finite or is negative.
+    InvalidConductivity(f64),
+    /// The frequency in hertz is not finite or is negative, or is positive
+    /// but so small that `σ / (ω ε₀)` of a conductive slab overflows.
+    InvalidFrequency(f64),
     /// A stratified solve needs at least one dielectric slab.
     NoDielectrics,
     /// A slab has invalid or unrepresentable faces.
@@ -1520,6 +1534,14 @@ pub enum SolveError {
         column: usize,
         value: f64,
     },
+    /// The admittance solved at a positive frequency is not that of a
+    /// passive network, and the mesh needs refining. With `conductance`
+    /// set, the conductance matrix `G` is not positive semidefinite
+    /// within the accuracy of the integrals, and `value` is the failing
+    /// pivot in siemens of `G` with that allowance on its diagonal.
+    /// Otherwise the capacitance matrix `C_eff` is not positive definite
+    /// and `value` is its failing pivot in farads.
+    NotPassive { conductance: bool, value: f64 },
 }
 
 impl fmt::Display for SolveError {
@@ -1528,6 +1550,15 @@ impl fmt::Display for SolveError {
             Self::InvalidPermittivity(epsilon_r) => write!(
                 f,
                 "relative permittivity must be finite and positive, got {epsilon_r}"
+            ),
+            Self::InvalidConductivity(sigma) => write!(
+                f,
+                "conductivity must be finite and not negative, got {sigma} S/m"
+            ),
+            Self::InvalidFrequency(hertz) => write!(
+                f,
+                "frequency must be finite, not negative and large enough for the complex \
+                 permittivity to be finite, got {hertz} Hz"
             ),
             Self::NoDielectrics => write!(f, "the stackup has no dielectric slabs"),
             Self::InvalidSlab { slab } => write!(f, "dielectric slab {slab} has invalid faces"),
@@ -1578,6 +1609,22 @@ impl fmt::Display for SolveError {
                 f,
                 "the mesh is too coarse: the matrix entry of conductors {row} and {column} \
                  came out at {value} F, a negative coupling; refine the mesh"
+            ),
+            Self::NotPassive {
+                conductance: true,
+                value,
+            } => write!(
+                f,
+                "the mesh is too coarse: the conductance matrix is not positive semidefinite \
+                 (pivot {value} S); refine the mesh"
+            ),
+            Self::NotPassive {
+                conductance: false,
+                value,
+            } => write!(
+                f,
+                "the mesh is too coarse: the effective capacitance matrix is not positive \
+                 definite (pivot {value} F); refine the mesh"
             ),
             Self::IntegralNotConverged { first, second } => write!(
                 f,
@@ -1815,9 +1862,12 @@ impl Facet {
     /// `∫ f dS` over the facet by `rule` on each axis of the bilinear map
     /// of the unit square onto its corners; a triangle is the
     /// quadrilateral whose last two corners coincide.
-    fn integrate(&self, rule: &[(f64, f64)], f: impl Fn([f64; 3]) -> f64) -> f64 {
+    fn integrate<T>(&self, rule: &[(f64, f64)], f: impl Fn([f64; 3]) -> T) -> T
+    where
+        T: Copy + Default + std::ops::Add<Output = T> + std::ops::Mul<f64, Output = T>,
+    {
         let [a, b, c, d] = self.corners;
-        let mut sum = 0.0;
+        let mut sum = T::default();
         for &(u, wu) in rule {
             for &(v, wv) in rule {
                 let point: [f64; 3] = std::array::from_fn(|i| {
@@ -1830,7 +1880,7 @@ impl Facet {
                     std::array::from_fn(|i| (1.0 - v) * (b[i] - a[i]) + v * (c[i] - d[i]));
                 let dv: [f64; 3] =
                     std::array::from_fn(|i| (1.0 - u) * (d[i] - a[i]) + u * (c[i] - b[i]));
-                sum += wu * wv * norm(cross(du, dv)) * f(point);
+                sum = sum + f(point) * (wu * wv * norm(cross(du, dv)));
             }
         }
         sum
@@ -2247,22 +2297,27 @@ pub fn solve(
     solve_with(panels, control, ground, medium.epsilon_r, None)
 }
 
-fn solve_with(
+/// The checks every solve makes before it integrates: the settings, the
+/// size of the mesh against `limit`, each panel, each conductor, the
+/// reference and contact between conductors. Returns the facets of the
+/// panels and, over the ground plane of a homogeneous dielectric, their
+/// mirror images.
+fn validated(
     panels: &PanelMesh,
     control: &SolveControl,
     ground: Option<f64>,
-    epsilon_scale: f64,
     layered: Option<&StratifiedMedium>,
-) -> Result<Maxwell, SolveError> {
+    limit: usize,
+) -> Result<(Vec<Facet>, Vec<Facet>), SolveError> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !(positive(control.integral_tolerance) && positive(control.potential_tolerance)) {
         return Err(SolveError::InvalidControl);
     }
     let count = panels.panels.len();
-    if count > MAX_SOLVE_PANELS {
+    if count > limit {
         return Err(SolveError::TooManyPanels {
             panels: count,
-            limit: MAX_SOLVE_PANELS,
+            limit,
         });
     }
     let conductors = panels.conductors.len();
@@ -2316,10 +2371,23 @@ fn solve_with(
             }
         }
     }
+    Ok((facets, images))
+}
+
+fn solve_with(
+    panels: &PanelMesh,
+    control: &SolveControl,
+    ground: Option<f64>,
+    epsilon_scale: f64,
+    layered: Option<&StratifiedMedium>,
+) -> Result<Maxwell, SolveError> {
+    let (facets, images) = validated(panels, control, ground, layered, MAX_SOLVE_PANELS)?;
+    let count = panels.panels.len();
+    let conductors = panels.conductors.len();
 
     // Symmetric Galerkin integrals for the chosen dielectric and reference.
     let rules = Rules::new();
-    let mut kernel = layered.map(|medium| stratified::Kernel::new(medium, &facets));
+    let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &facets));
     let mut matrix = vec![0.0; count * count];
     for first in 0..count {
         for second in first..count {
