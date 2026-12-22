@@ -1,17 +1,25 @@
-//! Geometry, refinement and validation fixtures for `pex::capacitance`.
+//! Geometry, refinement and validation fixtures for `pex::capacitance`,
+//! and its field solve against closed forms, published capacitances and
+//! the references of `pex::benchmarks`.
 //!
 //! Every length in this file is a micrometre, drawn in a database unit of
 //! 1 nm. The mesh hands back metres; a summed panel area is checked
-//! against its analytic value within `AREA_RTOL` of that value.
+//! against its analytic value within `AREA_RTOL` of that value. The solve
+//! hands back farads; the tolerances of its checks are the constants
+//! above the field-solve tests, each with what it bounds.
 
 use std::collections::BTreeSet;
+use std::f64::consts::PI;
 use std::sync::OnceLock;
 
+use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
-    mesh, Error, Geometry, MeshControl, Panel, PanelMesh, Shape, Surface, SurfaceConvention,
+    mesh, solve, Boundary, Error, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
+    SolveControl, SolveError, Surface, SurfaceConvention, EPSILON_0,
 };
 use pex::resistance::Point;
 use pex::stackup::Stackup;
+use pex::verify;
 
 const DBU_UM: f64 = 0.001;
 
@@ -1476,4 +1484,1000 @@ fn many_sloped_edges_preserve_the_exact_area() {
     )
     .is_ok());
     check_exact(&outer, &[inner], &[f64::INFINITY, 1.0, 0.25], "hexagons");
+}
+
+/// Reciprocity: `|C[i][j] - C[j][i]|` against `sqrt(C[i][i] C[j][j])`. The
+/// potential matrix is assembled symmetric and factored as `L Lᵀ`, so
+/// what is left is the rounding of the substitutions.
+const RECIPROCITY_RTOL: f64 = 1e-12;
+
+/// A one-panel solve against the closed form of its kernel integral. The
+/// adaptive edge integrals stop at `integral_tolerance`, 1e-9 by default.
+const KERNEL_RTOL: f64 = 1e-9;
+
+/// The integral of the kernel over two panels well apart, by a tensor
+/// rule of one to four nodes an axis: each is good to this fraction of
+/// its own value, 2.4e-5 at worst in the unit tests of the module.
+const FAR_RTOL: f64 = 3e-5;
+
+/// One geometry solved twice with its panels in another order or another
+/// place: the tensor rules then integrate over a different panel of a
+/// pair of equals. Few pairs sit at the worst of `FAR_RTOL`.
+const PLACEMENT_RTOL: f64 = 1e-5;
+
+/// The capacitance of the unit square plate and of the unit cube over
+/// `4π ε a`, by extrapolated boundary elements: F. H. Read, *Improved
+/// extrapolation technique in the boundary element method to calculate
+/// the capacitances of the unit square and cube*, J. Comput. Phys. 133
+/// (1997) 1-5, with uncertainties of 1e-7 and 6e-7.
+const READ_SQUARE: f64 = 0.366_787_4;
+const READ_CUBE: f64 = 0.660_678_5;
+
+const OPEN: Medium = Medium {
+    epsilon_r: 1.0,
+    boundary: Boundary::Open,
+};
+
+/// A dielectric of `epsilon_r` over a grounded plane at `z_um`.
+fn over_ground(epsilon_r: f64, z_um: f64) -> Medium {
+    Medium {
+        epsilon_r,
+        boundary: Boundary::GroundPlane { z_um },
+    }
+}
+
+fn solved(panels: &PanelMesh, medium: &Medium) -> Maxwell {
+    solve(panels, medium, &SolveControl::default())
+        .unwrap_or_else(|error| panic!("expected a solve, got {error}"))
+}
+
+/// A flat panel of `conductor` with the given corners in micrometres.
+/// The solve reads the vertices and the conductor alone, so the area,
+/// the normal and the centroid are left as placeholders.
+fn hand_panel(conductor: usize, corners: &[[f64; 3]]) -> Panel {
+    Panel {
+        conductor,
+        surface: Surface::Midplane,
+        vertices: corners.iter().map(|c| c.map(m)).collect(),
+        area: 0.0,
+        normal: [0.0, 0.0, 1.0],
+        centroid: [0.0; 3],
+    }
+}
+
+/// A sheet of `conductor` at height `z` cut on the grid of `xs` by `ys`,
+/// shifted by `origin`: what `mesh` makes of a rectangle, but on cuts
+/// that need not be even.
+fn sheet(conductor: usize, xs: &[f64], ys: &[f64], origin: (f64, f64), z: f64) -> Vec<Panel> {
+    let mut panels = Vec::new();
+    for x in xs.windows(2) {
+        for y in ys.windows(2) {
+            let (x0, x1) = (origin.0 + x[0], origin.0 + x[1]);
+            let (y0, y1) = (origin.1 + y[0], origin.1 + y[1]);
+            panels.push(hand_panel(
+                conductor,
+                &[[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+            ));
+        }
+    }
+    panels
+}
+
+fn even(span: f64, cells: usize) -> Vec<f64> {
+    (0..=cells)
+        .map(|i| span * i as f64 / cells as f64)
+        .collect()
+}
+
+/// The cuts of `[0, span]` into `base` equal cells, the outermost cell on
+/// each side then halved `levels` times towards the edge. Each level
+/// refines the one before it.
+fn graded(span: f64, base: usize, levels: u32) -> Vec<f64> {
+    let cell = span / base as f64;
+    let mut cuts = even(span, base);
+    for level in 1..=levels {
+        let x = cell / f64::from(1u32 << level);
+        cuts.extend([x, span - x]);
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts
+}
+
+fn named(conductors: &[&str], panels: Vec<Panel>) -> PanelMesh {
+    PanelMesh {
+        conductors: conductors.iter().map(|&name| name.to_owned()).collect(),
+        panels,
+    }
+}
+
+/// Whether the symmetric part of `matrix` is positive definite: its
+/// Cholesky factorisation finds every pivot above 1e-12 of its diagonal.
+fn positive_definite(matrix: &[Vec<f64>]) -> bool {
+    let n = matrix.len();
+    let mut lower = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let dot: f64 = (0..j).map(|k| lower[i][k] * lower[j][k]).sum();
+            let entry = 0.5 * (matrix[i][j] + matrix[j][i]) - dot;
+            if i == j {
+                if entry.is_nan() || entry <= 1e-12 * matrix[i][i] {
+                    return false;
+                }
+                lower[i][i] = entry.sqrt();
+            } else {
+                lower[i][j] = entry / lower[j][j];
+            }
+        }
+    }
+    true
+}
+
+/// The invariants of a Maxwell matrix of conductors each referred to the
+/// ground or to infinity: reciprocity within `RECIPROCITY_RTOL`,
+/// positive definiteness, no positive off-diagonal entry and no negative
+/// row sum, and each entry the sum of the panel charges it stands for.
+fn check_maxwell(panels: &PanelMesh, maxwell: &Maxwell, what: &str) {
+    let c = &maxwell.matrix;
+    let n = panels.conductors.len();
+    assert_eq!(maxwell.conductors, panels.conductors, "{what}");
+    assert_eq!(c.len(), n, "{what}");
+    let mut largest = 0.0_f64;
+    for i in 0..n {
+        assert_eq!(c[i].len(), n, "{what}");
+        assert!(c[i][i] > 0.0, "{what}: C[{i}][{i}] = {:e}", c[i][i]);
+        largest = largest.max(c[i][i]);
+        for j in 0..i {
+            let scale = (c[i][i] * c[j][j]).sqrt();
+            assert!(
+                (c[i][j] - c[j][i]).abs() <= RECIPROCITY_RTOL * scale,
+                "{what}: C[{i}][{j}] = {:e} against C[{j}][{i}] = {:e}",
+                c[i][j],
+                c[j][i]
+            );
+        }
+    }
+    assert!(positive_definite(c), "{what}: not positive definite");
+    verify::capacitance(c, RECIPROCITY_RTOL * largest)
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    assert_eq!(maxwell.charges.len(), n, "{what}");
+    for (excited, charges) in maxwell.charges.iter().enumerate() {
+        assert_eq!(charges.len(), panels.panels.len(), "{what}");
+        let mut sums = vec![0.0; n];
+        for (panel, charge) in panels.panels.iter().zip(charges) {
+            sums[panel.conductor] += charge;
+        }
+        for (i, sum) in sums.iter().enumerate() {
+            assert!(
+                (sum - c[i][excited]).abs() <= 1e-14 * largest,
+                "{what}: the charges of conductor {i} sum to {sum:e}, not {:e}",
+                c[i][excited]
+            );
+        }
+    }
+}
+
+/// The capacitance between two floating conductors that carry equal and
+/// opposite charges, from their 2 by 2 Maxwell matrix: `Q / (V₁ - V₂)`
+/// with `C v = (Q, -Q)`.
+fn differential(c: &[Vec<f64>]) -> f64 {
+    (c[0][0] * c[1][1] - c[0][1] * c[1][0]) / (c[0][0] + c[1][1] + c[0][1] + c[1][0])
+}
+
+fn relative_error(actual: f64, expected: f64) -> f64 {
+    ((actual - expected) / expected).abs()
+}
+
+/// The function whose mixed derivative `∂⁴/∂x²∂y²` is
+/// `1 / sqrt(x² + y² + z²)`. A term whose factor vanishes is dropped,
+/// its logarithm or arctangent being finite or outgrown there.
+fn fourfold(x: f64, y: f64, z: f64) -> f64 {
+    let r = (x * x + y * y + z * z).sqrt();
+    let mut value = -r * (x * x + y * y - 2.0 * z * z) / 6.0;
+    if (x * x - z * z) * y != 0.0 {
+        value += 0.5 * (x * x - z * z) * y * (y + r).ln();
+    }
+    if (y * y - z * z) * x != 0.0 {
+        value += 0.5 * (y * y - z * z) * x * (x + r).ln();
+    }
+    if x * y * z != 0.0 {
+        value -= x * y * z * (x * y / (z * r)).atan();
+    }
+    value
+}
+
+/// `∫∫ dS dS′ / |r - r′|` over two aligned `a` by `b` rectangles in
+/// parallel planes `z` apart, `z = 0` for a rectangle and itself: the
+/// alternating sum of `fourfold` over the corners.
+fn aligned_rectangles(a: f64, b: f64, z: f64) -> f64 {
+    let mut sum = 0.0;
+    for (x, x_sign) in [(0.0, 2.0), (a, -1.0), (-a, -1.0)] {
+        for (y, y_sign) in [(0.0, 2.0), (b, -1.0), (-b, -1.0)] {
+            sum += x_sign * y_sign * fourfold(x, y, z);
+        }
+    }
+    sum
+}
+
+/// One 3 by 2 µm sheet on M1, a single panel at 0.65 µm.
+fn one_panel() -> PanelMesh {
+    let geometry = layout(
+        stackup(),
+        SurfaceConvention::ThinSheet,
+        vec![shape("M1", "plate", rect(0.0, 0.0, 3.0, 2.0))],
+    );
+    let panels = ok(&geometry, &base_mesh());
+    assert_eq!(panels.panels.len(), 1);
+    panels
+}
+
+#[test]
+fn one_panel_reproduces_the_closed_form_of_its_self_term() {
+    // One panel holds a uniform charge, so its capacitance is
+    // 4π ε A² over the integral of 1/r over the panel and itself.
+    let panels = one_panel();
+    let (a, b) = (3.0, 2.0);
+    let own = aligned_rectangles(a, b, 0.0);
+    // The same integral in its textbook form.
+    let textbook = 2.0
+        * (a * a * b * (b / a).asinh()
+            + a * b * b * (a / b).asinh()
+            + (a.powi(3) + b.powi(3) - a.hypot(b).powi(3)) / 3.0);
+    assert!(relative_error(own, textbook) < 1e-13);
+    for epsilon_r in [1.0, 3.9] {
+        let medium = Medium {
+            epsilon_r,
+            boundary: Boundary::Open,
+        };
+        let maxwell = solved(&panels, &medium);
+        let expected = 4.0 * PI * EPSILON_0 * epsilon_r * m(a * b * a * b / own);
+        let error = relative_error(maxwell.matrix[0][0], expected);
+        eprintln!(
+            "one panel, epsilon_r {epsilon_r}: {:e} F, error {error:e}",
+            maxwell.matrix[0][0]
+        );
+        assert!(error < KERNEL_RTOL, "{error}");
+        check_maxwell(&panels, &maxwell, "one panel");
+    }
+}
+
+#[test]
+fn one_panel_over_a_grounded_plane_reproduces_the_image_kernel() {
+    // The image of the panel is the same rectangle 2h below it with the
+    // opposite charge, so the integral of the kernel is the panel's own
+    // less that of two aligned rectangles 2h apart.
+    let panels = one_panel();
+    let (a, b, z) = (3.0, 2.0, 0.65);
+    let own = aligned_rectangles(a, b, 0.0);
+    for h in [0.001, 0.05, 0.5, 4.0, 300.0] {
+        let image = aligned_rectangles(a, b, 2.0 * h);
+        let maxwell = solved(&panels, &over_ground(3.9, z - h));
+        let expected = 4.0 * PI * EPSILON_0 * 3.9 * m(a * b * a * b / (own - image));
+        let error = relative_error(maxwell.matrix[0][0], expected);
+        let plate = EPSILON_0 * 3.9 * m(a * b / h);
+        eprintln!(
+            "one panel {h} µm over ground: {:e} F, error {error:e}, {:.4} of the plate formula",
+            maxwell.matrix[0][0],
+            maxwell.matrix[0][0] / plate
+        );
+        // The tolerance is on each integral, and the difference of the
+        // two magnifies it: that of the edge integrals while the image
+        // is near, of a tensor rule once it is well apart.
+        let bound = if h < 2.0 {
+            KERNEL_RTOL * own / (own - image)
+        } else {
+            FAR_RTOL * image / (own - image)
+        };
+        assert!(error < bound, "{h} {error} {bound}");
+        check_maxwell(&panels, &maxwell, "one panel over ground");
+    }
+    // Close to the plane the uniform charge and its image are a parallel
+    // plate capacitor, ε A / h and the little its edges add.
+    let close = solved(&panels, &over_ground(1.0, z - 0.001)).matrix[0][0];
+    let plate = EPSILON_0 * m(a * b / 0.001);
+    assert!(close > plate && close < 1.01 * plate, "{close:e} {plate:e}");
+    // Far from it the image is a point charge 2h away, which lowers the
+    // potential of the panel by q / (4π ε 2h).
+    let far = solved(&panels, &over_ground(1.0, z - 300.0)).matrix[0][0];
+    let free = solved(&panels, &OPEN).matrix[0][0];
+    let expected = 1.0 / (1.0 / free - 1.0 / (8.0 * PI * EPSILON_0 * m(300.0)));
+    assert!(far > free && relative_error(far, expected) < 1e-6);
+}
+
+/// A unit square plate or a unit cube of side `a` µm, `n` panels an edge.
+fn unit_body(surface: SurfaceConvention, a: f64, n: usize) -> PanelMesh {
+    let geometry = layout(
+        stackup(),
+        surface,
+        vec![shape("M1", "body", rect(0.0, 0.0, a, a))],
+    );
+    ok(&geometry, &cells(a / n as f64))
+}
+
+#[test]
+fn the_square_plate_and_the_cube_converge_from_below() {
+    // The charge of a Galerkin solve minimises the energy over panelwise
+    // constant densities, so a capacitance can only rise as the panels
+    // are cut, and stays below the true one.
+    let unit = |a: f64| 4.0 * PI * EPSILON_0 * m(a);
+    let mut square = Vec::new();
+    for n in [1, 2, 4, 8, 16] {
+        let panels = unit_body(SurfaceConvention::ThinSheet, 2.0, n);
+        assert_eq!(panels.panels.len(), n * n);
+        let maxwell = solved(&panels, &OPEN);
+        check_maxwell(&panels, &maxwell, "square plate");
+        if n == 8 {
+            // The charge crowds to the edges and most to the corners.
+            let charge = |i: usize, j: usize| maxwell.charges[0][i * n + j];
+            assert!(charge(0, 0) > charge(0, 3) && charge(0, 3) > charge(3, 3));
+            assert!(charge(3, 3) > 0.0);
+        }
+        square.push(maxwell.matrix[0][0] / unit(2.0));
+    }
+    eprintln!("square plate over 4 pi eps a: {square:.7?}, Read {READ_SQUARE}");
+    // Four panels are alike by symmetry, so two an edge add nothing.
+    assert!(relative_error(square[1], square[0]) < KERNEL_RTOL);
+    assert!(square.windows(2).skip(1).all(|pair| pair[1] > pair[0]));
+    assert!(square.iter().all(|&c| c < READ_SQUARE));
+    assert!(relative_error(square[4], READ_SQUARE) < 0.015);
+
+    // The 0.3 µm thickness of M1 makes a 0.3 µm square a cube.
+    let mut cube = Vec::new();
+    for n in [1, 2, 4, 6] {
+        let panels = unit_body(SurfaceConvention::FiniteThickness, 0.3, n);
+        assert_eq!(panels.panels.len(), 6 * n * n);
+        let maxwell = solved(&panels, &OPEN);
+        check_maxwell(&panels, &maxwell, "cube");
+        cube.push(maxwell.matrix[0][0] / unit(0.3));
+    }
+    eprintln!("cube over 4 pi eps a: {cube:.7?}, Read {READ_CUBE}");
+    // The six faces, and the 24 quarter faces, are alike by symmetry:
+    // equal but for the rules of the panels that meet at an edge.
+    assert!(relative_error(cube[1], cube[0]) < PLACEMENT_RTOL);
+    assert!(cube.windows(2).skip(1).all(|pair| pair[1] > pair[0]));
+    assert!(cube.iter().all(|&c| c < READ_CUBE));
+    assert!(relative_error(cube[3], READ_CUBE) < 0.005);
+}
+
+/// Three conductors over three layers, one of them drawn on two. M2
+/// and M3 touch in height, so their shapes keep apart in the drawing;
+/// both lie over the M1 shape.
+fn three_conductors(surface: SurfaceConvention, order: [usize; 4]) -> PanelMesh {
+    let shapes = [
+        shape("M1", "a", rect(0.0, 0.0, 4.0, 3.0)),
+        shape("M2", "b", rect(1.0, -1.0, 4.0, 4.0)),
+        shape("M3", "c", rect(-2.0, 0.0, 0.5, 3.0)),
+        shape("M3", "a", rect(4.5, 0.0, 6.5, 2.0)),
+    ];
+    let geometry = layout(
+        stackup(),
+        surface,
+        order.iter().map(|&i| shapes[i].clone()).collect(),
+    );
+    ok(&geometry, &cells(1.0))
+}
+
+#[test]
+fn maxwell_matrices_are_reciprocal_and_positive_definite() {
+    for surface in CONVENTIONS {
+        let panels = three_conductors(surface, [0, 1, 2, 3]);
+        assert_eq!(panels.conductors, ["a", "b", "c"]);
+        let open = solved(&panels, &OPEN);
+        let grounded = solved(&panels, &over_ground(1.0, 0.0));
+        for (what, maxwell) in [("open", &open), ("grounded", &grounded)] {
+            let attofarads: Vec<Vec<f64>> = maxwell
+                .matrix
+                .iter()
+                .map(|row| row.iter().map(|c| c * 1e18).collect())
+                .collect();
+            eprintln!("{surface:?}, {what}, aF: {attofarads:.3?}");
+            check_maxwell(&panels, maxwell, what);
+            for (i, row) in maxwell.matrix.iter().enumerate() {
+                // The conductors are neighbours, so every coupling is
+                // strict, and every conductor sees the reference.
+                let ground: f64 = row.iter().sum();
+                assert!(ground > 0.0, "{what}: row {i} sums to {ground:e}");
+                for (j, &coupling) in row[..i].iter().enumerate() {
+                    assert!(coupling < 0.0, "{what}: ({i}, {j})");
+                }
+            }
+        }
+        // A grounded plane below takes field lines from every conductor:
+        // each holds more charge at one volt, and more of it goes to the
+        // reference.
+        for i in 0..3 {
+            assert!(grounded.matrix[i][i] > open.matrix[i][i]);
+            let ground = |maxwell: &Maxwell| maxwell.matrix[i].iter().sum::<f64>();
+            assert!(ground(&grounded) > ground(&open));
+        }
+    }
+}
+
+#[test]
+fn the_matrix_follows_the_declared_order_of_the_conductors() {
+    for surface in CONVENTIONS {
+        let first = three_conductors(surface, [0, 1, 2, 3]);
+        let second = three_conductors(surface, [2, 1, 3, 0]);
+        assert_eq!(second.conductors, ["c", "b", "a"]);
+        for medium in [OPEN, over_ground(3.9, 0.2)] {
+            let (c, d) = (solved(&first, &medium), solved(&second, &medium));
+            for (i, name_i) in c.conductors.iter().enumerate() {
+                for (j, name_j) in c.conductors.iter().enumerate() {
+                    let at = |name: &String| d.conductors.iter().position(|n| n == name).unwrap();
+                    let (expected, actual) = (c.matrix[i][j], d.matrix[at(name_i)][at(name_j)]);
+                    let scale = (c.matrix[i][i] * c.matrix[j][j]).sqrt();
+                    assert!(
+                        (actual - expected).abs() <= KERNEL_RTOL * scale,
+                        "{name_i}, {name_j}: {actual:e} against {expected:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn capacitance_scales_with_permittivity_and_size_and_ignores_placement() {
+    let panels = three_conductors(SurfaceConvention::FiniteThickness, [0, 1, 2, 3]);
+    let base = solved(&panels, &OPEN);
+    let close = |actual: &Maxwell, factor: f64, rtol: f64, what: &str| {
+        for i in 0..3 {
+            for j in 0..3 {
+                let scale = factor * (base.matrix[i][i] * base.matrix[j][j]).sqrt();
+                assert!(
+                    (actual.matrix[i][j] - factor * base.matrix[i][j]).abs() <= rtol * scale,
+                    "{what} ({i}, {j}): {:e} against {:e}",
+                    actual.matrix[i][j],
+                    factor * base.matrix[i][j]
+                );
+            }
+        }
+    };
+    // C is linear in the permittivity and in the size of the drawing.
+    let medium = Medium {
+        epsilon_r: 3.9,
+        boundary: Boundary::Open,
+    };
+    close(&solved(&panels, &medium), 3.9, 1e-13, "permittivity");
+    let moved = |map: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        let mut copy = panels.clone();
+        for panel in &mut copy.panels {
+            for vertex in &mut panel.vertices {
+                *vertex = map(*vertex);
+            }
+        }
+        copy
+    };
+    let doubled = moved(&|v| v.map(|c| 2.0 * c));
+    close(&solved(&doubled, &OPEN), 2.0, 1e-13, "size");
+    // A rotation about a skew axis and a shift leave it as it was: no
+    // panel is level or upright any more.
+    let (axis, angle) = ([0.6, 0.0, 0.8], 0.7_f64);
+    let turned = moved(&|v| {
+        let along: f64 = (0..3).map(|i| axis[i] * v[i]).sum();
+        let cross = [
+            axis[1] * v[2] - axis[2] * v[1],
+            axis[2] * v[0] - axis[0] * v[2],
+            axis[0] * v[1] - axis[1] * v[0],
+        ];
+        let shift = [3e-6, -7e-6, 11e-6];
+        std::array::from_fn(|i| {
+            v[i] * angle.cos()
+                + cross[i] * angle.sin()
+                + axis[i] * along * (1.0 - angle.cos())
+                + shift[i]
+        })
+    });
+    close(&solved(&turned, &OPEN), 1.0, PLACEMENT_RTOL, "placement");
+}
+
+#[test]
+fn a_grounded_plane_acts_as_the_mirror_image_of_the_conductor() {
+    // M1 and M2 sheets lie 0.325 µm either side of a plane at 0.975 µm.
+    // A plate on M2 at V over the grounded plane holds the charge it
+    // holds, free, at V against its mirror image on M1 at -V.
+    for edge in [f64::INFINITY, 2.0, 1.0] {
+        let plate = |layer: &str, name: &str| shape(layer, name, rect(0.0, 0.0, 6.0, 4.0));
+        let pair = ok(
+            &layout(
+                stackup(),
+                SurfaceConvention::ThinSheet,
+                vec![plate("M2", "plate"), plate("M1", "image")],
+            ),
+            &cells(edge),
+        );
+        let alone = ok(
+            &layout(
+                stackup(),
+                SurfaceConvention::ThinSheet,
+                vec![plate("M2", "plate")],
+            ),
+            &cells(edge),
+        );
+        let free = solved(&pair, &OPEN).matrix;
+        let grounded = solved(&alone, &over_ground(1.0, 0.975)).matrix[0][0];
+        let error = relative_error(grounded, free[0][0] - free[0][1]);
+        eprintln!("image, edge {edge} µm: {grounded:e} F, error {error:e}");
+        assert!(error < KERNEL_RTOL, "{edge} {error}");
+    }
+}
+
+#[test]
+fn distant_conductors_couple_as_point_charges() {
+    // Two 2 µm square sheets 80 µm apart. Each sees the other as a point
+    // charge: potential coefficients 1 / C₀ on the diagonal, C₀ that of
+    // one sheet alone, and 1 / (4π ε D) off it, less terms of the order
+    // (a / D)³. The inverse of that 2 by 2 matrix is the Maxwell matrix.
+    let (a, distance) = (2.0, 80.0);
+    let square = |x: f64, name: &str| shape("M1", name, rect(x, 0.0, x + a, a));
+    let mesh_of = |shapes: Vec<Shape>| {
+        ok(
+            &layout(stackup(), SurfaceConvention::ThinSheet, shapes),
+            &cells(0.5),
+        )
+    };
+    let alone = solved(&mesh_of(vec![square(0.0, "a")]), &OPEN).matrix[0][0];
+    let both = mesh_of(vec![square(0.0, "a"), square(distance, "b")]);
+    let maxwell = solved(&both, &OPEN);
+    check_maxwell(&both, &maxwell, "distant sheets");
+    let (own, mutual) = (1.0 / alone, 1.0 / (4.0 * PI * EPSILON_0 * m(distance)));
+    let determinant = own * own - mutual * mutual;
+    let coupling = -maxwell.matrix[0][1];
+    let ground: f64 = maxwell.matrix[0].iter().sum();
+    eprintln!(
+        "distant sheets: coupling {coupling:e} F, error {:e}; ground {ground:e} F, error {:e}",
+        relative_error(coupling, mutual / determinant),
+        relative_error(ground, (own - mutual) / determinant)
+    );
+    assert!(relative_error(coupling, mutual / determinant) < 1e-3);
+    assert!(relative_error(ground, (own - mutual) / determinant) < 1e-4);
+    assert!(relative_error(maxwell.matrix[0][0], own / determinant) < 1e-4);
+}
+
+/// A stackup of two thin layers whose mid-heights lie `gap_um` apart.
+fn plate_stackup(gap_um: f64) -> Stackup {
+    let thickness = gap_um / 5.0;
+    let layer = |name: &str, number: u32, z_bottom: f64| {
+        format!(
+            "[[conductors]]\nname = \"{name}\"\ngds_layer = {number}\ngds_datatype = 0\n\
+             z_bottom_um = {z_bottom}\nthickness_um = {thickness}\n\
+             sheet_resistance_ohm_per_sq = 0.1\netch_bias_um = 0.0\n\n"
+        )
+    };
+    let toml = format!(
+        "dielectrics = []\nvias = []\n\n{}{}",
+        layer("LOW", 1, 0.0),
+        layer("HIGH", 2, gap_um)
+    );
+    Stackup::from_toml(&toml).unwrap()
+}
+
+#[test]
+fn parallel_plates_meet_the_palmer_reference_under_edge_refinement() {
+    // The `parallel-plates` case of `pex::benchmarks`: two aligned thin
+    // 12 by 30 µm plates 0.25 µm apart in a uniform dielectric of 3.9,
+    // floating with equal and opposite charges, no shield near.
+    let cases = suite().unwrap();
+    let case = cases.iter().find(|c| c.id == "parallel-plates").unwrap();
+    let Inputs::Plates {
+        width_um,
+        length_um,
+        gap_um,
+        epsilon_r,
+    } = case.inputs
+    else {
+        panic!("the parallel-plates case holds plates");
+    };
+    let reference = |quantity: &str| {
+        let found = case.expected.iter().find(|r| r.quantity == quantity);
+        found.unwrap_or_else(|| panic!("no {quantity} reference"))
+    };
+    let (area, finite) = (
+        reference("area_capacitance"),
+        reference("finite_capacitance"),
+    );
+    assert_eq!((area.unit.as_str(), finite.unit.as_str()), ("fF", "fF"));
+    let medium = Medium {
+        epsilon_r,
+        boundary: Boundary::Open,
+    };
+    let femtofarads = |panels: &PanelMesh, what: &str| {
+        let maxwell = solved(panels, &medium);
+        check_maxwell(panels, &maxwell, what);
+        differential(&maxwell.matrix) * 1e15
+    };
+
+    // Even cells from the mesher: 6, 3 and 1.5 µm.
+    let stackup = plate_stackup(gap_um);
+    let outline = || rect(0.0, 0.0, width_um, length_um);
+    let geometry = layout(
+        &stackup,
+        SurfaceConvention::ThinSheet,
+        vec![
+            shape("LOW", "low", outline()),
+            shape("HIGH", "high", outline()),
+        ],
+    );
+    let even_cells: Vec<f64> = [6.0, 3.0, 1.5]
+        .iter()
+        .map(|&edge| femtofarads(&ok(&geometry, &cells(edge)), "even plates"))
+        .collect();
+
+    // The 6 µm cells again, those along the edges halved 0, 2, 4 and 6
+    // times towards the edge, down to 0.09 µm against the 0.25 µm gap.
+    let mut edge_cells = Vec::new();
+    for levels in [0, 2, 4, 6] {
+        let xs = graded(width_um, 2, levels);
+        let ys = graded(length_um, 5, levels);
+        let mut panels = sheet(0, &xs, &ys, (0.0, 0.0), 0.0);
+        panels.extend(sheet(1, &xs, &ys, (0.0, 0.0), gap_um));
+        let panels = named(&["low", "high"], panels);
+        edge_cells.push((panels.panels.len(), femtofarads(&panels, "graded plates")));
+    }
+    eprintln!(
+        "parallel plates, fF: area {}, Palmer {}; even cells of 6, 3, 1.5 µm {even_cells:.4?}; \
+         edge cells halved 0, 2, 4, 6 times (panels, fF) {edge_cells:.4?}",
+        area.value, finite.value
+    );
+
+    // The hand-cut sheets at no refinement are the mesher's.
+    assert!(relative_error(edge_cells[0].1, even_cells[0]) < KERNEL_RTOL);
+    // Every mesh refines the one before it, so the capacitance rises. It
+    // already holds more than the uniform field between the plates, and
+    // never more than the reference allows.
+    assert!(even_cells.windows(2).all(|pair| pair[1] > pair[0]));
+    assert!(edge_cells.windows(2).all(|pair| pair[1].1 > pair[0].1));
+    for &value in even_cells.iter().chain(edge_cells.iter().map(|(_, c)| c)) {
+        assert!(value > area.value, "{value}");
+        assert!(value < finite.value, "{value}");
+    }
+    // Even cells miss the charge that crowds within a gap of the edges:
+    // 1.43% under the reference at 1.5 µm. Cells graded to the edge are
+    // inside its 1% band.
+    assert!(relative_error(even_cells[2], finite.value) < 0.015);
+    let last = edge_cells[3].1;
+    let measured = finite.compare(&case.id, last).unwrap();
+    assert!(measured.passed, "{measured:?}");
+    assert!(relative_error(last, finite.value) < 0.008);
+}
+
+#[test]
+fn coupled_strips_meet_the_homogeneous_limit_of_the_reference() {
+    // The `coupled-strips` case of `pex::benchmarks` with its substrate
+    // set to the air above it: two thin strips 500 µm wide and 250 µm
+    // apart, 500 µm over a grounded plane, in a uniform ε_r = 1. The
+    // case's model then gives the capacitances of the homogeneous line,
+    // and its references lend their bands, 1% and 3%.
+    let mut cases = suite().unwrap();
+    let case = cases.iter_mut().find(|c| c.id == "coupled-strips").unwrap();
+    let Inputs::CoupledStrips {
+        width_and_height_um: width,
+        gap_um: gap,
+        ref mut epsilon_r,
+    } = case.inputs
+    else {
+        panic!("the coupled-strips case holds strips");
+    };
+    *epsilon_r = 1.0;
+    let model = case.evaluate().unwrap();
+    for reference in &mut case.expected {
+        let row = model.iter().find(|row| row.quantity == reference.quantity);
+        let row = row.unwrap_or_else(|| panic!("no model {}", reference.quantity));
+        assert_eq!(row.unit, "pF/m");
+        reference.value = row.actual;
+    }
+    let reference = |quantity: &str| {
+        let found = case.expected.iter().find(|r| r.quantity == quantity);
+        found.unwrap_or_else(|| panic!("no {quantity} reference"))
+    };
+    let (own, mutual) = (reference("self_per_length"), reference("mutual_per_length"));
+
+    // The strips are 8 and 16 widths long. Their ends are meshed alike,
+    // so the difference of the two matrices is that of 8 widths of the
+    // uniform line, free of the end effect: divide by its length.
+    let per_length = |strips: &dyn Fn(f64) -> PanelMesh, sheet_z: f64, what: &str| {
+        let medium = over_ground(1.0, sheet_z - width);
+        let matrices: Vec<Vec<Vec<f64>>> = [8.0, 16.0]
+            .iter()
+            .map(|&widths| {
+                let panels = strips(widths * width);
+                let maxwell = solved(&panels, &medium);
+                check_maxwell(&panels, &maxwell, what);
+                maxwell.matrix
+            })
+            .collect();
+        let entry =
+            |i: usize, j: usize| (matrices[1][i][j] - matrices[0][i][j]) / m(8.0 * width) * 1e12;
+        // Self, the coupling and the ground branch, in pF/m.
+        (entry(0, 0), -entry(0, 1), entry(0, 0) + entry(0, 1))
+    };
+
+    // Cells one width long; across, two cells with those at the edges
+    // halved 0 to 4 times towards the edge, down to 16 µm.
+    let mut rows = Vec::new();
+    for levels in 0..=4 {
+        let strips = |length: f64| {
+            let xs = graded(width, 2, levels);
+            let ys = even(length, (length / width).round() as usize);
+            let mut panels = sheet(0, &xs, &ys, (0.0, 0.0), 0.0);
+            panels.extend(sheet(1, &xs, &ys, (width + gap, 0.0), 0.0));
+            named(&["left", "right"], panels)
+        };
+        rows.push(per_length(&strips, 0.0, "graded strips"));
+    }
+    eprintln!(
+        "coupled strips, pF/m: model self {:.4}, mutual {:.4}; edge cells halved 0 to 4 times \
+         (self, mutual, ground) {rows:.4?}",
+        own.value, mutual.value
+    );
+    // Each refinement brings self and coupling closer to the model.
+    let errors = |pick: &dyn Fn(&(f64, f64, f64)) -> f64, value: f64| -> Vec<f64> {
+        rows.iter()
+            .map(|row| relative_error(pick(row), value))
+            .collect()
+    };
+    let own_errors = errors(&|row| row.0, own.value);
+    let mutual_errors = errors(&|row| row.1, mutual.value);
+    assert!(own_errors.windows(2).all(|pair| pair[1] < pair[0]));
+    assert!(mutual_errors.windows(2).all(|pair| pair[1] < pair[0]));
+    // The last is inside the bands of the case, and the ground branch,
+    // the row sum C₁₁ + C₁₂, within 1% of the model's.
+    let (self_last, mutual_last, ground_last) = rows[4];
+    for (reference, value) in [(own, self_last), (mutual, mutual_last)] {
+        let measured = reference.compare(&case.id, value).unwrap();
+        assert!(measured.passed, "{measured:?}");
+    }
+    assert!(own_errors[4] < 0.005 && mutual_errors[4] < 0.02);
+    assert!(relative_error(ground_last, own.value - mutual.value) < 0.01);
+
+    // The mesher's own even cells, half a width square, give what the
+    // hand-cut cells of the same width give.
+    let meshed = |length: f64| {
+        let strip = |y: f64, name: &str| shape("M1", name, rect(0.0, y, length, y + width));
+        let geometry = layout(
+            stackup(),
+            SurfaceConvention::ThinSheet,
+            vec![strip(0.0, "left"), strip(width + gap, "right")],
+        );
+        ok(&geometry, &cells(width / 2.0))
+    };
+    // The M1 sheet lies at 0.65 µm.
+    let from_mesher = per_length(&meshed, 0.65, "meshed strips");
+    eprintln!("coupled strips from the mesher, pF/m: {from_mesher:.4?}");
+    assert!(relative_error(from_mesher.0, rows[0].0) < 1e-3);
+    assert!(relative_error(from_mesher.1, rows[0].1) < 1e-3);
+}
+
+/// Two 2 by 2 µm sheets of four panels each, one over the other.
+fn small_mesh() -> PanelMesh {
+    let geometry = layout(
+        stackup(),
+        SurfaceConvention::ThinSheet,
+        vec![
+            shape("M1", "low", rect(0.0, 0.0, 2.0, 2.0)),
+            shape("M2", "high", rect(0.0, 0.0, 2.0, 2.0)),
+        ],
+    );
+    ok(&geometry, &cells(1.0))
+}
+
+fn refused_solve(panels: &PanelMesh, medium: &Medium, control: &SolveControl) -> SolveError {
+    solve(panels, medium, control).expect_err("expected the solve to be refused")
+}
+
+#[test]
+fn invalid_media_and_settings_are_refused() {
+    let panels = small_mesh();
+    let control = SolveControl::default();
+    for epsilon_r in [0.0, -3.9, f64::INFINITY, f64::NAN] {
+        let medium = Medium {
+            epsilon_r,
+            boundary: Boundary::Open,
+        };
+        let error = refused_solve(&panels, &medium, &control);
+        assert!(
+            matches!(error, SolveError::InvalidPermittivity(e) if e.to_bits() == epsilon_r.to_bits()),
+            "{error}"
+        );
+    }
+    for z_um in [f64::NAN, f64::NEG_INFINITY] {
+        let error = refused_solve(&panels, &over_ground(1.0, z_um), &control);
+        assert!(
+            matches!(error, SolveError::InvalidGroundPlane(_)),
+            "{error}"
+        );
+    }
+    for bad in [0.0, -1e-9, f64::INFINITY, f64::NAN] {
+        for control in [
+            SolveControl {
+                integral_tolerance: bad,
+                ..control
+            },
+            SolveControl {
+                potential_tolerance: bad,
+                ..control
+            },
+        ] {
+            assert_eq!(
+                refused_solve(&panels, &OPEN, &control),
+                SolveError::InvalidControl
+            );
+        }
+    }
+    // The M1 sheet lies at 0.65 µm: a plane there touches it, a plane
+    // between the sheets leaves it below.
+    for z_um in [0.65, 1.0] {
+        let error = refused_solve(&panels, &over_ground(1.0, z_um), &control);
+        assert_eq!(error, SolveError::PanelNotAboveGround { panel: 0 });
+    }
+    assert_eq!(
+        refused_solve(&panels, &over_ground(1.0, 1.3), &control),
+        SolveError::PanelNotAboveGround { panel: 0 }
+    );
+    solved(&panels, &over_ground(1.0, 0.649));
+    assert!(!SolveError::InvalidControl.to_string().is_empty());
+}
+
+#[test]
+fn invalid_meshes_are_refused() {
+    let control = SolveControl::default();
+    let refused = |panels: &PanelMesh| refused_solve(panels, &OPEN, &control);
+
+    // A panel of a conductor that is not declared, and a conductor that
+    // is declared without a panel.
+    let mut panels = small_mesh();
+    panels.panels[5].conductor = 2;
+    assert_eq!(
+        refused(&panels),
+        SolveError::UnknownConductor {
+            panel: 5,
+            conductor: 2
+        }
+    );
+    let mut panels = small_mesh();
+    panels.conductors.push("spare".to_owned());
+    assert_eq!(
+        refused(&panels),
+        SolveError::EmptyConductor { conductor: 2 }
+    );
+    let none = named(&["a"], Vec::new());
+    assert_eq!(refused(&none), SolveError::EmptyConductor { conductor: 0 });
+
+    // Panels that are not flat convex triangles or quadrilaterals.
+    let square = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let malformed: [(&str, Vec<[f64; 3]>); 8] = [
+        ("two vertices", square[..2].to_vec()),
+        (
+            "five vertices",
+            vec![square[0], square[1], [1.5, 0.5, 0.0], square[2], square[3]],
+        ),
+        (
+            "a coordinate that is not finite",
+            vec![square[0], square[1], [1.0, f64::NAN, 0.0], square[3]],
+        ),
+        (
+            "no area",
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        ),
+        (
+            "a repeated vertex",
+            vec![square[0], square[1], square[1], square[3]],
+        ),
+        (
+            "a vertex out of the plane",
+            vec![square[0], square[1], [1.0, 1.0, 0.01], square[3]],
+        ),
+        (
+            "a corner that turns back",
+            vec![square[0], square[1], [0.2, 0.2, 0.0], square[3]],
+        ),
+        (
+            "edges that cross",
+            vec![square[0], square[1], square[3], square[2]],
+        ),
+    ];
+    for (what, corners) in malformed {
+        let panels = named(
+            &["a"],
+            vec![hand_panel(0, &square), hand_panel(0, &corners)],
+        );
+        assert_eq!(
+            refused(&panels),
+            SolveError::InvalidPanel { panel: 1 },
+            "{what}"
+        );
+    }
+
+    // One panel more than a dense solve takes, refused before any work.
+    let many = named(&["a"], vec![hand_panel(0, &square); 8193]);
+    assert_eq!(
+        refused(&many),
+        SolveError::TooManyPanels {
+            panels: 8193,
+            limit: 8192
+        }
+    );
+}
+
+#[test]
+fn integrals_and_excitations_that_do_not_converge_are_refused() {
+    let panels = small_mesh();
+    // No halving reaches a tolerance below the rounding of the rule.
+    let control = SolveControl {
+        integral_tolerance: f64::MIN_POSITIVE,
+        max_bisections: 3,
+        ..SolveControl::default()
+    };
+    assert_eq!(
+        refused_solve(&panels, &OPEN, &control),
+        SolveError::IntegralNotConverged {
+            first: 0,
+            second: 0
+        }
+    );
+    // Nor does a substitution leave no residual at all.
+    for max_refinements in [0, 2] {
+        let control = SolveControl {
+            potential_tolerance: f64::MIN_POSITIVE,
+            max_refinements,
+            ..SolveControl::default()
+        };
+        let error = refused_solve(&panels, &OPEN, &control);
+        assert!(
+            matches!(
+                error,
+                SolveError::NotConverged { conductor: 0, residual } if residual > 0.0 && residual < 1e-12
+            ),
+            "{error}"
+        );
+    }
+    // The default settings solve the same mesh.
+    check_maxwell(&panels, &solved(&panels, &OPEN), "small mesh");
+}
+
+#[test]
+fn coincident_panels_are_a_singular_solve() {
+    // Two conductors drawn as one and the same panel cannot hold
+    // different potentials.
+    let square = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let panels = named(
+        &["a", "b"],
+        vec![hand_panel(0, &square), hand_panel(1, &square)],
+    );
+    assert_eq!(
+        refused_solve(&panels, &OPEN, &SolveControl::default()),
+        SolveError::Singular { panel: 1 }
+    );
+    // One and the same conductor drawn twice is no better.
+    let panels = named(&["a"], vec![hand_panel(0, &square), hand_panel(0, &square)]);
+    assert_eq!(
+        refused_solve(&panels, &over_ground(1.0, -1.0), &SolveControl::default()),
+        SolveError::Singular { panel: 1 }
+    );
+}
+
+#[test]
+fn an_empty_mesh_solves_to_an_empty_matrix() {
+    let geometry = layout(stackup(), SurfaceConvention::ThinSheet, Vec::new());
+    let panels = ok(&geometry, &base_mesh());
+    let maxwell = solved(&panels, &OPEN);
+    assert!(maxwell.conductors.is_empty());
+    assert!(maxwell.matrix.is_empty());
+    assert!(maxwell.charges.is_empty());
+}
+
+#[test]
+fn repeated_solves_are_identical() {
+    let panels = three_conductors(SurfaceConvention::FiniteThickness, [0, 1, 2, 3]);
+    let medium = over_ground(3.9, 0.0);
+    assert_eq!(solved(&panels, &medium), solved(&panels, &medium));
 }

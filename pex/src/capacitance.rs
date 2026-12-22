@@ -1,5 +1,5 @@
-//! Surface panels of multilayer conductors: the geometry input of the
-//! capacitance solver.
+//! Surface panels of multilayer conductors, and the Maxwell capacitance
+//! matrix of the conductors in a homogeneous dielectric.
 //!
 //! # Input
 //!
@@ -11,16 +11,20 @@
 //! the ID of its electrical conductor. Shapes that share an ID are one
 //! equipotential whatever layer they lie on. [`mesh`] cuts every shape
 //! into panels and returns them in a deterministic order, each with its
-//! conductor. It validates geometry alone; no field is solved here.
+//! conductor. It validates geometry alone and solves no field. [`solve`]
+//! takes the panels and a [`Medium`] and returns the capacitance matrix,
+//! as the sections from the field solve on describe.
 //!
 //! # Units
 //!
 //! Coordinates are integers in database units and `dbu_um` is the length
 //! of one unit in micrometres, 0.001 for a 1 nm database unit. Heights
-//! come from the stackup, also in micrometres. Panels are returned in SI:
+//! come from the stackup, also in micrometres, and so does the height of
+//! a ground plane. Panels are returned in SI:
 //! a vertex is `x · dbu_um · 1e-6` metres and an area `A · dbu_um² ·
 //! 1e-12` square metres, so a 10 000 by 5 000 unit rectangle at `dbu_um`
 //! 0.001 covers 50 µm² = 5e-11 m² whatever unit it was drawn in.
+//! Capacitances are in farads and panel charges in coulombs per volt.
 //!
 //! # Surface convention
 //!
@@ -103,10 +107,218 @@
 //! vanishes in `f64` is an [`Error::GeometryOverflow`], never a rounded
 //! or zero-area panel.
 //!
+//! # Field solve
+//!
+//! [`solve`] places the conductors in one uniform dielectric of relative
+//! permittivity `epsilon_r` and returns their Maxwell capacitance matrix.
+//! The fields are static. Each conductor is an equipotential and carries
+//! its charge on its surface, with a density `σ` taken constant on each
+//! panel. The potential of that charge is
+//!
+//! ```text
+//!   φ(r) = ∫ G(r, r′) σ(r′) dS′,     G(r, r′) = 1 / (4π ε₀ ε_r |r − r′|),   (1)
+//! ```
+//!
+//! Coulomb's law with the potential zero at infinity, which is
+//! [`Boundary::Open`]. [`Boundary::GroundPlane`] puts a grounded
+//! conducting plane at height `z₀` below every panel, with the dielectric
+//! filling the half space above it. By the method of images (J. D.
+//! Jackson, *Classical Electrodynamics*, 3rd ed., Wiley 1999, section
+//! 2.1) the plane acts on that half space as the opposite charge at the
+//! mirror point `r̄′` does:
+//!
+//! ```text
+//!   G(r, r′) = (1 / |r − r′| − 1 / |r − r̄′|) / (4π ε₀ ε_r),
+//!   r̄′ = (x′, y′, 2 z₀ − z′),                                             (2)
+//! ```
+//!
+//! which is zero for `r` on the plane. The potential of a conductor is
+//! imposed on each of its panels in the mean, the Galerkin form of the
+//! method of moments (R. F. Harrington, *Field Computation by Moment
+//! Methods*, Macmillan 1968). With `q_j` the charge of panel `j`, `A_j`
+//! its area and `V_i` the potential of the conductor of panel `i`,
+//!
+//! ```text
+//!   Σ_j P_ij q_j = V_i,     P_ij = (1 / (A_i A_j)) ∫_i ∫_j G(r, r′) dS′ dS.  (3)
+//! ```
+//!
+//! `P` is symmetric because `G` is, and positive definite because
+//! `qᵀ P q / 2` is the energy of the charges `q`. Each conductor in turn
+//! is held at 1 V with every other at 0 V, (3) is solved for the panel
+//! charges, and their sums over the panels of each conductor are one
+//! column of the matrix (Jackson, section 1.11, for the coefficients of
+//! capacitance): `C[i][j]` is the charge on conductor `i` per volt on
+//! conductor `j`, rows and columns in the order of
+//! [`PanelMesh::conductors`]. With `S` the matrix that is one where panel
+//! `p` belongs to conductor `i`, `C = Sᵀ P⁻¹ S`, so `C` is reciprocal and
+//! positive definite as `P` is. The capacitance between conductors `i`
+//! and `j` is `−C[i][j]`, and the sum of row `i` is the capacitance of
+//! conductor `i` to the ground plane, or to infinity when there is none.
+//!
+//! The true charge stores the least energy of all charges that put the
+//! same total on each conductor (Thomson's theorem), and (3) finds the
+//! least among densities constant on each panel. So, as far as the
+//! integrals of the next section are exact, `vᵀ C v` is never above its
+//! true value for any potentials `v`, and never falls when panels are
+//! cut further: a diagonal entry, and the capacitance between two
+//! conductors alike that carry opposite charges, rise to their limit
+//! from below.
+//!
+//! The assumptions are those of (1) to (3): one dielectric constant
+//! everywhere, no free charge but on the conductors, a ground plane that
+//! is flat and unbounded, and conductors that are their panels. Under
+//! [`SurfaceConvention::ThinSheet`] a conductor is a sheet without
+//! thickness that carries the charge of both its faces.
+//!
+//! # Kernel integrals
+//!
+//! Every entry of (3) is the integral of `1 / |r − r′|` over two flat
+//! convex panels; with a ground plane, less the same integral over the
+//! first panel and the mirror image of the second. It is finite for a
+//! panel and itself, and is taken in one of three ways, two of which
+//! rest on the potential of a single panel.
+//!
+//! *The potential of a panel.* The integral over one panel has a closed
+//! form. Let the point `r` lie at distance `d` from the plane of the
+//! panel. For an edge of the panel, taken counter-clockwise, let `l⁻` and
+//! `l⁺` be the signed distances along the edge from the foot of the
+//! perpendicular dropped on its line from the projection of `r`, to its
+//! start and to its end; let `p` be the distance of that projection from
+//! the line, positive on the inner side; and let `R₀² = p² + d²` and
+//! `R^± = √(R₀² + (l^±)²)`. Then, summed over the edges,
+//!
+//! ```text
+//!   ∫ dS′ / |r − r′| = Σ [ p ln((R⁺ + l⁺) / (R⁻ + l⁻))
+//!       − d (atan(p l⁺ / (R₀² + d R⁺)) − atan(p l⁻ / (R₀² + d R⁻))) ]      (4)
+//! ```
+//!
+//! (D. R. Wilton, S. M. Rao, A. W. Glisson, D. H. Schaubert, O. M.
+//! Al-Bundak and C. M. Butler, *Potential integrals for uniform and
+//! linear source distributions on polygonal and polyhedral domains*,
+//! IEEE Trans. Antennas Propag. 32(3) (1984) 276-281, the uniform source
+//! on a planar polygon). The logarithm is evaluated in whichever of its
+//! equal forms adds magnitudes, and an edge on whose line the projection
+//! lies contributes nothing.
+//!
+//! *Panels apart.* Two panels are near when their centroids are no
+//! further apart than 1.3 times the sum of their radii, the radius of a
+//! panel being the largest distance of a vertex from its centroid. For
+//! panels that are not near, (4) of the larger is integrated over the
+//! smaller by a Gauss-Legendre rule on each axis of the bilinear map of
+//! the unit square onto the panel: 4 nodes an axis up to a ratio of 2,
+//! 3 up to 3.5, 2 up to 30, and the centroid alone beyond.
+//!
+//! *Panels near, at an angle.* A face and a wall that hangs from its
+//! edge, or two walls round a corner. Along an edge of its panel (4) has
+//! the kink `t ln t` in the distance `t` from the edge, so the rule has
+//! 8 nodes an axis, drawn towards both ends by `t = s² (3 − 2 s)`.
+//!
+//! *Panels near, in parallel planes.* A panel and itself, its neighbours
+//! on a face, the panel across a gap and its own mirror image. For planes
+//! `a` apart, `1 / √(ρ² + a²)` is the Laplacian in the plane, in the
+//! distance `ρ` measured in the plane, of
+//!
+//! ```text
+//!   f(ρ) = R − a ln((R + a) / a),   R = √(ρ² + a²);   f(ρ) = ρ for a = 0.  (5)
+//! ```
+//!
+//! The divergence theorem, once in each plane, turns the integral over
+//! the two panels into one round their outlines:
+//!
+//! ```text
+//!   ∫_i ∫_j dS dS′ / |r − r′| = − ∮_∂i ∮_∂j (t̂ · t̂′) f(ρ) dl dl′,           (6)
+//! ```
+//!
+//! with `t̂` and `t̂′` the unit tangents of the outlines, both taken
+//! counter-clockwise about one normal. `f` is finite at every distance,
+//! zero included, so nothing in (6) is singular, a panel and itself
+//! included. Along an edge of one outline
+//! (5) is integrated in closed form. Along an edge of the other the
+//! result is integrated by a six-node Gauss-Legendre rule: the edge is cut
+//! where it passes the ends of the first or crosses its line, and each
+//! piece is halved until its halves agree with the whole within
+//! [`SolveControl::integral_tolerance`] of the product of the two edge
+//! lengths and the reach of the pair, the sum of the radii and the
+//! distance of the centroids. A piece that needs more than
+//! [`SolveControl::max_bisections`] halvings is a
+//! [`SolveError::IntegralNotConverged`].
+//!
+//! # Linear solve
+//!
+//! (3) is solved for the charge densities, scaled so that the matrix is
+//! the integral of `1 / |r − r′|` alone. It is assembled symmetric, each
+//! pair of panels integrated once in an order that does not depend on
+//! which comes first, and factored as `L Lᵀ`. A pivot at or below 1e-12
+//! of its diagonal entry is a [`SolveError::Singular`]: the panel adds
+//! nothing the panels before it do not fix, as a panel drawn twice does.
+//! After the substitutions of each excitation the mean potential of
+//! every panel is computed again from the charges. The largest error, in
+//! volts per volt of excitation, must be within
+//! [`SolveControl::potential_tolerance`]; if not, the residual is solved
+//! for and added, up to [`SolveControl::max_refinements`] times, and
+//! then the excitation is a [`SolveError::NotConverged`]. The matrix is
+//! dense, one double for each pair of panels, and a mesh above 8192
+//! panels is a [`SolveError::TooManyPanels`].
+//!
+//! # Accuracy of the solve
+//!
+//! `cargo test --lib capacitance -- --nocapture` checks the integrals
+//! with the default [`SolveControl`]. (4) meets the closed forms of a
+//! rectangle on its axis, at its corners, on its edges and off them to
+//! 1e-12. (6) meets the closed form for two rectangles in parallel
+//! planes, from a rectangle and itself to gaps of 1e-4 of its side and
+//! aspect ratios of 40, within 1e-8 of `A_i A_j / (r_i + r_j)`, 5.0e-9 at
+//! worst. The tensor rules are within 2.4e-5 of their own value for
+//! panels apart, worst where the centroid alone takes over, and within
+//! 2.3e-6 for near panels at an angle.
+//!
+//! `cargo test --test capacitance -- --nocapture` reproduces the solves
+//! below, in a uniform dielectric with the default settings:
+//!
+//! | Case | Geometry | Mesh | Result |
+//! |------|----------|------|--------|
+//! | One panel | 3 by 2 µm sheet, open | 1 panel | `4π ε A²` over the closed form of its self term, to 1e-12 |
+//! | One panel over ground | the same, 0.001 to 300 µm over the plane | 1 panel | the closed form with the image term, to 2.7e-9 at 0.001 µm and 2.8e-8 at 4 µm |
+//! | Square plate | 2 µm thin sheet, open | 1, 2, 4, 8, 16 panels an edge | 0.33634, 0.33634, 0.34998, 0.35766, 0.36198 of `4π ε a`; reference 0.3667874 |
+//! | Cube | 0.3 µm, open | 1, 2, 4, 6 panels an edge | 0.64882, 0.64882, 0.65573, 0.65767 of `4π ε a`; reference 0.6606785 |
+//! | Parallel plates | thin, 12 by 30 µm, 0.25 µm apart, `ε_r` 3.9, floating | even cells of 6, 3, 1.5 µm | 52.1397, 52.1761, 52.2303 fF |
+//! | Parallel plates | the same | 6 µm cells, those at the edges halved 0, 2, 4, 6 times: 20, 108, 260, 476 panels | 52.1397, 52.2303, 52.3979, 52.5744 fF; reference 52.9880 fF |
+//! | Coupled strips | thin, 500 µm wide, 250 µm apart, 500 µm over ground, `ε_r` 1 | cells one width long, two across, those at the edges halved 0 to 4 times | self 27.1769, 28.1483, 28.6486, 28.9105, 29.0438 pF/m, reference 29.1056; coupling 6.8506, 7.4826, 7.8077, 7.9764, 8.0616 pF/m, reference 8.1900 |
+//!
+//! The references of the square plate and of the cube are F. H. Read,
+//! *Improved extrapolation technique in the boundary element method to
+//! calculate the capacitances of the unit square and cube*, J. Comput.
+//! Phys. 133 (1997) 1-5. Those of the plates and of the strips are the
+//! `parallel-plates` and `coupled-strips` cases of `pex::benchmarks`: the
+//! plates carry equal and opposite charges, the strips take the case's
+//! model with its substrate set to `ε_r` 1, and the capacitances per
+//! length are the difference of two solves, 8 and 16 widths long, over
+//! the 8 widths between them, which removes the ends. The last mesh of
+//! each is inside the band of its reference: 0.78% under the plate
+//! reference, 0.21% under the self and 1.57% under the coupling of the
+//! strips.
+//!
+//! The charge density of a thin sheet grows without bound towards its
+//! edge, as the inverse square root of the distance (Jackson, section
+//! 2.11), and even cells follow that slowly: 1.43% under the plate
+//! reference at 1.5 µm. The tests reach the bands with panels cut by
+//! hand on a grid graded towards the edges, which [`solve`] takes as it
+//! takes any [`PanelMesh`]; [`mesh`] itself cuts even cells alone.
+//!
+//! The tests hold the matrices of these solves to reciprocity within
+//! 1e-12 of `√(C[i][i] C[j][j])`, to positive definiteness, and to no
+//! positive coupling and no negative row sum. The same conductors drawn
+//! in another order give the same matrix within 1e-9, and turned and
+//! shifted in space within 1e-5, where the tensor rules land on other
+//! panels.
+//!
 //! # Example
 //!
 //! ```
-//! use pex::capacitance::{mesh, Geometry, MeshControl, Shape, Surface, SurfaceConvention};
+//! use pex::capacitance::{
+//!     mesh, solve, Boundary, Geometry, Medium, MeshControl, Shape, SolveControl, Surface,
+//!     SurfaceConvention,
+//! };
 //! use pex::resistance::Point;
 //! use pex::stackup::Stackup;
 //!
@@ -168,10 +380,22 @@
 //! let bottom_plate = &panels.panels[0];
 //! assert_eq!(bottom_plate.surface, Surface::Top);
 //! assert!((bottom_plate.vertices[0][2] - 0.8e-6).abs() < 1e-15);
+//!
+//! // The plates in a dielectric of 3.9 that fills all space.
+//! let medium = Medium { epsilon_r: 3.9, boundary: Boundary::Open };
+//! let maxwell = solve(&panels, &medium, &SolveControl::default()).unwrap();
+//! assert_eq!(maxwell.conductors, ["bottom", "top"]);
+//! let c = &maxwell.matrix;
+//! // Farads: reciprocal, a negative coupling of more than the uniform
+//! // field between the plates holds, ε A / d = 11.5 fF, and a positive
+//! // capacitance left over to infinity.
+//! assert!((c[0][1] - c[1][0]).abs() < 1e-12 * c[0][0]);
+//! assert!(-c[0][1] > 11.5e-15 && c[0][0] + c[0][1] > 0.0);
 //! ```
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::f64::consts::PI;
 use std::fmt;
 
 use crate::resistance::{contains, validate_region, Extent, RegionError, Segment};
@@ -1096,6 +1320,817 @@ fn mesh_within(
     })
 }
 
+/// Vacuum permittivity in farads per metre, the CODATA 2018 value that
+/// `pex::benchmarks` holds in femtofarads per micrometre.
+pub const EPSILON_0: f64 = 8.854_187_812_8e-12;
+
+/// Largest mesh one dense solve takes. The matrix holds one double per
+/// pair of panels, 512 MiB at this limit.
+const MAX_SOLVE_PANELS: usize = 8192;
+
+/// Two panels are near when their centroids are no further apart than this
+/// many times the sum of their radii.
+const NEAR: f64 = 1.3;
+
+/// Two unit normals are parallel when the magnitude of their dot product
+/// is within this of one.
+const PARALLEL: f64 = 1e-12;
+
+/// A panel is flat when no vertex leaves its plane by more than this
+/// fraction of its radius, and convex when no corner turns back by more
+/// than this sine.
+const FLATNESS: f64 = 1e-9;
+
+/// A Cholesky pivot at or below this fraction of its diagonal entry marks
+/// the potential matrix singular.
+const PIVOT_FLOOR: f64 = 1e-12;
+
+/// What bounds the dielectric around the conductors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Boundary {
+    /// The dielectric fills all space and potentials are referred to
+    /// infinity.
+    Open,
+    /// A grounded conducting plane at height `z_um` micrometres in the
+    /// frame of the stackup, with the dielectric filling the half space
+    /// above it. Every panel must lie strictly above the plane.
+    GroundPlane { z_um: f64 },
+}
+
+/// The homogeneous dielectric of a field solve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Medium {
+    /// Relative permittivity, finite and positive.
+    pub epsilon_r: f64,
+    /// What bounds the dielectric.
+    pub boundary: Boundary,
+}
+
+/// Numerical settings of [`solve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolveControl {
+    /// Absolute tolerance of each adaptive edge integral, as a fraction
+    /// of the product of the two edge lengths and the reach of the pair
+    /// of panels. Finite and positive.
+    pub integral_tolerance: f64,
+    /// Most times an interval of an edge integral is halved before the
+    /// integral is given up as not converged.
+    pub max_bisections: u32,
+    /// Largest potential error left on any panel, in volts per volt of
+    /// excitation. Finite and positive.
+    pub potential_tolerance: f64,
+    /// Most steps of iterative refinement spent on one excitation.
+    pub max_refinements: u32,
+}
+
+impl Default for SolveControl {
+    fn default() -> Self {
+        Self {
+            integral_tolerance: 1e-9,
+            max_bisections: 16,
+            potential_tolerance: 1e-9,
+            max_refinements: 3,
+        }
+    }
+}
+
+/// Result of [`solve`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Maxwell {
+    /// Conductor IDs in the order of [`PanelMesh::conductors`], which is
+    /// the order of the rows and columns of `matrix`.
+    pub conductors: Vec<String>,
+    /// Maxwell capacitance matrix in farads: `matrix[i][j]` is the charge
+    /// on conductor `i` in coulombs with conductor `j` at one volt and
+    /// every other conductor, and the reference, at zero.
+    pub matrix: Vec<Vec<f64>>,
+    /// Panel charges in coulombs: `charges[j][p]` is the charge on panel
+    /// `p` of the mesh with conductor `j` at one volt and every other
+    /// conductor at zero. Row `i` of column `j` of `matrix` is their sum
+    /// over the panels of conductor `i`.
+    pub charges: Vec<Vec<f64>>,
+}
+
+/// Why a mesh was not solved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SolveError {
+    /// `epsilon_r` is not finite and strictly positive.
+    InvalidPermittivity(f64),
+    /// The height of the ground plane is not finite.
+    InvalidGroundPlane(f64),
+    /// `integral_tolerance` or `potential_tolerance` is not finite and
+    /// strictly positive.
+    InvalidControl,
+    /// The mesh holds `panels` panels, above the `limit` of one dense
+    /// solve.
+    TooManyPanels { panels: usize, limit: usize },
+    /// Panel `panel` has fewer than three or more than four vertices, a
+    /// coordinate that is not finite, an edge of no length or no area, or
+    /// is not flat and convex.
+    InvalidPanel { panel: usize },
+    /// Panel `panel` names conductor `conductor`, beyond the list of
+    /// conductors.
+    UnknownConductor { panel: usize, conductor: usize },
+    /// Conductor `conductor` has no panel, so it carries no charge.
+    EmptyConductor { conductor: usize },
+    /// Panel `panel` touches the ground plane or lies below it.
+    PanelNotAboveGround { panel: usize },
+    /// An edge integral of the kernel over panels `first` and `second`
+    /// did not reach `integral_tolerance` within `max_bisections`.
+    IntegralNotConverged { first: usize, second: usize },
+    /// The potential matrix is singular, or not positive definite, to
+    /// working precision: the potential of panel `panel` is fixed by the
+    /// panels before it. Coincident panels do this.
+    Singular { panel: usize },
+    /// The excitation of conductor `conductor` left a potential error of
+    /// `residual` volts per volt on some panel, above
+    /// `potential_tolerance`, after `max_refinements` refinements.
+    NotConverged { conductor: usize, residual: f64 },
+}
+
+impl fmt::Display for SolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPermittivity(epsilon_r) => write!(
+                f,
+                "relative permittivity must be finite and positive, got {epsilon_r}"
+            ),
+            Self::InvalidGroundPlane(z_um) => {
+                write!(f, "ground plane height must be finite, got {z_um}")
+            }
+            Self::InvalidControl => write!(
+                f,
+                "integral_tolerance and potential_tolerance must be finite and positive"
+            ),
+            Self::TooManyPanels { panels, limit } => write!(
+                f,
+                "the mesh has {panels} panels, above the limit of {limit} of a dense solve"
+            ),
+            Self::InvalidPanel { panel } => write!(
+                f,
+                "panel {panel} is not a flat convex triangle or quadrilateral of finite \
+                 vertices and positive area"
+            ),
+            Self::UnknownConductor { panel, conductor } => write!(
+                f,
+                "panel {panel} names conductor {conductor}, beyond the list of conductors"
+            ),
+            Self::EmptyConductor { conductor } => {
+                write!(f, "conductor {conductor} has no panel")
+            }
+            Self::PanelNotAboveGround { panel } => {
+                write!(f, "panel {panel} touches or lies below the ground plane")
+            }
+            Self::IntegralNotConverged { first, second } => write!(
+                f,
+                "the kernel integral over panels {first} and {second} did not converge"
+            ),
+            Self::Singular { panel } => write!(
+                f,
+                "the potential matrix is singular or not positive definite at panel {panel}"
+            ),
+            Self::NotConverged {
+                conductor,
+                residual,
+            } => write!(
+                f,
+                "the excitation of conductor {conductor} left a potential error of {residual} \
+                 volts per volt"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SolveError {}
+
+fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// Gauss-Legendre nodes and weights of `order` points on `[0, 1]`: the
+/// roots of the Legendre polynomial `P_n` by Newton's method from the
+/// asymptotic estimate `cos(π (i + 3/4) / (n + 1/2))`, with `P_n` from
+/// its three-term recurrence and the weights `2 / ((1 − x²) P_n′(x)²)`
+/// on `[-1, 1]` (Abramowitz and Stegun, *Handbook of Mathematical
+/// Functions*, 1964, 25.4.29).
+fn gauss_legendre(order: usize) -> Vec<(f64, f64)> {
+    let n = order as f64;
+    (0..order)
+        .map(|i| {
+            let mut x = (PI * (i as f64 + 0.75) / (n + 0.5)).cos();
+            let mut slope = 1.0;
+            for _ in 0..64 {
+                let (mut value, mut previous) = (1.0, 0.0);
+                for k in 0..order {
+                    let k = k as f64;
+                    let next = ((2.0 * k + 1.0) * x * value - k * previous) / (k + 1.0);
+                    previous = value;
+                    value = next;
+                }
+                slope = n * (x * value - previous) / (x * x - 1.0);
+                let step = value / slope;
+                x -= step;
+                if step.abs() <= 1e-16 {
+                    break;
+                }
+            }
+            (0.5 * (1.0 - x), 1.0 / ((1.0 - x * x) * slope * slope))
+        })
+        .collect()
+}
+
+/// The quadrature rules of one solve, each on `[0, 1]`.
+struct Rules {
+    /// Gauss-Legendre rules of one to four nodes, for the two axes of a
+    /// panel away from the source.
+    far: [Vec<(f64, f64)>; 4],
+    /// Eight Gauss-Legendre nodes drawn towards both ends by the
+    /// substitution `t = s² (3 − 2 s)`, for the two axes of a panel near
+    /// the source.
+    near: Vec<(f64, f64)>,
+    /// Six Gauss-Legendre nodes, for the adaptive edge integrals.
+    line: Vec<(f64, f64)>,
+}
+
+impl Rules {
+    fn new() -> Self {
+        Self {
+            far: [1, 2, 3, 4].map(gauss_legendre),
+            near: gauss_legendre(8)
+                .into_iter()
+                .map(|(s, w)| (s * s * (3.0 - 2.0 * s), w * 6.0 * s * (1.0 - s)))
+                .collect(),
+            line: gauss_legendre(6),
+        }
+    }
+}
+
+/// A validated panel with a frame in its own plane.
+struct Facet {
+    /// Three or four.
+    count: usize,
+    /// The vertices; a triangle repeats its last one.
+    corners: [[f64; 3]; 4],
+    centroid: [f64; 3],
+    normal: [f64; 3],
+    /// Two unit vectors in the plane, with `axes[0] × axes[1]` the normal.
+    axes: [[f64; 3]; 2],
+    /// The vertices on `axes` about the centroid, counter-clockwise.
+    flat: [[f64; 2]; 4],
+    /// The unit vector along the edge that leaves each vertex, on `axes`.
+    tangent: [[f64; 2]; 4],
+    /// The length of the edge that leaves each vertex.
+    length: [f64; 4],
+    area: f64,
+    /// Largest distance of a vertex from the centroid.
+    radius: f64,
+}
+
+impl Facet {
+    /// `None` for anything but a flat convex triangle or quadrilateral of
+    /// finite vertices, edges of positive length and positive area.
+    fn new(vertices: &[[f64; 3]]) -> Option<Self> {
+        let count = vertices.len();
+        if !(3..=4).contains(&count) || vertices.iter().flatten().any(|c| !c.is_finite()) {
+            return None;
+        }
+        let (area, normal, centroid) = finish(vertices).ok()?;
+        let first = minus(vertices[1], vertices[0]);
+        let span = norm(first);
+        if !(span > 0.0 && span.is_finite()) {
+            return None;
+        }
+        let along = first.map(|c| c / span);
+        let axes = [along, cross(normal, along)];
+        let mut facet = Self {
+            count,
+            corners: [vertices[count - 1]; 4],
+            centroid,
+            normal,
+            axes,
+            flat: [[0.0; 2]; 4],
+            tangent: [[0.0; 2]; 4],
+            length: [0.0; 4],
+            area,
+            radius: 0.0,
+        };
+        for (k, &vertex) in vertices.iter().enumerate() {
+            let offset = minus(vertex, centroid);
+            facet.corners[k] = vertex;
+            facet.flat[k] = [dot(offset, axes[0]), dot(offset, axes[1])];
+            facet.radius = facet.radius.max(norm(offset));
+        }
+        for (k, &vertex) in vertices.iter().enumerate() {
+            if dot(minus(vertex, centroid), normal).abs() > FLATNESS * facet.radius {
+                return None;
+            }
+            let (a, b) = (facet.flat[k], facet.flat[(k + 1) % count]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let length = dx.hypot(dy);
+            if !(length > 0.0 && length.is_finite()) {
+                return None;
+            }
+            facet.tangent[k] = [dx / length, dy / length];
+            facet.length[k] = length;
+        }
+        for k in 0..count {
+            let (s, t) = (facet.tangent[k], facet.tangent[(k + 1) % count]);
+            if s[0] * t[1] - s[1] * t[0] < -FLATNESS {
+                return None;
+            }
+        }
+        Some(facet)
+    }
+
+    /// `∫ dS′ / |r − r′|` over the facet, in metres: the potential at `r`
+    /// of a uniform unit charge density on it, times `4π ε`. The module
+    /// documentation gives the closed form.
+    fn potential(&self, r: [f64; 3]) -> f64 {
+        let offset = minus(r, self.centroid);
+        let (x, y) = (dot(offset, self.axes[0]), dot(offset, self.axes[1]));
+        let d = dot(offset, self.normal).abs();
+        let mut sum = 0.0;
+        for k in 0..self.count {
+            let (a, b) = (self.flat[k], self.flat[(k + 1) % self.count]);
+            let [tx, ty] = self.tangent[k];
+            // Signed distances along the edge to its ends, and the
+            // distance from its line, positive on the inner side.
+            let lower = (a[0] - x) * tx + (a[1] - y) * ty;
+            let upper = (b[0] - x) * tx + (b[1] - y) * ty;
+            let inward = (a[0] - x) * ty - (a[1] - y) * tx;
+            let reach = inward * inward + d * d;
+            if inward == 0.0 || reach == 0.0 {
+                // On the line of the edge both terms vanish in the limit.
+                continue;
+            }
+            let (to_lower, to_upper) = (
+                (reach + lower * lower).sqrt(),
+                (reach + upper * upper).sqrt(),
+            );
+            // ln((R⁺ + l⁺) / (R⁻ + l⁻)) in the form that adds magnitudes.
+            let log = if lower >= 0.0 {
+                ((to_upper + upper) / (to_lower + lower)).ln()
+            } else if upper <= 0.0 {
+                ((to_lower - lower) / (to_upper - upper)).ln()
+            } else {
+                ((to_upper + upper) * (to_lower - lower) / reach).ln()
+            };
+            sum += inward * log;
+            if d > 0.0 {
+                sum -= d
+                    * ((inward * upper / (reach + d * to_upper)).atan()
+                        - (inward * lower / (reach + d * to_lower)).atan());
+            }
+        }
+        sum
+    }
+
+    /// `∫ f dS` over the facet by `rule` on each axis of the bilinear map
+    /// of the unit square onto its corners; a triangle is the
+    /// quadrilateral whose last two corners coincide.
+    fn integrate(&self, rule: &[(f64, f64)], f: impl Fn([f64; 3]) -> f64) -> f64 {
+        let [a, b, c, d] = self.corners;
+        let mut sum = 0.0;
+        for &(u, wu) in rule {
+            for &(v, wv) in rule {
+                let point: [f64; 3] = std::array::from_fn(|i| {
+                    (1.0 - u) * (1.0 - v) * a[i]
+                        + u * (1.0 - v) * b[i]
+                        + u * v * c[i]
+                        + (1.0 - u) * v * d[i]
+                });
+                let du: [f64; 3] =
+                    std::array::from_fn(|i| (1.0 - v) * (b[i] - a[i]) + v * (c[i] - d[i]));
+                let dv: [f64; 3] =
+                    std::array::from_fn(|i| (1.0 - u) * (d[i] - a[i]) + u * (c[i] - b[i]));
+                sum += wu * wv * norm(cross(du, dv)) * f(point);
+            }
+        }
+        sum
+    }
+}
+
+/// `∫₀ᵘ f(√(t² + p²)) dt` for `f(ρ) = R − a ln((R + a) / a)` with
+/// `R = √(ρ² + a²)`, where `p` is `across` and `a` is `offset`, both
+/// non-negative: the integral along a source edge of the function whose
+/// Laplacian in the plane is `1 / R`. For `a = 0` it is `f(ρ) = ρ`.
+fn line_primitive(u: f64, across: f64, offset: f64) -> f64 {
+    let (p2, a2) = (across * across, offset * offset);
+    let r = (u * u + p2 + a2).sqrt();
+    let mut value = 0.5 * u * r;
+    if p2 + a2 > 0.0 {
+        // asinh(u / √(p² + a²)), safe for a large argument.
+        let asinh = ((u.abs() + r) / (p2 + a2).sqrt()).ln().copysign(u);
+        value += 0.5 * (p2 - a2) * asinh;
+    }
+    if offset > 0.0 {
+        value += offset * u * (1.0 - ((r + offset) / offset).ln());
+        if across > 0.0 {
+            // atan(u / p) − atan(a u / (p R)) as one arctangent.
+            let angle =
+                (u * across * (u * u + p2) / ((r + offset) * (p2 * r + offset * u * u))).atan();
+            value -= offset * across * angle;
+        }
+    }
+    value
+}
+
+/// `∫ f` over `[x0, x1]` by `rule`.
+fn gauss(f: &impl Fn(f64) -> f64, x0: f64, x1: f64, rule: &[(f64, f64)]) -> f64 {
+    let width = x1 - x0;
+    width
+        * rule
+            .iter()
+            .map(|&(node, weight)| weight * f(x0 + width * node))
+            .sum::<f64>()
+}
+
+/// `∫ f` over `[x0, x1]`, halving the interval until the two halves agree
+/// with the whole, which is `whole`, within `tolerance`; `Err` when
+/// `depth` halvings do not get there.
+fn adaptive(
+    f: &impl Fn(f64) -> f64,
+    (x0, x1): (f64, f64),
+    whole: f64,
+    tolerance: f64,
+    depth: u32,
+    rule: &[(f64, f64)],
+) -> Result<f64, ()> {
+    let middle = 0.5 * (x0 + x1);
+    let (left, right) = (gauss(f, x0, middle, rule), gauss(f, middle, x1, rule));
+    if (left + right - whole).abs() <= tolerance {
+        return Ok(left + right);
+    }
+    if depth == 0 {
+        return Err(());
+    }
+    Ok(
+        adaptive(f, (x0, middle), left, 0.5 * tolerance, depth - 1, rule)?
+            + adaptive(f, (middle, x1), right, 0.5 * tolerance, depth - 1, rule)?,
+    )
+}
+
+/// `∫∫ dS dS′ / |r − r′|` over two facets in parallel planes, in m³, as
+/// the double integral of `f` round their outlines that the module
+/// documentation derives: exact along each edge of `source`, adaptive
+/// along each edge of `test`.
+fn contour(
+    test: &Facet,
+    source: &Facet,
+    distance: f64,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<f64, ()> {
+    // The outline of `test` in the frame of `source`, and its height.
+    let mut flat = [[0.0; 2]; 4];
+    let mut height = 0.0;
+    for (k, corner) in test.corners[..test.count].iter().enumerate() {
+        let offset = minus(*corner, source.centroid);
+        flat[k] = [dot(offset, source.axes[0]), dot(offset, source.axes[1])];
+        height += dot(offset, source.normal);
+    }
+    let offset = (height / test.count as f64).abs();
+    // Seen from the normal of `source`, `test` runs clockwise when the
+    // normals oppose, which turns every one of its tangents round.
+    let turn = dot(test.normal, source.normal).signum();
+    let reach = test.radius + source.radius + distance;
+    let mut total = 0.0;
+    for i in 0..test.count {
+        let (start, end) = (flat[i], flat[(i + 1) % test.count]);
+        let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
+        let length = dx.hypot(dy);
+        let (ex, ey) = (dx / length, dy / length);
+        for j in 0..source.count {
+            let (from, to) = (source.flat[j], source.flat[(j + 1) % source.count]);
+            let [tx, ty] = source.tangent[j];
+            let weight = ex * tx + ey * ty;
+            if weight.abs() < 1e-14 {
+                continue;
+            }
+            let integrand = |s: f64| {
+                let (wx, wy) = (start[0] + s * ex - from[0], start[1] + s * ey - from[1]);
+                let along = wx * tx + wy * ty;
+                let across = (wx * ty - wy * tx).abs();
+                line_primitive(source.length[j] - along, across, offset)
+                    - line_primitive(-along, across, offset)
+            };
+            // The integrand is smooth but where the test edge passes the
+            // ends of the source edge or crosses its line: cut there.
+            let turning = ex * ty - ey * tx;
+            let mut cuts = [
+                0.0,
+                length,
+                (from[0] - start[0]) * ex + (from[1] - start[1]) * ey,
+                (to[0] - start[0]) * ex + (to[1] - start[1]) * ey,
+                if turning.abs() > 1e-12 {
+                    ((from[0] - start[0]) * ty - (from[1] - start[1]) * tx) / turning
+                } else {
+                    0.0
+                },
+            ];
+            for cut in &mut cuts {
+                *cut = cut.clamp(0.0, length);
+            }
+            cuts.sort_by(f64::total_cmp);
+            let tolerance = control.integral_tolerance * source.length[j] * reach;
+            let mut edge = 0.0;
+            for pair in cuts.windows(2) {
+                let (x0, x1) = (pair[0], pair[1]);
+                if x1 - x0 <= 1e-12 * length {
+                    continue;
+                }
+                edge += adaptive(
+                    &integrand,
+                    (x0, x1),
+                    gauss(&integrand, x0, x1, &rules.line),
+                    tolerance * (x1 - x0),
+                    control.max_bisections,
+                    &rules.line,
+                )?;
+            }
+            total -= turn * weight * edge;
+        }
+    }
+    Ok(total)
+}
+
+/// The Galerkin integral `∫∫ dS dS′ / |r − r′|` over two facets, in m³.
+/// Near facets in parallel planes, a facet and itself among them, go
+/// through [`contour`]. Every other pair integrates the closed-form
+/// potential of one facet over the other, by a tensor rule whose order
+/// the separation picks. The facet integrated over is the smaller in
+/// area, and of two equal ones the first by centroid, so the value does
+/// not depend on the order of the arguments. `Err` when an adaptive edge
+/// integral does not converge.
+fn pair_integral(
+    first: &Facet,
+    second: &Facet,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<f64, ()> {
+    let order = first.area.total_cmp(&second.area).then_with(|| {
+        (0..3)
+            .map(|axis| first.centroid[axis].total_cmp(&second.centroid[axis]))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    });
+    let (test, source) = if order.is_le() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let distance = norm(minus(test.centroid, source.centroid));
+    let separation = distance / (test.radius + source.radius);
+    let near = separation <= NEAR;
+    if near && dot(test.normal, source.normal).abs() >= 1.0 - PARALLEL {
+        return contour(test, source, distance, rules, control);
+    }
+    let rule = if near {
+        &rules.near
+    } else if separation <= 2.0 {
+        &rules.far[3]
+    } else if separation <= 3.5 {
+        &rules.far[2]
+    } else if separation <= 30.0 {
+        &rules.far[1]
+    } else {
+        &rules.far[0]
+    };
+    Ok(test.integrate(rule, |r| source.potential(r)))
+}
+
+/// Factors the symmetric matrix whose upper triangle `matrix` holds, row
+/// by row with `n` entries a row, as `L Lᵀ`. `L` is written below the
+/// diagonal and its diagonal is returned; the upper triangle, diagonal
+/// included, is left as it was. `Err` names the first row whose pivot is
+/// not above [`PIVOT_FLOOR`] of its diagonal entry.
+fn factor(matrix: &mut [f64], n: usize) -> Result<Vec<f64>, usize> {
+    let mut diagonal = vec![0.0; n];
+    for i in 0..n {
+        let (above, rest) = matrix.split_at_mut(i * n);
+        let row = &mut rest[..n];
+        for j in 0..i {
+            let other = &above[j * n..j * n + j];
+            let sum: f64 = row[..j].iter().zip(other).map(|(a, b)| a * b).sum();
+            row[j] = (above[j * n + i] - sum) / diagonal[j];
+        }
+        let sum: f64 = row[..i].iter().map(|a| a * a).sum();
+        let pivot = row[i] - sum;
+        if pivot.is_nan() || pivot <= PIVOT_FLOOR * row[i] {
+            return Err(i);
+        }
+        diagonal[i] = pivot.sqrt();
+    }
+    Ok(diagonal)
+}
+
+/// Solves `L Lᵀ x = rhs` with the factor [`factor`] left in `matrix`.
+fn substitute(matrix: &[f64], diagonal: &[f64], n: usize, rhs: &[f64]) -> Vec<f64> {
+    let mut x = rhs.to_vec();
+    for i in 0..n {
+        let sum: f64 = matrix[i * n..i * n + i]
+            .iter()
+            .zip(&x[..i])
+            .map(|(l, y)| l * y)
+            .sum();
+        x[i] = (x[i] - sum) / diagonal[i];
+    }
+    for i in (0..n).rev() {
+        x[i] /= diagonal[i];
+        let value = x[i];
+        for (y, l) in x[..i].iter_mut().zip(&matrix[i * n..i * n + i]) {
+            *y -= l * value;
+        }
+    }
+    x
+}
+
+/// `rhs − A x` for the symmetric `A` in the upper triangle of `matrix`.
+fn residual(matrix: &[f64], n: usize, x: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let mut r = rhs.to_vec();
+    for i in 0..n {
+        let row = &matrix[i * n + i..(i + 1) * n];
+        let mut sum = row[0] * x[i];
+        for (offset, &a) in row.iter().enumerate().skip(1) {
+            sum += a * x[i + offset];
+            r[i + offset] -= a * x[i];
+        }
+        r[i] -= sum;
+    }
+    r
+}
+
+/// Solves the Maxwell capacitance matrix of the conductors of `panels` in
+/// the homogeneous `medium`.
+///
+/// Each conductor in turn is held at one volt with every other at zero,
+/// the panel charges that do so are solved, and the charges are summed
+/// conductor by conductor into one column of the matrix, in the order of
+/// [`PanelMesh::conductors`]. The solve reads the vertices and the
+/// conductor of each panel; it derives area, normal and centroid from the
+/// vertices. A mesh of no conductor solves to an empty matrix.
+///
+/// # Errors
+///
+/// A medium, a setting or a panel that is not valid, a conductor without
+/// a panel, a panel on or below the ground plane, a mesh above the size
+/// of a dense solve, an edge integral or an excitation that does not
+/// converge, and a singular potential matrix are each a [`SolveError`];
+/// nothing is returned for a mesh that was not solved.
+pub fn solve(
+    panels: &PanelMesh,
+    medium: &Medium,
+    control: &SolveControl,
+) -> Result<Maxwell, SolveError> {
+    if !(medium.epsilon_r.is_finite() && medium.epsilon_r > 0.0) {
+        return Err(SolveError::InvalidPermittivity(medium.epsilon_r));
+    }
+    let ground = match medium.boundary {
+        Boundary::Open => None,
+        Boundary::GroundPlane { z_um } if z_um.is_finite() => Some(z_um * MICROMETRE),
+        Boundary::GroundPlane { z_um } => return Err(SolveError::InvalidGroundPlane(z_um)),
+    };
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !(positive(control.integral_tolerance) && positive(control.potential_tolerance)) {
+        return Err(SolveError::InvalidControl);
+    }
+    let count = panels.panels.len();
+    if count > MAX_SOLVE_PANELS {
+        return Err(SolveError::TooManyPanels {
+            panels: count,
+            limit: MAX_SOLVE_PANELS,
+        });
+    }
+    let conductors = panels.conductors.len();
+    let mut facets = Vec::with_capacity(count);
+    let mut images = Vec::new();
+    let mut occupied = vec![false; conductors];
+    for (index, panel) in panels.panels.iter().enumerate() {
+        if panel.conductor >= conductors {
+            return Err(SolveError::UnknownConductor {
+                panel: index,
+                conductor: panel.conductor,
+            });
+        }
+        occupied[panel.conductor] = true;
+        let invalid = SolveError::InvalidPanel { panel: index };
+        facets.push(Facet::new(&panel.vertices).ok_or(invalid.clone())?);
+        if let Some(z) = ground {
+            if panel.vertices.iter().any(|vertex| vertex[2] <= z) {
+                return Err(SolveError::PanelNotAboveGround { panel: index });
+            }
+            let mirrored: Vec<[f64; 3]> = panel
+                .vertices
+                .iter()
+                .map(|&[x, y, height]| [x, y, 2.0 * z - height])
+                .collect();
+            images.push(Facet::new(&mirrored).ok_or(invalid)?);
+        }
+    }
+    if let Some(conductor) = occupied.iter().position(|&has_panel| !has_panel) {
+        return Err(SolveError::EmptyConductor { conductor });
+    }
+
+    // The integrals of the kernel, less those of its image.
+    let rules = Rules::new();
+    let mut matrix = vec![0.0; count * count];
+    for first in 0..count {
+        for second in first..count {
+            let not_converged = |()| SolveError::IntegralNotConverged { first, second };
+            let mut value = pair_integral(&facets[first], &facets[second], &rules, control)
+                .map_err(not_converged)?;
+            if ground.is_some() {
+                value -= pair_integral(&facets[first], &images[second], &rules, control)
+                    .map_err(not_converged)?;
+            }
+            matrix[first * count + second] = value;
+        }
+    }
+    let diagonal = factor(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+
+    let scale = 4.0 * PI * EPSILON_0 * medium.epsilon_r;
+    let mut columns = Vec::with_capacity(conductors);
+    let mut charges = Vec::with_capacity(conductors);
+    for excited in 0..conductors {
+        // Row `i` of the system is the potential of panel `i` times its
+        // area; the unknown is the charge density over `4π ε`.
+        let rhs: Vec<f64> = panels
+            .panels
+            .iter()
+            .zip(&facets)
+            .map(|(panel, facet)| {
+                if panel.conductor == excited {
+                    facet.area
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut density = substitute(&matrix, &diagonal, count, &rhs);
+        let mut refinements = 0;
+        loop {
+            let left = residual(&matrix, count, &density, &rhs);
+            let mut worst = 0.0_f64;
+            for (error, facet) in left.iter().zip(&facets) {
+                let error = (error / facet.area).abs();
+                if error.is_nan() {
+                    worst = error;
+                    break;
+                }
+                worst = worst.max(error);
+            }
+            if worst <= control.potential_tolerance {
+                break;
+            }
+            if refinements == control.max_refinements {
+                return Err(SolveError::NotConverged {
+                    conductor: excited,
+                    residual: worst,
+                });
+            }
+            refinements += 1;
+            let correction = substitute(&matrix, &diagonal, count, &left);
+            for (x, dx) in density.iter_mut().zip(&correction) {
+                *x += dx;
+            }
+        }
+        let column: Vec<f64> = density
+            .iter()
+            .zip(&facets)
+            .map(|(x, facet)| scale * x * facet.area)
+            .collect();
+        let mut sums = vec![0.0; conductors];
+        for (panel, charge) in panels.panels.iter().zip(&column) {
+            sums[panel.conductor] += charge;
+        }
+        columns.push(sums);
+        charges.push(column);
+    }
+    Ok(Maxwell {
+        conductors: panels.conductors.clone(),
+        matrix: (0..conductors)
+            .map(|row| columns.iter().map(|column| column[row]).collect())
+            .collect(),
+        charges,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,5 +2278,376 @@ etch_bias_um = 0.0
             within(vec![a(), b], SurfaceConvention::FiniteThickness, 37),
             Err(Error::MeshTooLarge(38))
         );
+    }
+
+    fn facet(vertices: &[[f64; 3]]) -> Facet {
+        Facet::new(vertices).unwrap()
+    }
+
+    /// An `a` by `b` rectangle at height `z` with its lower left corner at
+    /// `x`, `y`.
+    fn rectangle(x: f64, y: f64, z: f64, a: f64, b: f64) -> Facet {
+        facet(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]])
+    }
+
+    fn pair(first: &Facet, second: &Facet) -> f64 {
+        pair_integral(first, second, &Rules::new(), &SolveControl::default()).unwrap()
+    }
+
+    /// `∫ potential dS` of `source` over `test` by a rule of `order` nodes
+    /// an axis drawn towards the edges twice as hard as the solver's.
+    fn reference(test: &Facet, source: &Facet, order: usize) -> f64 {
+        let rule: Vec<(f64, f64)> = gauss_legendre(order)
+            .into_iter()
+            .map(|(s, w)| {
+                (
+                    s * s * s * (10.0 - 15.0 * s + 6.0 * s * s),
+                    w * 30.0 * s * s * (1.0 - s) * (1.0 - s),
+                )
+            })
+            .collect();
+        test.integrate(&rule, |r| source.potential(r))
+    }
+
+    /// The function whose mixed fourth derivative `∂⁴/∂x²∂y²` is
+    /// `1 / √(x² + y² + z²)`: the integral of `1/r` over two rectangles in
+    /// parallel planes `z` apart is its alternating sum over their corners.
+    fn fourfold(x: f64, y: f64, z: f64) -> f64 {
+        let r = (x * x + y * y + z * z).sqrt();
+        let mut value = -r * (x * x + y * y - 2.0 * z * z) / 6.0;
+        if (x * x - z * z) * y != 0.0 {
+            value += 0.5 * (x * x - z * z) * y * (y + r).ln();
+        }
+        if (y * y - z * z) * x != 0.0 {
+            value += 0.5 * (y * y - z * z) * x * (x + r).ln();
+        }
+        if x * y * z != 0.0 {
+            value -= x * y * z * (x * y / (z * r)).atan();
+        }
+        value
+    }
+
+    /// `∫∫ dS dS′ / |r − r′|` over the rectangles `[x0, x1] × [y0, y1]` of
+    /// `first` and of `second`, in planes `z` apart.
+    fn rectangles(first: [f64; 4], second: [f64; 4], z: f64) -> f64 {
+        let mut sum = 0.0;
+        for (i, x) in [first[0], first[1]].into_iter().enumerate() {
+            for (j, y) in [first[2], first[3]].into_iter().enumerate() {
+                for (k, u) in [second[0], second[1]].into_iter().enumerate() {
+                    for (l, v) in [second[2], second[3]].into_iter().enumerate() {
+                        let sign = if (i + j + k + l) % 2 == 0 { 1.0 } else { -1.0 };
+                        sum += sign * fourfold(x - u, y - v, z);
+                    }
+                }
+            }
+        }
+        sum
+    }
+
+    fn relative(actual: f64, expected: f64) -> f64 {
+        ((actual - expected) / expected).abs()
+    }
+
+    #[test]
+    fn gauss_legendre_rules_are_exact_to_their_degree() {
+        for order in 1..=8 {
+            let rule = gauss_legendre(order);
+            assert_eq!(rule.len(), order);
+            for degree in 0..2 * order {
+                let sum: f64 = rule.iter().map(|&(x, w)| w * x.powi(degree as i32)).sum();
+                let exact = 1.0 / (degree as f64 + 1.0);
+                assert!((sum - exact).abs() < 1e-14, "{order} {degree} {sum}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_potential_of_a_rectangle_matches_its_closed_forms() {
+        // A 3 by 2 rectangle about the origin, half sides a and b.
+        let (a, b) = (1.5, 1.0);
+        let plate = rectangle(-a, -b, 0.0, 2.0 * a, 2.0 * b);
+        // On the axis at height z.
+        for z in [1e-6, 0.01, 0.3, 1.0, 7.0, 400.0] {
+            let exact = 4.0
+                * (a * (b / a.hypot(z)).asinh() + b * (a / b.hypot(z)).asinh()
+                    - z * (a * b / (z * (a * a + b * b + z * z).sqrt())).atan());
+            let error = relative(plate.potential([0.0, 0.0, z]), exact);
+            eprintln!("axis z={z} error={error:e}");
+            assert!(error < 1e-12, "{z} {error}");
+            let below = relative(plate.potential([0.0, 0.0, -z]), exact);
+            assert!(below < 1e-12, "{z} {below}");
+        }
+        // At a corner of a w by h rectangle, in its plane.
+        let corner = |w: f64, h: f64| w * (h / w).asinh() + h * (w / h).asinh();
+        let checks = [
+            // Centre: four quarter rectangles.
+            ([0.0, 0.0, 0.0], 4.0 * corner(a, b)),
+            // A corner, the middle of an edge and a point on an edge.
+            ([a, b, 0.0], corner(2.0 * a, 2.0 * b)),
+            ([a, 0.0, 0.0], 2.0 * corner(2.0 * a, b)),
+            (
+                [0.5, -b, 0.0],
+                corner(a + 0.5, 2.0 * b) + corner(a - 0.5, 2.0 * b),
+            ),
+            // On the line of an edge, beyond its end.
+            (
+                [a + 1.0, b, 0.0],
+                corner(2.0 * a + 1.0, 2.0 * b) - corner(1.0, 2.0 * b),
+            ),
+            // Inside, off centre: four rectangles that share the point.
+            (
+                [0.5, 0.25, 0.0],
+                corner(a + 0.5, b + 0.25)
+                    + corner(a - 0.5, b + 0.25)
+                    + corner(a + 0.5, b - 0.25)
+                    + corner(a - 0.5, b - 0.25),
+            ),
+            // Outside, off every edge line.
+            (
+                [a + 1.0, b + 2.0, 0.0],
+                corner(2.0 * a + 1.0, 2.0 * b + 2.0)
+                    - corner(1.0, 2.0 * b + 2.0)
+                    - corner(2.0 * a + 1.0, 2.0)
+                    + corner(1.0, 2.0),
+            ),
+        ];
+        for (point, exact) in checks {
+            let error = relative(plate.potential(point), exact);
+            eprintln!("in-plane {point:?} error={error:e}");
+            assert!(error < 1e-12, "{point:?} {error}");
+        }
+    }
+
+    #[test]
+    fn the_line_primitive_differentiates_to_the_reduced_kernel() {
+        for offset in [0.0, 0.05, 1.0, 3.0] {
+            for across in [0.0, 0.02, 0.7, 2.5] {
+                for u in [-3.0, -0.4, 0.3, 1.1, 6.0] {
+                    let h = 1e-5;
+                    let slope = (line_primitive(u + h, across, offset)
+                        - line_primitive(u - h, across, offset))
+                        / (2.0 * h);
+                    let rho2 = u * u + across * across;
+                    let r = (rho2 + offset * offset).sqrt();
+                    let kernel = if offset > 0.0 {
+                        r - offset * ((r + offset) / offset).ln()
+                    } else {
+                        r
+                    };
+                    assert!(
+                        (slope - kernel).abs() < 1e-8,
+                        "{offset} {across} {u} {slope} {kernel}"
+                    );
+                }
+                assert_eq!(line_primitive(0.0, across, offset), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_rectangles_match_the_fourfold_antiderivative() {
+        // The mean inverse distance of the unit square with itself.
+        let unit = rectangle(0.0, 0.0, 0.0, 1.0, 1.0);
+        let square = 2.0 * (2.0 * 1.0_f64.asinh() + (2.0 - 2.0 * 2.0_f64.sqrt()) / 3.0);
+        assert!(
+            relative(
+                rectangles([0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], 0.0),
+                square
+            ) < 1e-14
+        );
+        let error = relative(pair(&unit, &unit), square);
+        eprintln!("unit square self error={error:e}");
+        assert!(error < 1e-9, "{error}");
+
+        // Self terms over aspect ratios, neighbours that share an edge or
+        // a corner, and facing rectangles from a tight to a wide gap, in
+        // line and shifted so that their edges cross in the drawing.
+        let cases: [([f64; 4], [f64; 4], f64); 14] = [
+            ([0.0, 3.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0], 0.0),
+            ([0.0, 40.0, 0.0, 1.0], [0.0, 40.0, 0.0, 1.0], 0.0),
+            ([0.0, 1.0, 0.0, 1.0], [1.0, 2.0, 0.0, 1.0], 0.0),
+            ([0.0, 1.0, 0.0, 1.0], [1.0, 2.0, 1.0, 2.0], 0.0),
+            ([0.0, 1.0, 0.0, 1.0], [1.0, 3.0, 0.25, 0.5], 0.0),
+            ([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 1e-4),
+            ([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 0.01),
+            ([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 0.2),
+            ([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 1.5),
+            ([0.0, 2.0, 0.0, 1.0], [0.7, 2.3, -0.4, 0.6], 0.003),
+            ([0.0, 2.0, 0.0, 1.0], [0.7, 2.3, -0.4, 0.6], 0.3),
+            ([0.0, 2.0, 0.0, 1.0], [0.5, 1.0, 0.25, 0.5], 0.05),
+            ([0.0, 1.0, 0.0, 1.0], [1.5, 2.5, 0.0, 1.0], 0.02),
+            ([0.0, 30.0, 0.0, 1.0], [0.0, 30.0, 0.0, 1.0], 0.02),
+        ];
+        for (first, second, z) in cases {
+            let a = rectangle(
+                first[0],
+                first[2],
+                0.0,
+                first[1] - first[0],
+                first[3] - first[2],
+            );
+            let b = rectangle(
+                second[0],
+                second[2],
+                z,
+                second[1] - second[0],
+                second[3] - second[2],
+            );
+            let exact = rectangles(first, second, z);
+            let scale = a.area * b.area / (a.radius + b.radius);
+            let error = (pair(&a, &b) - exact).abs() / scale;
+            eprintln!("rectangles {first:?} {second:?} z={z} error={error:e}");
+            assert!(error < 1e-8, "{first:?} {second:?} {z} {error}");
+            assert_eq!(pair(&a, &b), pair(&b, &a), "{first:?} {second:?} {z}");
+        }
+    }
+
+    #[test]
+    fn triangles_and_trapezoids_add_up_to_their_rectangle() {
+        // A 2 by 1 rectangle cut along its diagonal, and cut into two
+        // trapezoids by a sloped line: the parts and twice their mutual
+        // integral are the rectangle's own.
+        let exact = rectangles([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 0.0);
+        let lower = facet(&[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0]]);
+        let upper = facet(&[[0.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        let sum = pair(&lower, &lower) + pair(&upper, &upper) + 2.0 * pair(&lower, &upper);
+        eprintln!("triangles error={:e}", relative(sum, exact));
+        assert!(relative(sum, exact) < 1e-9);
+
+        let left = facet(&[
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [1.25, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let right = facet(&[
+            [0.5, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.25, 1.0, 0.0],
+        ]);
+        let sum = pair(&left, &left) + pair(&right, &right) + 2.0 * pair(&left, &right);
+        eprintln!("trapezoids error={:e}", relative(sum, exact));
+        assert!(relative(sum, exact) < 1e-9);
+
+        // The same across a gap: the two triangles over the whole
+        // rectangle a tenth of its width away.
+        let facing = rectangles([0.0, 2.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], 0.1);
+        let plate = rectangle(0.0, 0.0, 0.1, 2.0, 1.0);
+        let sum = pair(&lower, &plate) + pair(&upper, &plate);
+        eprintln!("triangles over a gap error={:e}", relative(sum, facing));
+        assert!(relative(sum, facing) < 1e-9);
+    }
+
+    #[test]
+    fn separated_pairs_match_a_rule_of_high_order() {
+        // Unit squares in one plane and in facing planes, a wall beside a
+        // face, at centre distances that cover every order of the rule.
+        let unit = rectangle(0.0, 0.0, 0.0, 1.0, 1.0);
+        for shift in [1.9, 2.5, 2.9, 3.5, 4.9, 5.1, 9.0, 42.0, 43.0, 200.0] {
+            for (what, other) in [
+                ("coplanar", rectangle(shift, 0.3, 0.0, 1.0, 1.0)),
+                ("facing", rectangle(shift, 0.3, 0.4, 1.0, 1.0)),
+                (
+                    "wall",
+                    facet(&[
+                        [shift, 0.0, 0.0],
+                        [shift, 1.0, 0.0],
+                        [shift, 1.0, 1.0],
+                        [shift, 0.0, 1.0],
+                    ]),
+                ),
+            ] {
+                let exact = reference(&unit, &other, 24);
+                let error = relative(pair(&unit, &other), exact);
+                eprintln!("{what} shift={shift} error={error:e}");
+                assert!(error < 3e-5, "{what} {shift} {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn panels_that_meet_at_an_angle_match_a_rule_of_high_order() {
+        // A face and a wall that hangs from one of its edges, a short
+        // wall under a long face, two walls round a corner, and a sloped
+        // panel on an edge.
+        let face = rectangle(0.0, 0.0, 0.0, 1.0, 1.0);
+        let wall = facet(&[
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]);
+        let short = facet(&[
+            [0.0, 0.0, -0.2],
+            [1.0, 0.0, -0.2],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]);
+        let corner = facet(&[
+            [1.0, 0.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]);
+        let sloped = facet(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, -0.6, 0.8],
+            [0.0, -0.6, 0.8],
+        ]);
+        let apart = facet(&[
+            [0.0, -0.1, -1.0],
+            [1.0, -0.1, -1.0],
+            [1.0, -0.1, 0.0],
+            [0.0, -0.1, 0.0],
+        ]);
+        for (what, first, second) in [
+            ("face and wall", &face, &wall),
+            ("face and short wall", &face, &short),
+            ("walls round a corner", &wall, &corner),
+            ("face and sloped panel", &face, &sloped),
+            ("face and wall a tenth away", &face, &apart),
+        ] {
+            let one = reference(first, second, 48);
+            let other = reference(second, first, 48);
+            let exact = 0.5 * (one + other);
+            eprintln!(
+                "{what}: reciprocity of the reference {:e}, error {:e}",
+                relative(one, other),
+                relative(pair(first, second), exact)
+            );
+            assert!(relative(one, other) < 1e-7, "{what}");
+            assert!(relative(pair(first, second), exact) < 1e-5, "{what}");
+            assert_eq!(pair(first, second), pair(second, first), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_factor_solves_and_refuses_a_singular_matrix() {
+        // A symmetric positive definite matrix, upper triangle given.
+        let mut matrix = vec![4.0, 2.0, -1.0, 0.0, 3.0, 0.5, 0.0, 0.0, 2.0];
+        let full = [[4.0, 2.0, -1.0], [2.0, 3.0, 0.5], [-1.0, 0.5, 2.0]];
+        let diagonal = factor(&mut matrix, 3).unwrap();
+        assert_eq!(matrix[1], 2.0);
+        assert_eq!(matrix[2], -1.0);
+        assert_eq!(matrix[5], 0.5);
+        let rhs = [1.0, -2.0, 0.25];
+        let x = substitute(&matrix, &diagonal, 3, &rhs);
+        for (row, b) in full.iter().zip(rhs) {
+            let sum: f64 = row.iter().zip(&x).map(|(a, x)| a * x).sum();
+            assert!((sum - b).abs() < 1e-14);
+        }
+        for r in residual(&matrix, 3, &x, &rhs) {
+            assert!(r.abs() < 1e-14);
+        }
+        assert_eq!(residual(&matrix, 3, &[0.0; 3], &rhs), rhs);
+
+        // Two equal rows, an indefinite matrix and a NaN are refused at
+        // the row that shows it.
+        assert_eq!(factor(&mut [1.0, 1.0, 0.0, 1.0], 2), Err(1));
+        assert_eq!(factor(&mut [1.0, 2.0, 0.0, 1.0], 2), Err(1));
+        assert_eq!(factor(&mut [-1.0, 0.0, 0.0, 1.0], 2), Err(0));
+        assert_eq!(factor(&mut [1.0, f64::NAN, 0.0, 1.0], 2), Err(1));
     }
 }
