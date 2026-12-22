@@ -8,6 +8,10 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-22
 
+- **PR #63**: feat: solve panel capacitance in planar dielectric stacks
+- **PR #62**: feat: solve homogeneous Maxwell capacitance from panels
+- **Issue #42** (closed): Add a lossless stratified-medium Green function for planar capacitance
+- **Issue #41** (closed): Solve homogeneous Maxwell capacitance from conductor surface panels
 - **PR #60**: feat: reduce RC networks by TICER node elimination
 - **PR #46**: Bump Repo Skills 0.29.20 -> 0.29.29
 - **Issue #59** (closed): Add TICER reduction for RC networks
