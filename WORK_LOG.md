@@ -6,8 +6,15 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #60**: feat: reduce RC networks by TICER node elimination
+- **PR #46**: Bump Repo Skills 0.29.20 -> 0.29.29
+- **Issue #59** (closed): Add TICER reduction for RC networks
+
 ### 2026-12-21
 
+- **PR #58**: docs: write the roadmap
 - **PR #56**: feat: write multilayer networks as SPICE subcircuits and JSON reports
 - **Issue #52** (closed): Write SPICE subcircuits and JSON reports from multilayer resistance extractions
 - **PR #55**: refactor: write the extraction report through Serde structs
