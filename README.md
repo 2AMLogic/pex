@@ -18,8 +18,11 @@ and via layers from TOML or JSON, and
 invariant checks. `pex::capacitance` computes the Maxwell capacitance matrix
 from conductor surface panels in homogeneous media and lossless planar
 dielectric stacks, and the complex shunt admittance `Y = G + jωC` of the
-conductors over conductive slabs such as a silicon substrate. End-to-end
-layout extraction, capacitor cards in SPICE and SPEF output remain planned.
+conductors over conductive slabs such as a silicon substrate.
+`pex::spice::write_rc_subckt` writes a Maxwell matrix as a SPICE `.subckt`
+of capacitors, and an admittance at its extraction frequency as a narrowband
+RC network, refusing a matrix that no network of passive branches
+reproduces. End-to-end layout extraction and SPEF output remain planned.
 
 ## Why build this
 
@@ -66,7 +69,8 @@ geometry, dielectric stackup descriptions, and
    below a configurable time-constant threshold and preserves DC conductance
    between retained nodes. Elimination can change the total coupling capacitance.
 6. **SPICE `.subckt` and IEEE 1481 SPEF writers (SPICE `.subckt`
-   implemented)** with back-annotated port mapping and JSON extraction
+   implemented for resistor, capacitor and narrowband RC networks)** with
+   back-annotated port mapping and JSON extraction
    reports; the SPEF writer waits for the capacitance extractor.
 
 ## Correctness
@@ -88,6 +92,19 @@ bit, the subcircuit and the JSON report are byte for byte deterministic, and
 with ngspice on `PATH` the port currents of the written subcircuit match the
 columns of that matrix, for a single-layer and for a multilayer extraction
 alike.
+
+`cargo test --test capacitance -- spice ngspice` checks the subcircuits that
+`pex::spice::write_rc_subckt` writes from the capacitance solves: the
+capacitor cards rebuild the Maxwell matrix, and the resistor and capacitor
+cards the `G` and `C_eff` of an admittance, each within `1e-12` of the
+largest diagonal entry; the bytes and the port mapping are deterministic; a
+matrix that no network of passive branches reproduces, positive
+semidefinite or not, is refused with the branch named; and with ngspice on
+`PATH` the complex currents entering the ports of the written network in an
+AC analysis at the extraction frequency, one port at 1 V and the others at
+0 V, match every column of `Y` within `1e-9` of the largest magnitude of the
+column, for a lossless capacitor network over a grounded and over an open
+backside and for lossy networks over a grounded substrate.
 
 ## Licence
 

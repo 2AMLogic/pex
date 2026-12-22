@@ -6,9 +6,10 @@
 //! test cites and for the sheet current density, never for the ohms.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::process::Command;
 
+mod common;
+
+use common::ngspice_on_path;
 use pex::resistance::{
     extract, Conductor, Diagnostics, Error, Extraction, MeshControl, Point, RefineRegion,
     ResistorEdge, Solver, Terminal,
@@ -2552,15 +2553,6 @@ fn parse_json(text: &str) -> serde_json::Result<Value> {
     serde_json::from_str(text)
 }
 
-/// Whether `ngspice` can be started from `PATH`.
-fn ngspice_on_path() -> bool {
-    match Command::new("ngspice").arg("--version").output() {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => panic!("cannot start ngspice: {error}"),
-    }
-}
-
 /// The vectors of the ASCII raw file `raw` that ngspice wrote for one
 /// operating point, by name: the `Variables:` section lists them in order,
 /// and the `Values:` section one line per value, the first behind the point
@@ -2605,54 +2597,30 @@ fn raw_point(raw: &str) -> Vec<(String, f64)> {
 /// is driven through its own voltage source to ground; ngspice reports the
 /// current that flows through a source from its positive to its negative
 /// node, so the current entering the port is its negative.
-static NGSPICE_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-use std::sync::atomic::Ordering;
-
 fn ngspice_port_currents(text: &str, driven: usize) -> Vec<f64> {
     let subckt = parse_subckt(text);
     let ports = &subckt.ports;
     let sources: Vec<String> = (0..ports.len()).map(|s| format!("vdrive{s}")).collect();
-    let dir = std::env::temp_dir().join(format!(
-        "pex-ngspice-{}-{}",
-        std::process::id(),
-        NGSPICE_RUN.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let raw = dir.join("op.raw");
-    let mut deck = text.to_string();
-    // The instance nodes are independent of the port names, which may be
-    // names that ngspice reads as ground inside a deck.
-    let outer: Vec<String> = (0..ports.len()).map(|s| format!("drive{s}")).collect();
-    writeln!(deck, "x1 {} {}", outer.join(" "), subckt.name).unwrap();
-    for (s, source) in sources.iter().enumerate() {
-        writeln!(deck, "{source} {} 0 {}", outer[s], u8::from(s == driven)).unwrap();
-    }
     let vectors: Vec<String> = sources.iter().map(|s| format!("i({s})")).collect();
-    write!(
-        deck,
-        ".control\nop\nset filetype=ascii\nwrite {} {}\n.endc\n.end\n",
-        raw.display(),
-        vectors.join(" ")
-    )
-    .unwrap();
-    let path = dir.join("deck.cir");
-    fs::write(&path, &deck).unwrap();
-    let output = Command::new("ngspice")
-        .arg("-b")
-        .arg(&path)
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    let point = fs::read_to_string(&raw).map(|raw| raw_point(&raw));
-    fs::remove_dir_all(&dir).unwrap();
-    let point = point.unwrap_or_else(|error| {
-        panic!(
-            "ngspice wrote no operating point ({error}), exit status {}:\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+    let raw = common::ngspice_raw(|raw| {
+        let mut deck = text.to_string();
+        // The instance nodes are independent of the port names, which may be
+        // names that ngspice reads as ground inside a deck.
+        let outer: Vec<String> = (0..ports.len()).map(|s| format!("drive{s}")).collect();
+        writeln!(deck, "x1 {} {}", outer.join(" "), subckt.name).unwrap();
+        for (s, source) in sources.iter().enumerate() {
+            writeln!(deck, "{source} {} 0 {}", outer[s], u8::from(s == driven)).unwrap();
+        }
+        write!(
+            deck,
+            ".control\nop\nset filetype=ascii\nwrite {} {}\n.endc\n.end\n",
+            raw.display(),
+            vectors.join(" ")
         )
+        .unwrap();
+        deck
     });
+    let point = raw_point(&raw);
     sources
         .iter()
         .map(|source| {

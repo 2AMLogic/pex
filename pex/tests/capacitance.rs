@@ -1,6 +1,7 @@
 //! Geometry, refinement and validation fixtures for `pex::capacitance`,
 //! and its field solve against closed forms, published capacitances and
-//! the references of `pex::benchmarks`.
+//! the references of `pex::benchmarks`, and the SPICE subcircuit that
+//! `pex::spice` writes from its Maxwell matrices and admittances.
 //!
 //! Every length in this file is a micrometre, drawn in a database unit of
 //! 1 nm. The mesh hands back metres; a summed panel area is checked
@@ -10,8 +11,12 @@
 
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
+mod common;
+
+use common::{ngspice_on_path, ngspice_raw};
 use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, Admittance, Backside, Boundary, Error,
@@ -19,6 +24,7 @@ use pex::capacitance::{
     StratifiedMedium, Surface, SurfaceConvention, EPSILON_0,
 };
 use pex::resistance::Point;
+use pex::spice::{node_names, write_rc_subckt, Error as SpiceError, Shunt};
 use pex::stackup::Stackup;
 use pex::verify;
 
@@ -3616,4 +3622,1197 @@ fn lossy_meshed_solid_with_walls_is_passive_and_meets_the_lossless_limit() {
     // and the conductance below σ/ε of the lossless capacitance.
     assert!(g > 0.0 && g < b);
     assert!(g < sigma / (4.0 * EPSILON_0) * reference);
+}
+
+/// Two 1 µm squares on the oxide over the silicon, at `(0, 0)` and
+/// `(2, 0)` µm, one panel each: a two-port fixture whose ports couple
+/// through the lossy substrate. The first port is named as the ground node.
+fn two_sheets() -> PanelMesh {
+    let square =
+        |conductor: usize, x: f64| sheet(conductor, &[0.0, 1.0], &[0.0, 1.0], (x, 0.0), 4.0);
+    named(&["0", "right"], [square(0, 0.0), square(1, 2.0)].concat())
+}
+
+/// Three 1 µm squares on the oxide at `(0, 0)`, `(3, 0)` and `(0, 3)` µm,
+/// one panel each, their ports named as the ground node of ngspice and its
+/// two aliases: three ports that couple through the lossy substrate with no
+/// conductor bridging them, so every coupling is a passive branch.
+fn three_sheets() -> PanelMesh {
+    let square =
+        |conductor: usize, at: (f64, f64)| sheet(conductor, &[0.0, 1.0], &[0.0, 1.0], at, 4.0);
+    named(
+        &["0", "gnd", "NuLl"],
+        [
+            square(0, (0.0, 0.0)),
+            square(1, (3.0, 0.0)),
+            square(2, (0.0, 3.0)),
+        ]
+        .concat(),
+    )
+}
+
+/// A shunt matrix written to SPICE may have a branch below zero by this
+/// fraction of the largest diagonal entry of its matrix, the rounding of
+/// the solve, and no more; the writer documents the same tolerance. The
+/// matrices rebuilt from the written cards meet the extracted ones within
+/// it.
+const SPICE_BRANCH_RTOL: f64 = 1e-12;
+
+/// Relative tolerance of a port current that ngspice reports, at the
+/// extraction frequency, against the column of the admittance, to the
+/// largest magnitude of the column: ngspice solves the written linear
+/// network directly and writes sixteen digits, so the difference is its
+/// rounding.
+const NGSPICE_RTOL: f64 = 1e-9;
+
+/// An admittance of `ports` at `frequency_hz` with the given matrices, as
+/// `solve_admittance` would return it.
+fn admittance(
+    ports: &[&str],
+    frequency_hz: f64,
+    conductance: &[Vec<f64>],
+    capacitance: &[Vec<f64>],
+) -> Admittance {
+    Admittance {
+        conductors: ports.iter().map(|&name| name.to_owned()).collect(),
+        frequency_hz,
+        conductance: conductance.to_vec(),
+        capacitance: capacitance.to_vec(),
+    }
+}
+
+/// A positive definite two-port matrix with a strict coupling, of the
+/// order of a capacitance in farads or of a small conductance in siemens.
+fn unit2() -> Vec<Vec<f64>> {
+    vec![vec![1.0, -0.25], vec![-0.25, 2.0]]
+}
+
+/// A positive definite three-port matrix with strict couplings.
+fn unit3() -> Vec<Vec<f64>> {
+    vec![
+        vec![1.0, -0.25, 0.0],
+        vec![-0.25, 1.0, -0.5],
+        vec![0.0, -0.5, 1.0],
+    ]
+}
+
+/// The largest diagonal entry of a matrix.
+fn largest_diagonal(matrix: &[Vec<f64>]) -> f64 {
+    (0..matrix.len()).map(|i| matrix[i][i]).fold(0.0, f64::max)
+}
+
+/// The cards of a written RC subcircuit, read back.
+struct RcSubckt {
+    name: String,
+    ports: Vec<String>,
+    /// The comment lines before the `.subckt` card.
+    header: Vec<String>,
+    /// Name of each resistor card, its two nodes and its resistance in ohms.
+    resistors: Vec<(String, String, String, f64)>,
+    /// Name of each capacitor card, its two nodes and its capacitance in
+    /// farads.
+    capacitors: Vec<(String, String, String, f64)>,
+}
+
+/// Reads back the cards of a written RC subcircuit. Every line is a
+/// comment before the `.subckt` card or, up to the `.ends` card, one
+/// resistor or capacitor card of a name, two nodes and a value.
+fn parse_rc_subckt(text: &str) -> RcSubckt {
+    let mut subckt = RcSubckt {
+        name: String::new(),
+        ports: Vec::new(),
+        header: Vec::new(),
+        resistors: Vec::new(),
+        capacitors: Vec::new(),
+    };
+    let (mut started, mut ended) = (false, false);
+    for line in text.lines() {
+        assert!(!line.contains('\r') && !line.is_empty(), "{line:?}");
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens.as_slice() {
+            [card, name, ports @ ..] if card.eq_ignore_ascii_case(".subckt") => {
+                assert!(!started && !ended, "a second .subckt card: {line}");
+                started = true;
+                subckt.name = (*name).to_string();
+                subckt.ports = ports.iter().map(|&p| p.to_string()).collect();
+            }
+            [card, name] if card.eq_ignore_ascii_case(".ends") => {
+                assert!(started && !ended, "{line}");
+                assert_eq!(*name, subckt.name, ".ends does not match .subckt");
+                ended = true;
+            }
+            [comment, ..] if comment.starts_with('*') => {
+                assert!(!started, "a comment inside the subcircuit: {line}");
+                subckt.header.push(line.to_string());
+            }
+            [card, a, b, value] if started && !ended && card.starts_with(['r', 'R']) => {
+                subckt.resistors.push((
+                    card.to_string(),
+                    a.to_string(),
+                    b.to_string(),
+                    value.parse::<f64>().unwrap(),
+                ));
+            }
+            [card, a, b, value] if started && !ended && card.starts_with(['c', 'C']) => {
+                subckt.capacitors.push((
+                    card.to_string(),
+                    a.to_string(),
+                    b.to_string(),
+                    value.parse::<f64>().unwrap(),
+                ));
+            }
+            _ => panic!("unexpected card: {line}"),
+        }
+    }
+    assert!(ended, "no .ends card:\n{text}");
+    subckt
+}
+
+/// The branches of a matrix by the convention of the writer, in card
+/// order: between ports `i < j` the negative of the mean of the two
+/// reciprocal entries, then from each port to ground its row sum. A branch
+/// that is not positive is left out.
+fn branches(matrix: &[Vec<f64>]) -> Vec<(usize, Option<usize>, f64)> {
+    let n = matrix.len();
+    let mut branches = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            let value = -matrix[i][j].midpoint(matrix[j][i]);
+            if value > 0.0 {
+                branches.push((i, Some(j), value));
+            }
+        }
+    }
+    for (i, row) in matrix.iter().enumerate() {
+        let value = row.iter().sum();
+        if value > 0.0 {
+            branches.push((i, None, value));
+        }
+    }
+    branches
+}
+
+/// Panics unless the `R` or the `C` cards of `subckt` are one card per
+/// branch of `branches`, in order and numbered from 1, between the nodes of
+/// the two ports or of the port and the reference `0`, with a resistance of
+/// `1/g` ohm or the capacitance in farads, each reading back bit for bit.
+fn assert_cards(kind: char, subckt: &RcSubckt, branches: &[(usize, Option<usize>, f64)]) {
+    let cards = if kind == 'R' {
+        &subckt.resistors
+    } else {
+        &subckt.capacitors
+    };
+    assert_eq!(cards.len(), branches.len(), "{kind} cards");
+    for (k, (card, &(first, second, value))) in cards.iter().zip(branches).enumerate() {
+        assert_eq!(card.0, format!("{kind}{}", k + 1));
+        assert_eq!(card.1, subckt.ports[first], "{card:?}");
+        let node = second.map_or("0".to_string(), |s| subckt.ports[s].clone());
+        assert_eq!(card.2, node, "{card:?}");
+        let written = if kind == 'R' { 1.0 / value } else { value };
+        assert!(card.3.is_finite() && card.3 > 0.0, "{card:?}");
+        assert_eq!(card.3.to_bits(), written.to_bits(), "{card:?}");
+    }
+}
+
+/// The nodal matrix that cards rebuild, each adding its branch value,
+/// `branch` of its card value, to the two diagonal entries and subtracting
+/// it from the two off-diagonal ones. A card to the reference `0` reaches
+/// ground, which is the last node with `ground` and is left out without.
+fn branch_matrix(
+    ports: &[String],
+    cards: &[(String, String, String, f64)],
+    branch: fn(f64) -> f64,
+    ground: bool,
+) -> Vec<Vec<f64>> {
+    let n = ports.len();
+    let mut matrix = vec![vec![0.0; n + usize::from(ground)]; n + usize::from(ground)];
+    for (_, a, b, value) in cards {
+        let a = ports.iter().position(|p| p == a).unwrap();
+        let value = branch(*value);
+        matrix[a][a] += value;
+        if b == "0" {
+            if ground {
+                matrix[n][n] += value;
+                matrix[a][n] -= value;
+                matrix[n][a] -= value;
+            }
+        } else {
+            let b = ports.iter().position(|p| p == b).unwrap();
+            matrix[b][b] += value;
+            matrix[a][b] -= value;
+            matrix[b][a] -= value;
+        }
+    }
+    matrix
+}
+
+/// Panics unless every entry of the square leading block of `got` is the
+/// entry of `want`, within `SPICE_BRANCH_RTOL` of the largest diagonal
+/// entry of `want`.
+fn assert_block(label: &str, got: &[Vec<f64>], want: &[Vec<f64>], what: &str) {
+    let n = want.len();
+    assert!(
+        got.len() >= n && got.iter().all(|row| row.len() >= n),
+        "{label}"
+    );
+    let scale = largest_diagonal(want);
+    for i in 0..n {
+        for j in 0..n {
+            assert!(
+                (got[i][j] - want[i][j]).abs() <= SPICE_BRANCH_RTOL * scale,
+                "{label}: {what}[{i}][{j}] reads back {} against {}",
+                got[i][j],
+                want[i][j]
+            );
+        }
+    }
+}
+
+/// Writes `shunt` as the subcircuit `name`, reads the cards back and checks
+/// that they are the branch network of its matrices: the ports in port
+/// order under the documented node names; one card per positive branch,
+/// pairs then ground, its value reading back bit for bit; the capacitance
+/// matrix and the conductance matrix rebuilt from the cards are the
+/// extracted ones within `SPICE_BRANCH_RTOL` of their largest diagonal
+/// entry, and pass the `pex::verify` checks of a Maxwell matrix and of a
+/// full conductance Laplacian, ground included.
+fn assert_rc_round_trip(label: &str, shunt: &impl Shunt, name: &str) -> RcSubckt {
+    let text = write_rc_subckt(shunt, name).unwrap();
+    let subckt = parse_rc_subckt(&text);
+    let ports = shunt.ports();
+    assert_eq!(subckt.name, name, "{label}");
+    assert_eq!(subckt.ports, node_names(ports).unwrap(), "{label}: {text}");
+
+    let capacitance = shunt.capacitance();
+    assert_cards('C', &subckt, &branches(capacitance));
+    let maxwell = branch_matrix(&subckt.ports, &subckt.capacitors, |c| c, false);
+    assert_block(label, &maxwell, capacitance, "C");
+    verify::capacitance(&maxwell, 0.0).unwrap();
+
+    match shunt.conductance() {
+        None => assert!(subckt.resistors.is_empty(), "{label}: {text}"),
+        Some(conductance) => {
+            assert_cards('R', &subckt, &branches(conductance));
+            let laplacian = branch_matrix(&subckt.ports, &subckt.resistors, |r| 1.0 / r, true);
+            assert_block(label, &laplacian, conductance, "G");
+            verify::conductance(
+                &laplacian,
+                SPICE_BRANCH_RTOL * largest_diagonal(conductance),
+            )
+            .unwrap();
+        }
+    }
+    subckt
+}
+
+#[test]
+fn spice_capacitance_subckt_is_the_branch_network_of_the_maxwell_matrix() {
+    // The Maxwell matrix of the homogeneous solve and of the stratified
+    // solve: capacitor cards alone, `-C[i][j]` between two ports and the
+    // row sum from each port to ground, and nothing else.
+    for surface in CONVENTIONS {
+        let panels = three_conductors(surface, [0, 1, 2, 3]);
+        for (what, medium) in [("open", OPEN), ("grounded", over_ground(1.0, 0.0))] {
+            let maxwell = solved(&panels, &medium);
+            let label = format!("{surface:?}, {what}, three conductors");
+            let subckt = assert_rc_round_trip(&label, &maxwell, "maxwell");
+            assert!(subckt.resistors.is_empty(), "{label}");
+            // Neighbours: every coupling and every capacitance to ground
+            // is strict, so there is a card for each.
+            assert_eq!(subckt.capacitors.len(), 6, "{label}");
+        }
+    }
+    let ports = three_ports();
+    for back in [Backside::Ground, Backside::Open { epsilon_r: 1.0 }] {
+        let medium = StratifiedMedium::new(&three_port_stack(0.0), 1.0, back).unwrap();
+        let maxwell = solve_stratified(&ports, &medium, &SolveControl::default()).unwrap();
+        assert_rc_round_trip("stratified three ports", &maxwell, "caps");
+        // The same lossless stack through the admittance solve: no
+        // conductance, so still capacitors alone, and the same cards.
+        let y = lossy_solve(&ports, &medium, 1e9);
+        assert!(y.conductance.iter().flatten().all(|g| g.to_bits() == 0));
+        let subckt = assert_rc_round_trip("lossless admittance", &y, "caps");
+        assert!(subckt.resistors.is_empty());
+        assert_eq!(subckt.capacitors.len(), 6);
+        let maxwell_subckt = parse_rc_subckt(&write_rc_subckt(&maxwell, "caps").unwrap());
+        assert_eq!(subckt.capacitors, maxwell_subckt.capacitors);
+    }
+}
+
+#[test]
+fn spice_rc_subckt_is_the_branch_network_of_the_admittance() {
+    // Over a grounded lossy substrate: G and C_eff both have negative
+    // couplings and positive row sums, so each is a passive branch network,
+    // and the cards rebuild both matrices.
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    let medium =
+        StratifiedMedium::new(&three_port_stack(SIGMA_10_OHM_CM), 1.0, Backside::Ground).unwrap();
+    for (label, panels, frequency_hz) in [
+        ("three sheets at relaxation", three_sheets(), relaxation),
+        ("three sheets at 1 GHz", three_sheets(), 1e9),
+        ("two sheets at relaxation", two_sheets(), relaxation),
+        ("two sheets at 1 GHz", two_sheets(), 1e9),
+    ] {
+        let y = lossy_solve(&panels, &medium, frequency_hz);
+        check_admittance(&panels, &y, frequency_hz, true, label);
+        let subckt = assert_rc_round_trip(label, &y, "rc");
+        let n = panels.conductors.len();
+        let strict = n * (n + 1) / 2;
+        assert_eq!(subckt.resistors.len(), strict, "{label}");
+        assert_eq!(subckt.capacitors.len(), strict, "{label}");
+        for (i, row) in y.conductance.iter().enumerate() {
+            eprintln!(
+                "{label}: G row {i} {row:?} S, row sum {} S; C_eff row {:?} F",
+                row.iter().sum::<f64>(),
+                y.capacitance[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn spice_rc_subckt_refuses_a_matrix_that_is_not_a_branch_network() {
+    // The bridged three ports at the relaxation frequency: G is positive
+    // definite and the invariants of the admittance hold, yet the current
+    // into `left` rises with the voltage of `right`, a coupling no passive
+    // branch can carry. The error names the coupling, and the admittance
+    // is left as extracted.
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    let panels = three_ports();
+    let medium =
+        StratifiedMedium::new(&three_port_stack(SIGMA_10_OHM_CM), 1.0, Backside::Ground).unwrap();
+    let y = lossy_solve(&panels, &medium, relaxation);
+    check_admittance(&panels, &y, relaxation, true, "bridged ports");
+    assert!(positive_definite(&y.conductance));
+    assert!(y.conductance[0][1] > 0.0 && y.conductance[1][0] > 0.0);
+    let kept = y.clone();
+    let coupling = y.conductance[0][1].midpoint(y.conductance[1][0]);
+    let expected = SpiceError::NegativeBranch {
+        field: "conductance",
+        first: 0,
+        second: Some(1),
+        value: -coupling,
+        tolerance: 1e-12 * largest_diagonal(&y.conductance),
+    };
+    assert_eq!(write_rc_subckt(&y, "rc"), Err(expected.clone()));
+    assert_eq!(
+        expected.to_string(),
+        format!(
+            "branch conductance between ports 0 and 1 is {:e}, below zero by more than the \
+             tolerance {:e}: not a passive branch network",
+            -coupling,
+            1e-12 * largest_diagonal(&y.conductance)
+        )
+    );
+    assert_eq!(y, kept);
+
+    // Over an open lossy substrate the two sheets couple in C_eff with the
+    // wrong sign for a capacitor, whatever the conductance.
+    let open = StratifiedMedium::new(
+        &three_port_stack(SIGMA_10_OHM_CM),
+        1.0,
+        Backside::Open { epsilon_r: 1.0 },
+    )
+    .unwrap();
+    let sheets = two_sheets();
+    let y = lossy_solve(&sheets, &open, 1e9);
+    check_admittance(&sheets, &y, 1e9, true, "two sheets, open");
+    assert!(y.capacitance[0][1] > 0.0 && y.capacitance[1][0] > 0.0);
+    assert_eq!(
+        write_rc_subckt(&y, "rc"),
+        Err(SpiceError::NegativeBranch {
+            field: "capacitance",
+            first: 0,
+            second: Some(1),
+            value: -y.capacitance[0][1].midpoint(y.capacitance[1][0]),
+            tolerance: 1e-12 * largest_diagonal(&y.capacitance),
+        })
+    );
+
+    // Hand-made matrices: positive semidefinite is not enough, and a
+    // matrix that is not reciprocal is no branch network either.
+    let valid = unit2();
+    let unit = unit3();
+    let (asymmetric, coupled, earthed) = (
+        vec![vec![1.0, -0.3], vec![-0.5, 1.0]],
+        vec![vec![2.0, 1.0], vec![1.0, 2.0]],
+        vec![
+            vec![1.0, -2.0, 0.0],
+            vec![-2.0, 5.5, -1.0],
+            vec![0.0, -1.0, 1.0],
+        ],
+    );
+    assert!(positive_definite(&coupled) && positive_definite(&earthed));
+    for (ports, capacitance, conductance, expected) in [
+        (
+            &["a", "b"][..],
+            &valid,
+            &asymmetric,
+            SpiceError::NotReciprocal {
+                field: "conductance",
+                first: 0,
+                second: 1,
+                difference: 0.2,
+                tolerance: 1e-12,
+            },
+        ),
+        (
+            &["a", "b"][..],
+            &valid,
+            &coupled,
+            SpiceError::NegativeBranch {
+                field: "conductance",
+                first: 0,
+                second: Some(1),
+                value: -1.0,
+                tolerance: 2e-12,
+            },
+        ),
+        (
+            &["a", "b", "c"][..],
+            &unit,
+            &earthed,
+            SpiceError::NegativeBranch {
+                field: "conductance",
+                first: 0,
+                second: None,
+                value: -1.0,
+                tolerance: 1e-12 * 5.5,
+            },
+        ),
+        (
+            &["a", "b"][..],
+            &coupled,
+            &valid,
+            SpiceError::NegativeBranch {
+                field: "capacitance",
+                first: 0,
+                second: Some(1),
+                value: -1.0,
+                tolerance: 2e-12,
+            },
+        ),
+    ] {
+        let y = admittance(ports, 1e9, conductance, capacitance);
+        assert_eq!(
+            write_rc_subckt(&y, "rc"),
+            Err(expected.clone()),
+            "{ports:?}"
+        );
+        assert_eq!(y.conductance, *conductance);
+        assert_eq!(y.capacitance, *capacitance);
+    }
+    assert_eq!(
+        SpiceError::NotReciprocal {
+            field: "capacitance",
+            first: 1,
+            second: 2,
+            difference: 0.25,
+            tolerance: 1e-15,
+        }
+        .to_string(),
+        "capacitance entries (1, 2) and (2, 1) differ by 0.25, more than the tolerance 1e-15"
+    );
+
+    // A branch below zero by no more than the tolerance is rounding: it is
+    // written as no card. The tolerance is relative to the largest diagonal
+    // entry, here 1.
+    let within = -(1.0 + 5e-13);
+    let beyond = -(1.0 + 2e-12);
+    for (off_diagonal, resistors, expected) in [
+        (5e-13, 2, None),
+        (
+            2e-12,
+            0,
+            Some(SpiceError::NegativeBranch {
+                field: "conductance",
+                first: 0,
+                second: Some(1),
+                value: -2e-12,
+                tolerance: 1e-12,
+            }),
+        ),
+        (within, 1, None),
+        (
+            beyond,
+            0,
+            Some(SpiceError::NegativeBranch {
+                field: "conductance",
+                first: 0,
+                second: None,
+                value: 1.0 + beyond,
+                tolerance: 1e-12,
+            }),
+        ),
+    ] {
+        let conductance = vec![vec![1.0, off_diagonal], vec![off_diagonal, 1.0]];
+        let y = admittance(&["a", "b"], 1e9, &conductance, &valid);
+        let written = write_rc_subckt(&y, "rc");
+        match expected {
+            None => {
+                let subckt = parse_rc_subckt(&written.unwrap());
+                assert_eq!(subckt.resistors.len(), resistors, "{off_diagonal}");
+            }
+            Some(expected) => assert_eq!(written, Err(expected), "{off_diagonal}"),
+        }
+    }
+}
+
+/// The branch that the card of a branch of `value` carries: a capacitor
+/// its capacitance, a resistor the reciprocal of the resistance `1/g` on
+/// its card.
+fn carried(field: &str, value: f64) -> f64 {
+    if field == "conductance" {
+        1.0 / (1.0 / value)
+    } else {
+        value
+    }
+}
+
+#[test]
+fn spice_rc_subckt_refuses_rounding_that_adds_up_beyond_the_tolerance() {
+    // Three ports with the same coupling between every two, of the sign no
+    // passive branch carries. Within the tolerance of 1e-12 of the largest
+    // diagonal entry, here 1, each is rounding and has no card, yet each
+    // stays in the row sums that are the branches to ground.
+    let coupled = |coupling: f64| {
+        vec![
+            vec![1.0, coupling, coupling],
+            vec![coupling, 1.0, coupling],
+            vec![coupling, coupling, 1.0],
+        ]
+    };
+    let ports = ["a", "b", "c"];
+    let valid = unit3();
+    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
+        conductors: ports.iter().map(|&name| name.to_owned()).collect(),
+        matrix: matrix.to_vec(),
+        charges: Vec::new(),
+    };
+
+    // Two couplings of 7.5e-13 in a row: no branch is beyond the
+    // tolerance, and the diagonal entry that the three cards to ground
+    // carry is 1.5e-12 from the matrix.
+    let beyond = coupled(7.5e-13);
+    let row_sum: f64 = beyond[0].iter().sum();
+    assert!(beyond[0][1] < SPICE_BRANCH_RTOL && row_sum - 1.0 > SPICE_BRANCH_RTOL);
+    let expected = |field: &'static str| SpiceError::NotRepresented {
+        field,
+        row: 0,
+        column: 0,
+        written: carried(field, row_sum),
+        extracted: 1.0,
+        tolerance: 1e-12,
+    };
+    for (conductance, capacitance, field) in [
+        (&beyond, &beyond, "conductance"),
+        (&beyond, &valid, "conductance"),
+        (&valid, &beyond, "capacitance"),
+    ] {
+        let y = admittance(&ports, 1e9, conductance, capacitance);
+        let kept = y.clone();
+        assert_eq!(write_rc_subckt(&y, "rc"), Err(expected(field)), "{field}");
+        // Nothing is adjusted to fit: the admittance is as extracted.
+        assert_eq!(y, kept);
+    }
+    assert_eq!(
+        write_rc_subckt(&maxwell(&beyond), "rc"),
+        Err(expected("capacitance"))
+    );
+    assert_eq!(
+        SpiceError::NotRepresented {
+            field: "capacitance",
+            row: 2,
+            column: 1,
+            written: 0.0,
+            extracted: 2.5e-15,
+            tolerance: 1e-15,
+        }
+        .to_string(),
+        "the cards of capacitance carry 0 at entry (2, 1) against the extracted 2.5e-15, \
+         further apart than the tolerance 1e-15: the branches are not the matrix"
+    );
+
+    // Two couplings of 2.5e-13 add up to 5e-13, within the tolerance: the
+    // three cards to ground of each matrix are written and rebuild it.
+    let within = coupled(2.5e-13);
+    let subckt = assert_rc_round_trip(
+        "rounding within the tolerance",
+        &admittance(&ports, 1e9, &within, &within),
+        "rc",
+    );
+    assert_eq!((subckt.resistors.len(), subckt.capacitors.len()), (3, 3));
+    let subckt = assert_rc_round_trip("rounding within the tolerance", &maxwell(&within), "rc");
+    assert_eq!((subckt.resistors.len(), subckt.capacitors.len()), (0, 3));
+
+    // The mean of two reciprocal entries can be rounding where one of them
+    // is not: 5e-13 and 1.3e-12 agree within the tolerance and their mean
+    // of 9e-13 has no card, which leaves entry (1, 0) 1.3e-12 from the
+    // zero that the cards carry.
+    let uneven = vec![vec![1.0, 5e-13], vec![1.3e-12, 1.0]];
+    let pair = unit2();
+    for (conductance, capacitance, field) in [
+        (&uneven, &pair, "conductance"),
+        (&pair, &uneven, "capacitance"),
+    ] {
+        assert_eq!(
+            write_rc_subckt(
+                &admittance(&["a", "b"], 1e9, conductance, capacitance),
+                "rc"
+            ),
+            Err(SpiceError::NotRepresented {
+                field,
+                row: 1,
+                column: 0,
+                written: 0.0,
+                extracted: 1.3e-12,
+                tolerance: 1e-12,
+            }),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn spice_rc_subckt_refuses_what_it_cannot_write() {
+    let valid = unit2();
+    let y = admittance(&["a", "b"], 1e9, &valid, &valid);
+    let maxwell = Maxwell {
+        conductors: vec!["a".to_owned(), "b".to_owned()],
+        matrix: valid.clone(),
+        charges: Vec::new(),
+    };
+    for name in [
+        "", "1rc", "r c", "rc.x", "_r", "rc\u{e9}", "rc\n", "gnd", "Gnd",
+    ] {
+        let expected = SpiceError::InvalidSubcircuitName(name.to_string());
+        assert_eq!(write_rc_subckt(&y, name), Err(expected.clone()), "{name:?}");
+        assert_eq!(write_rc_subckt(&maxwell, name), Err(expected), "{name:?}");
+    }
+
+    // Ports collide under the node name rule as terminals do.
+    for (ports, first, second, node) in [
+        (&["Left", "left"][..], 0, 1, "left"),
+        (&["n1", "1"][..], 0, 1, "n1"),
+        (&["a-b", "a_b"][..], 0, 1, "a_b"),
+        (&["a", "b", "B"][..], 1, 2, "B"),
+    ] {
+        let y = admittance(ports, 1e9, &valid, &valid);
+        let expected = SpiceError::NodeNameCollision {
+            first,
+            second,
+            node: node.to_string(),
+        };
+        assert_eq!(write_rc_subckt(&y, "rc"), Err(expected), "{ports:?}");
+    }
+    assert_eq!(
+        write_rc_subckt(
+            &Maxwell {
+                conductors: vec!["x".to_owned(), "b".to_owned(), "B".to_owned()],
+                matrix: unit3(),
+                charges: Vec::new()
+            },
+            "rc"
+        ),
+        Err(SpiceError::NodeNameCollision {
+            first: 1,
+            second: 2,
+            node: "B".to_string()
+        })
+    );
+    // The subcircuit name is checked before the ports, and the ports
+    // before any matrix is read.
+    let broken = admittance(&["Left", "left"], f64::NAN, &[], &[]);
+    assert_eq!(
+        write_rc_subckt(&broken, "gnd"),
+        Err(SpiceError::InvalidSubcircuitName("gnd".to_string()))
+    );
+    assert_eq!(
+        write_rc_subckt(&broken, "rc"),
+        Err(SpiceError::NodeNameCollision {
+            first: 0,
+            second: 1,
+            node: "left".to_string()
+        })
+    );
+
+    // A number that is not finite names its matrix entry, row-major, or
+    // the frequency.
+    for (field, row, column, value) in [
+        ("conductance", 0, 1, f64::NAN),
+        ("capacitance", 1, 0, f64::INFINITY),
+    ] {
+        let (mut g, mut c) = (valid.clone(), valid.clone());
+        let index = row * 2 + column;
+        if field == "conductance" {
+            g[row][column] = value;
+        } else {
+            c[row][column] = value;
+        }
+        let mut written = vec![write_rc_subckt(&admittance(&["a", "b"], 1e9, &g, &c), "rc")];
+        if field == "capacitance" {
+            written.push(write_rc_subckt(
+                &Maxwell {
+                    conductors: vec!["a".to_owned(), "b".to_owned()],
+                    matrix: c,
+                    charges: Vec::new(),
+                },
+                "rc",
+            ));
+        }
+        // Bit for bit, as a NaN is not equal to itself.
+        for written in written {
+            assert!(
+                matches!(
+                    written,
+                    Err(SpiceError::NonFinite { field: f, index: Some(i), value: v })
+                        if f == field && i == index && v.to_bits() == value.to_bits()
+                ),
+                "{field}[{row}][{column}]"
+            );
+        }
+    }
+    for frequency_hz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            write_rc_subckt(
+                &admittance(&["a", "b"], frequency_hz, &valid, &valid),
+                "rc"
+            ),
+            Err(SpiceError::NonFinite { field: "frequency", index: None, value })
+                if value.to_bits() == frequency_hz.to_bits()
+        ));
+    }
+    // A conductance so small that its resistance overflows.
+    let tiny = vec![vec![1.0, -1e-320], vec![-1e-320, 1.0]];
+    assert_eq!(
+        write_rc_subckt(&admittance(&["a", "b"], 1e9, &tiny, &valid), "rc"),
+        Err(SpiceError::NonFinite {
+            field: "resistance",
+            index: Some(0),
+            value: f64::INFINITY
+        })
+    );
+}
+
+#[test]
+fn spice_rc_subckt_refuses_finite_entries_that_overflow() {
+    // Every entry is finite, and the coupling of 1e295 is within the
+    // tolerance of 1e-12 of the diagonal entry, the largest binary64
+    // number, so it is rounding with no card. The row sum overflows: the
+    // branch to ground would be a capacitor of `inf` farads and, its
+    // conductance inverted, a resistor of 0 ohm.
+    let huge = vec![vec![f64::MAX, 1e295], vec![1e295, f64::MAX]];
+    assert!(huge.iter().flatten().all(|entry| entry.is_finite()));
+    assert!(huge[0][1] < SPICE_BRANCH_RTOL * largest_diagonal(&huge));
+    assert_eq!(huge[0].iter().sum::<f64>(), f64::INFINITY);
+    let valid = unit2();
+    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
+        conductors: vec!["a".to_owned(), "b".to_owned()],
+        matrix: matrix.to_vec(),
+        charges: Vec::new(),
+    };
+    let overflow = |field: &'static str, port: usize, value: f64| SpiceError::NonFinite {
+        field,
+        index: Some(port),
+        value,
+    };
+    for (conductance, capacitance, field) in [
+        (&huge, &huge, "conductance_row_sum"),
+        (&huge, &valid, "conductance_row_sum"),
+        (&valid, &huge, "capacitance_row_sum"),
+    ] {
+        let y = admittance(&["a", "b"], 1e9, conductance, capacitance);
+        let kept = y.clone();
+        assert_eq!(
+            write_rc_subckt(&y, "rc"),
+            Err(overflow(field, 0, f64::INFINITY)),
+            "{field}"
+        );
+        assert_eq!(y, kept);
+    }
+    assert_eq!(
+        write_rc_subckt(&maxwell(&huge), "rc"),
+        Err(overflow("capacitance_row_sum", 0, f64::INFINITY))
+    );
+    assert_eq!(
+        overflow("conductance_row_sum", 0, f64::INFINITY).to_string(),
+        "entry 0 of conductance_row_sum is inf, which cannot be written"
+    );
+
+    // The error names the port of the row, here the second of three, and
+    // a row sum below every number is refused the same way.
+    let second = vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, f64::MAX, 1e295],
+        vec![0.0, 1e295, 1.0],
+    ];
+    let below = vec![
+        vec![1.0, -f64::MAX, -f64::MAX],
+        vec![-f64::MAX, f64::MAX, 0.0],
+        vec![-f64::MAX, 0.0, f64::MAX],
+    ];
+    let unit = unit3();
+    for (matrix, port, value) in [(&second, 1, f64::INFINITY), (&below, 0, f64::NEG_INFINITY)] {
+        let ports = ["a", "b", "c"];
+        assert_eq!(
+            write_rc_subckt(&admittance(&ports, 1e9, matrix, &unit), "rc"),
+            Err(overflow("conductance_row_sum", port, value))
+        );
+        assert_eq!(
+            write_rc_subckt(&admittance(&ports, 1e9, &unit, matrix), "rc"),
+            Err(overflow("capacitance_row_sum", port, value))
+        );
+    }
+
+    // A conductance of the largest binary64 number has a finite card, the
+    // resistance of 2^-1024 ohm that `1/g` rounds to, and that card
+    // carries 2^1024 S, which overflows: the card is not the matrix. The
+    // same matrix in farads is written as it is.
+    let largest = vec![vec![f64::MAX, 0.0], vec![0.0, f64::MAX]];
+    let resistance = 1.0 / largest[0][0];
+    assert!(resistance.is_finite() && resistance > 0.0 && (1.0 / resistance).is_infinite());
+    assert_eq!(
+        write_rc_subckt(&admittance(&["a", "b"], 1e9, &largest, &valid), "rc"),
+        Err(SpiceError::NotRepresented {
+            field: "conductance",
+            row: 0,
+            column: 0,
+            written: f64::INFINITY,
+            extracted: f64::MAX,
+            tolerance: 1e-12 * f64::MAX,
+        })
+    );
+    let subckt = assert_rc_round_trip("largest capacitance", &maxwell(&largest), "rc");
+    assert_eq!(subckt.capacitors.len(), 2);
+    assert!(subckt.capacitors.iter().all(|card| card.3 == f64::MAX));
+}
+
+#[test]
+fn spice_rc_subckt_bytes_and_port_mapping_are_deterministic() {
+    // Two independent solves of one layout write the same bytes.
+    let medium =
+        StratifiedMedium::new(&three_port_stack(SIGMA_10_OHM_CM), 1.0, Backside::Ground).unwrap();
+    let first = lossy_solve(&three_sheets(), &medium, 1e9);
+    let second = lossy_solve(&three_sheets(), &medium, 1e9);
+    assert_eq!(
+        write_rc_subckt(&first, "rc").unwrap(),
+        write_rc_subckt(&second, "rc").unwrap()
+    );
+
+    // The ports follow the conductors, under the node names of the
+    // resistance writer: the ground node and both its aliases are mapped
+    // away from ground, and every card runs between two ports or a port
+    // and the reference.
+    let text = write_rc_subckt(&first, "rc").unwrap();
+    assert!(text.contains("\n.subckt rc n0 ngnd nNuLl\n"), "{text}");
+    assert!(
+        text.contains("*   0: \"0\" -> n0\n*   1: \"gnd\" -> ngnd\n*   2: \"NuLl\" -> nNuLl\n"),
+        "{text}"
+    );
+    let subckt = parse_rc_subckt(&text);
+    assert_eq!(subckt.ports, ["n0", "ngnd", "nNuLl"]);
+    for (_, a, b, _) in subckt.resistors.iter().chain(&subckt.capacitors) {
+        assert!(subckt.ports.contains(a), "{a}");
+        assert!(b == "0" || subckt.ports.contains(b), "{b}");
+    }
+    assert_rc_round_trip("three sheets, named as ground", &first, "rc");
+
+    // The cards follow the port order: the same admittance with its ports
+    // permuted is written between the same ports, with the same values.
+    let g = vec![
+        vec![2e-5, -1e-6, -3e-6],
+        vec![-1e-6, 3e-5, -4e-6],
+        vec![-3e-6, -4e-6, 1e-5],
+    ];
+    let c = vec![
+        vec![1e-15, -2e-16, -1e-17],
+        vec![-2e-16, 2e-15, -3e-17],
+        vec![-1e-17, -3e-17, 5e-16],
+    ];
+    let order = [2, 0, 1];
+    let permuted = |m: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        order
+            .iter()
+            .map(|&i| order.iter().map(|&j| m[i][j]).collect())
+            .collect()
+    };
+    let straight = admittance(&["a", "b", "c"], 1e9, &g, &c);
+    let permuted = admittance(&["c", "a", "b"], 1e9, &permuted(&g), &permuted(&c));
+    assert_rc_round_trip("permuted ports", &permuted, "rc");
+    let straight = parse_rc_subckt(&write_rc_subckt(&straight, "rc").unwrap());
+    let permuted = parse_rc_subckt(&write_rc_subckt(&permuted, "rc").unwrap());
+    assert_eq!(straight.ports, ["a", "b", "c"]);
+    assert_eq!(permuted.ports, ["c", "a", "b"]);
+    // `a b c` in the order `c a b`: the pairs are `c a`, `c b`, `a b`,
+    // which coupled `a c`, `b c`, `a b`, and the ports to ground follow.
+    for ((from, to), (a, b)) in [
+        ((1, 0), ("c", "a")),
+        ((2, 1), ("c", "b")),
+        ((0, 2), ("a", "b")),
+        ((5, 3), ("c", "0")),
+        ((3, 4), ("a", "0")),
+        ((4, 5), ("b", "0")),
+    ] {
+        assert_eq!(
+            (
+                permuted.resistors[to].1.as_str(),
+                permuted.resistors[to].2.as_str()
+            ),
+            (a, b)
+        );
+        for (permuted, straight) in [
+            (&permuted.resistors, &straight.resistors),
+            (&permuted.capacitors, &straight.capacitors),
+        ] {
+            if to < 3 {
+                assert_eq!(permuted[to].3.to_bits(), straight[from].3.to_bits());
+            } else {
+                // A row sums its entries in port order, so another port
+                // order rounds it apart by an ulp or two.
+                assert!(
+                    (permuted[to].3 / straight[from].3 - 1.0).abs() <= 1e-14,
+                    "{} against {}",
+                    permuted[to].3,
+                    straight[from].3
+                );
+            }
+        }
+    }
+
+    // A port name cannot add a line to the deck.
+    let name = "a\n.subckt evil x y\nC9 x y 1\n*";
+    let y = admittance(&[name, "b"], 1e9, &unit2(), &unit2());
+    let text = write_rc_subckt(&y, "rc").unwrap();
+    assert!(
+        text.contains(
+            "*   0: \"a\\n.subckt evil x y\\nC9 x y 1\\n*\" -> a__subckt_evil_x_y_C9_x_y_1__\n"
+        ),
+        "{text}"
+    );
+    let subckt = parse_rc_subckt(&text);
+    assert_eq!(subckt.name, "rc");
+    assert_eq!(subckt.ports, ["a__subckt_evil_x_y_C9_x_y_1__", "b"]);
+    assert_eq!((subckt.resistors.len(), subckt.capacitors.len()), (3, 3));
+}
+
+#[test]
+fn spice_rc_subckt_header_documents_the_model() {
+    // The header records the model, the extraction frequency and the units
+    // of the cards, then the port mapping; the cards follow in their order.
+    let g = vec![vec![2e-5, -1e-6], vec![-1e-6, 3e-5]];
+    let c = vec![vec![1e-15, -2e-16], vec![-2e-16, 2e-15]];
+    let y = admittance(&["1v8", "a b"], 1e9, &g, &c);
+    let expected = format!(
+        concat!(
+            "* pex ",
+            env!("CARGO_PKG_VERSION"),
+            ": extracted narrowband RC network\n",
+            "* model: Y = G + j*2*pi*f*C, exact at the extraction frequency f alone\n",
+            "* extraction frequency: 1000000000 Hz\n",
+            "* conductance G in siemens as resistors of 1/g ohm, capacitance C in farads as capacitors\n",
+            "* branches: between two ports the negative of the matrix entry, to ground the row sum\n",
+            "* port: \"name\" -> SPICE node\n",
+            "*   0: \"1v8\" -> n1v8\n",
+            "*   1: \"a b\" -> a_b\n",
+            ".subckt rc n1v8 a_b\n",
+            "R1 n1v8 a_b {}\n",
+            "R2 n1v8 0 {}\n",
+            "R3 a_b 0 {}\n",
+            "C1 n1v8 a_b 2e-16\n",
+            "C2 n1v8 0 8.000000000000001e-16\n",
+            "C3 a_b 0 1.8e-15\n",
+            ".ends rc\n"
+        ),
+        1.0 / 1e-6,
+        1.0 / 1.9e-5,
+        1.0 / 2.9e-5
+    );
+    assert_eq!(write_rc_subckt(&y, "rc").unwrap(), expected);
+
+    // Without a frequency the network is the lossless Maxwell matrix, the
+    // same at every frequency, and there are no resistor cards.
+    let maxwell = Maxwell {
+        conductors: vec!["1v8".to_owned(), "a b".to_owned()],
+        matrix: c,
+        charges: Vec::new(),
+    };
+    let expected = concat!(
+        "* pex ",
+        env!("CARGO_PKG_VERSION"),
+        ": extracted Maxwell capacitance network\n",
+        "* model: q = C v, lossless, the same at every frequency\n",
+        "* capacitance C in farads as capacitors\n",
+        "* branches: between two ports the negative of the matrix entry, to ground the row sum\n",
+        "* port: \"name\" -> SPICE node\n",
+        "*   0: \"1v8\" -> n1v8\n",
+        "*   1: \"a b\" -> a_b\n",
+        ".subckt rc n1v8 a_b\n",
+        "C1 n1v8 a_b 2e-16\n",
+        "C2 n1v8 0 8.000000000000001e-16\n",
+        "C3 a_b 0 1.8e-15\n",
+        ".ends rc\n"
+    )
+    .to_string();
+    assert_eq!(write_rc_subckt(&maxwell, "rc").unwrap(), expected);
+}
+
+/// The current ngspice's AC analysis at `frequency_hz` gives as entering
+/// each port of the written subcircuit `text` when port `driven` is at 1 V
+/// and every other port at 0 V. Each port is driven through its own source
+/// to ground from a node of its own, so a port may carry a name that
+/// ngspice reads as ground; ngspice reports the current through a source
+/// from its positive to its negative node, so the current entering the
+/// port is its negative.
+fn ngspice_ac_currents(text: &str, driven: usize, frequency_hz: f64) -> Vec<Phasor> {
+    let subckt = parse_rc_subckt(text);
+    let ports = &subckt.ports;
+    let outer: Vec<String> = (0..ports.len()).map(|s| format!("drive{s}")).collect();
+    let sources: Vec<String> = (0..ports.len()).map(|s| format!("vdrive{s}")).collect();
+    let vectors: Vec<String> = sources.iter().map(|s| format!("i({s})")).collect();
+    let raw = ngspice_raw(|raw| {
+        let mut deck = text.to_string();
+        writeln!(deck, "x1 {} {}", outer.join(" "), subckt.name).unwrap();
+        for (s, source) in sources.iter().enumerate() {
+            writeln!(
+                deck,
+                "{source} {} 0 DC 0 AC {} 0",
+                outer[s],
+                u8::from(s == driven)
+            )
+            .unwrap();
+        }
+        // A linear sweep whose ends coincide is one point, at the
+        // extraction frequency; `run` executes the analysis of the card, as
+        // the control command `ac` reads the card again and finds it spent.
+        write!(
+            deck,
+            ".ac lin 2 {frequency_hz} {frequency_hz}\n.control\nset filetype=ascii\nrun\nwrite \
+             {} {}\n.endc\n.end\n",
+            raw.display(),
+            vectors.join(" ")
+        )
+        .unwrap();
+        deck
+    });
+    assert!(raw.contains("Flags: complex\n"), "{raw}");
+    let header = raw
+        .split_once("Variables:\n")
+        .expect("no Variables section")
+        .1;
+    let count = header
+        .split_once("\nValues:\n")
+        .expect("no Values section")
+        .0
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    // The frequency and the current of every source.
+    assert_eq!(count, ports.len() + 1, "{raw}");
+    // One point: its index and then one value per variable, every value a
+    // pair `real,imaginary` without a space.
+    let tokens: Vec<&str> = raw
+        .split_once("Values:\n")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    assert_eq!(tokens.len(), count + 1, "{raw}");
+    let pair = |token: &str| -> Phasor {
+        let (re, im) = token
+            .split_once(',')
+            .unwrap_or_else(|| panic!("no pair in {token:?}"));
+        [re.parse().unwrap(), im.parse().unwrap()]
+    };
+    let frequency = pair(tokens[1]);
+    assert!(
+        (frequency[0] - frequency_hz).abs() <= 1e-12 * frequency_hz && frequency[1] == 0.0,
+        "{frequency:?} Hz against {frequency_hz}"
+    );
+    (0..ports.len())
+        .map(|p| [-pair(tokens[2 + p])[0], -pair(tokens[2 + p])[1]])
+        .collect()
+}
+
+#[test]
+fn ngspice_ac_port_currents_match_the_admittance_columns() {
+    // ngspice holds one port of the written subcircuit at 1 V and the
+    // others at 0 V in an AC analysis at the extraction frequency: the
+    // complex current entering each port is its entry of that column of
+    // the extracted admittance `Y = G + j*2*pi*f*C_eff`, within `NGSPICE_RTOL`
+    // of the largest magnitude of the column. A lossless capacitor network
+    // over a grounded and over an open backside, and lossy networks over
+    // the grounded substrate. Skipped without ngspice on `PATH`.
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    let fixtures = [
+        (
+            "lossless three ports over ground, 1 GHz",
+            three_ports(),
+            three_port_stack(0.0),
+            Backside::Ground,
+            1e9,
+        ),
+        (
+            "lossless three ports, open backside, 1 GHz",
+            three_ports(),
+            three_port_stack(0.0),
+            Backside::Open { epsilon_r: 1.0 },
+            1e9,
+        ),
+        (
+            "lossy three sheets over ground, at relaxation",
+            three_sheets(),
+            three_port_stack(SIGMA_10_OHM_CM),
+            Backside::Ground,
+            relaxation,
+        ),
+        (
+            "lossy two sheets over ground, 1 GHz",
+            two_sheets(),
+            three_port_stack(SIGMA_10_OHM_CM),
+            Backside::Ground,
+            1e9,
+        ),
+    ];
+    let mut worst = 0.0f64;
+    for (label, panels, stack, backside, frequency_hz) in fixtures {
+        let medium = StratifiedMedium::new(&stack, 1.0, backside).unwrap();
+        let y = lossy_solve(&panels, &medium, frequency_hz);
+        let text = write_rc_subckt(&y, "net").unwrap();
+        let n = panels.conductors.len();
+        for driven in 0..n {
+            let currents = ngspice_ac_currents(&text, driven, frequency_hz);
+            let column: Vec<Phasor> = (0..n).map(|s| y.admittance(s, driven)).collect();
+            let scale = column.iter().fold(0.0f64, |m, y| m.max(y[0].hypot(y[1])));
+            for s in 0..n {
+                let difference =
+                    (currents[s][0] - column[s][0]).hypot(currents[s][1] - column[s][1]);
+                assert!(
+                    difference <= NGSPICE_RTOL * scale,
+                    "{label}, 1 V on port {driven} at {frequency_hz} Hz: port {s} draws {} + j {} \
+                     A, the admittance column says {} + j {} A",
+                    currents[s][0],
+                    currents[s][1],
+                    column[s][0],
+                    column[s][1]
+                );
+                worst = worst.max(difference / scale);
+            }
+            eprintln!(
+                "{label}, 1 V on port {driven}: port currents {:?} A against {:?} A",
+                currents
+                    .iter()
+                    .map(|i| format!("{:.9e} + j {:.9e}", i[0], i[1]))
+                    .collect::<Vec<_>>(),
+                column
+                    .iter()
+                    .map(|y| format!("{:.9e} + j {:.9e}", y[0], y[1]))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    eprintln!("largest relative difference of a port current: {worst:e}");
 }

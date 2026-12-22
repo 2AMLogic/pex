@@ -89,7 +89,9 @@
 //!
 //! Unlike the real Maxwell matrix, the entries of `G` and `C_eff` off the
 //! diagonal carry no sign rule here: whether one pair of ports is a
-//! passive branch is for the netlist writer to decide.
+//! passive branch is for the netlist writer to decide,
+//! [`write_rc_subckt`](crate::spice::write_rc_subckt), which refuses a
+//! matrix with a branch below zero.
 //!
 //! # Zero frequency and lossless stacks
 //!
