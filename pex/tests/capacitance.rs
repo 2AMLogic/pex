@@ -14,9 +14,9 @@ use std::sync::OnceLock;
 
 use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
-    mesh, solve, solve_stratified, Backside, Boundary, Error, Geometry, Maxwell, Medium,
-    MeshControl, Panel, PanelMesh, Shape, SolveControl, SolveError, StratifiedMedium, Surface,
-    SurfaceConvention, EPSILON_0,
+    mesh, solve, solve_admittance, solve_stratified, Admittance, Backside, Boundary, Error,
+    Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape, SolveControl, SolveError,
+    StratifiedMedium, Surface, SurfaceConvention, EPSILON_0,
 };
 use pex::resistance::Point;
 use pex::stackup::Stackup;
@@ -2724,6 +2724,7 @@ fn dielectric_stack(spec: &[(f64, f64, f64)]) -> Stackup {
                     z_bottom_um,
                     thickness_um,
                     epsilon_r,
+                    conductivity_s_per_m: 0.0,
                 },
             )
             .collect(),
@@ -2998,4 +2999,621 @@ fn stratified_meshed_solid_on_dielectric() {
     // physics, even when the new boundary would bisect a panel.
     let split = dielectric_stack(&[(0., 0.5, 4.), (0.5, 0.15, 1.), (0.65, 0.3, 1.)]);
     assert_eq!(layered_solve(&panels, &split, 1., Backside::Ground), c);
+}
+
+/// Slabs of `(z_bottom_um, thickness_um, epsilon_r, conductivity_s_per_m)`.
+fn conductive_stack(spec: &[(f64, f64, f64, f64)]) -> Stackup {
+    Stackup {
+        dielectrics: spec
+            .iter()
+            .map(
+                |&(z_bottom_um, thickness_um, epsilon_r, conductivity_s_per_m)| {
+                    pex::stackup::DielectricLayer {
+                        z_bottom_um,
+                        thickness_um,
+                        epsilon_r,
+                        conductivity_s_per_m,
+                    }
+                },
+            )
+            .collect(),
+        conductors: vec![],
+        vias: vec![],
+    }
+}
+
+/// Relative permittivity of silicon and of its oxide.
+const SILICON: f64 = 11.9;
+const OXIDE: f64 = 3.9;
+
+/// Conductivity in S/m of silicon of 10 Ω·cm, which is 0.1 Ω·m.
+const SIGMA_10_OHM_CM: f64 = 10.0;
+
+/// Reciprocity of an admittance matrix: `|Y[i][j] - Y[j][i]|` against
+/// `sqrt(|Y[i][i]| |Y[j][j]|)`. The complex potential matrix is assembled
+/// symmetric and factored as `L D Lᵀ`, so what is left is the rounding of
+/// the substitutions, which a small conductance beside a large susceptance
+/// feels at the scale of the susceptance.
+const ADMITTANCE_RECIPROCITY_RTOL: f64 = 1e-12;
+
+/// A complex number as its real and imaginary parts.
+type Phasor = [f64; 2];
+
+fn phasor_div(a: Phasor, b: Phasor) -> Phasor {
+    let scale = b[0] * b[0] + b[1] * b[1];
+    [
+        (a[0] * b[0] + a[1] * b[1]) / scale,
+        (a[1] * b[0] - a[0] * b[1]) / scale,
+    ]
+}
+
+/// `|actual - expected| / |expected|` in the complex plane.
+fn phasor_error(actual: Phasor, expected: Phasor) -> f64 {
+    (actual[0] - expected[0]).hypot(actual[1] - expected[1]) / expected[0].hypot(expected[1])
+}
+
+/// The one-dimensional admittance in siemens of slabs stacked between two
+/// plates of `area_um2` at the angular frequency `omega`. Each slab of
+/// `(thickness_um, epsilon_r, conductivity_s_per_m)` is its capacitor in
+/// parallel with its conductance, `(σ + jω ε) A / d`, and the slabs are in
+/// series: `Y = A / Σ d / (σ + jω ε)`.
+fn series_admittance(area_um2: f64, omega: f64, slabs: &[(f64, f64, f64)]) -> Phasor {
+    let mut impedance = [0.0, 0.0];
+    for &(thickness_um, epsilon_r, sigma) in slabs {
+        let slab = phasor_div(
+            [m(thickness_um), 0.0],
+            [sigma, omega * epsilon_r * EPSILON_0],
+        );
+        impedance = [impedance[0] + slab[0], impedance[1] + slab[1]];
+    }
+    phasor_div([m2(area_um2), 0.0], impedance)
+}
+
+/// Width of the centre plate of the guarded electrode, its gap to the
+/// guard, the width of the guard ring and the height of the guard roof
+/// over the plate, in micrometres.
+const GUARDED_WIDTH: f64 = 20.0;
+const GUARDED_GAP: f64 = 0.01;
+const GUARD_RING: f64 = 20.0;
+const GUARD_ROOF: f64 = 1.0;
+
+/// A guarded electrode at height `z`: the one-panel square plate `centre`
+/// on `[0, w]²`, and around it the conductor `guard`, a coplanar ring
+/// from the gap outwards and, with `roof`, a sheet over plate and ring
+/// alike. Ring and roof are cut into `frames` square frames of equal
+/// width, four rectangles each, and the roof has one more panel over the
+/// plate.
+///
+/// With both conductors at one potential there is no field between plate
+/// and roof and none across the gap, so the plate collects through the
+/// stack below it alone, as the plate of a one-dimensional capacitor.
+fn guarded_plate(z: f64, frames: usize, roof: bool) -> PanelMesh {
+    let (w, g) = (GUARDED_WIDTH, GUARDED_GAP);
+    let rectangle = |conductor, x: [f64; 2], y: [f64; 2], z: f64| {
+        hand_panel(
+            conductor,
+            &[
+                [x[0], y[0], z],
+                [x[1], y[0], z],
+                [x[1], y[1], z],
+                [x[0], y[1], z],
+            ],
+        )
+    };
+    let mut panels = vec![rectangle(0, [0.0, w], [0.0, w], z)];
+    let (lo, hi) = (-g, w + g);
+    for height in [z, z + GUARD_ROOF] {
+        if height > z {
+            if !roof {
+                break;
+            }
+            panels.push(rectangle(1, [lo, hi], [lo, hi], height));
+        }
+        for cut in even(GUARD_RING, frames).windows(2) {
+            let (a, b) = (cut[0], cut[1]);
+            panels.push(rectangle(1, [lo - b, hi + b], [lo - b, lo - a], height));
+            panels.push(rectangle(1, [lo - b, hi + b], [hi + a, hi + b], height));
+            panels.push(rectangle(1, [lo - b, lo - a], [lo - a, hi + a], height));
+            panels.push(rectangle(1, [hi + a, hi + b], [lo - a, hi + a], height));
+        }
+    }
+    named(&["centre", "guard"], panels)
+}
+
+/// The current into the centre plate of [`guarded_plate`] with the guard
+/// driven in phase with it: the sum of its row of `Y`.
+fn guarded_current(y: &Admittance) -> Phasor {
+    [
+        y.conductance[0][0] + y.conductance[0][1],
+        y.omega() * (y.capacitance[0][0] + y.capacitance[0][1]),
+    ]
+}
+
+/// Whether the symmetric part of `matrix` with `allowance` added to its
+/// diagonal is positive definite.
+fn definite_with(matrix: &[Vec<f64>], allowance: f64) -> bool {
+    let shifted: Vec<Vec<f64>> = matrix
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, &entry)| if i == j { entry + allowance } else { entry })
+                .collect()
+        })
+        .collect();
+    positive_definite(&shifted)
+}
+
+/// The invariants of an admittance matrix `Y = G + jω C_eff`: the ports
+/// and the frequency it names, reciprocity within
+/// `ADMITTANCE_RECIPROCITY_RTOL`, a positive definite `C_eff`, and a `G`
+/// that is positive semidefinite to 1e-9 of `ω` times the largest
+/// diagonal entry of `C_eff`. A `dissipative` fixture, in which every
+/// excitation drives a field through a conductive slab, must also have a
+/// positive definite `G`.
+fn check_admittance(
+    panels: &PanelMesh,
+    y: &Admittance,
+    frequency_hz: f64,
+    dissipative: bool,
+    what: &str,
+) {
+    let n = panels.conductors.len();
+    let omega = 2.0 * PI * frequency_hz;
+    let (g, c) = (&y.conductance, &y.capacitance);
+    assert_eq!(y.conductors, panels.conductors, "{what}");
+    assert_eq!(y.frequency_hz.to_bits(), frequency_hz.to_bits(), "{what}");
+    assert_eq!(y.omega(), omega, "{what}");
+    assert_eq!((g.len(), c.len()), (n, n), "{what}");
+    let size = |i: usize| g[i][i].hypot(omega * c[i][i]);
+    let mut largest = 0.0_f64;
+    for i in 0..n {
+        assert_eq!((g[i].len(), c[i].len()), (n, n), "{what}");
+        largest = largest.max(c[i][i]);
+        for j in 0..n {
+            assert!(g[i][j].is_finite() && c[i][j].is_finite(), "{what}");
+            assert_eq!(y.admittance(i, j), [g[i][j], omega * c[i][j]], "{what}");
+        }
+        for j in 0..i {
+            let asymmetry = (g[i][j] - g[j][i]).hypot(omega * (c[i][j] - c[j][i]));
+            assert!(
+                asymmetry <= ADMITTANCE_RECIPROCITY_RTOL * (size(i) * size(j)).sqrt(),
+                "{what}: Y[{i}][{j}] and Y[{j}][{i}] differ by {asymmetry:e} S"
+            );
+        }
+    }
+    assert!(
+        positive_definite(c),
+        "{what}: C_eff is not positive definite"
+    );
+    assert!(
+        definite_with(g, 1e-9 * omega * largest),
+        "{what}: G is not positive semidefinite: {g:?}"
+    );
+    if dissipative {
+        assert!(positive_definite(g), "{what}: G is not positive definite");
+    }
+}
+
+fn lossy_solve(panels: &PanelMesh, medium: &StratifiedMedium, frequency_hz: f64) -> Admittance {
+    solve_admittance(panels, medium, frequency_hz, &SolveControl::default())
+        .unwrap_or_else(|error| panic!("expected an admittance at {frequency_hz} Hz, got {error}"))
+}
+
+#[test]
+fn lossy_guarded_plate_meets_the_series_admittance_under_refinement() {
+    // 1 µm of oxide on 4 µm of 10 Ω·cm silicon over a grounded backside,
+    // air above.
+    let (d_si, d_ox) = (4.0, 1.0);
+    let stack = conductive_stack(&[
+        (0.0, d_si, SILICON, SIGMA_10_OHM_CM),
+        (d_si, d_ox, OXIDE, 0.0),
+    ]);
+    let medium = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+    let slabs = [(d_ox, OXIDE, 0.0), (d_si, SILICON, SIGMA_10_OHM_CM)];
+    // The two corners of the series admittance, in rad/s: the dielectric
+    // relaxation of silicon, where its loss tangent σ / (ω ε) is one, and
+    // below it the corner of the substrate resistance with both
+    // capacitors.
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0);
+    let corner = SIGMA_10_OHM_CM / ((SILICON + OXIDE * d_si / d_ox) * EPSILON_0);
+    assert!((SIGMA_10_OHM_CM / (relaxation * SILICON * EPSILON_0) - 1.0).abs() < 1e-15);
+    assert!((relaxation / (2.0 * PI) / 15.105e9 - 1.0).abs() < 1e-4);
+    assert!(corner < 0.5 * relaxation);
+
+    // The plate collects out to the middle of its gap to the guard.
+    let effective = (GUARDED_WIDTH + GUARDED_GAP).powi(2);
+    let drawn = GUARDED_WIDTH.powi(2);
+    let mut finest = Vec::new();
+    for (what, omega) in [
+        ("0.01 of the lower corner", 0.01 * corner),
+        ("the relaxation frequency", relaxation),
+        ("100 times the relaxation frequency", 100.0 * relaxation),
+    ] {
+        let frequency_hz = omega / (2.0 * PI);
+        let mut last = f64::INFINITY;
+        let mut current = [0.0; 2];
+        for frames in [1, 2, 4] {
+            let panels = guarded_plate(d_si + d_ox, frames, true);
+            let y = lossy_solve(&panels, &medium, frequency_hz);
+            check_admittance(&panels, &y, frequency_hz, true, what);
+            current = guarded_current(&y);
+            let error = phasor_error(current, series_admittance(effective, omega, &slabs));
+            eprintln!(
+                "lossy guarded plate at {what} ({frequency_hz:.4e} Hz), {} panels: \
+                 Y = {:.6e} + j {:.6e} S, relative error {:.3e} to mid-gap, {:.3e} drawn",
+                panels.panels.len(),
+                current[0],
+                current[1],
+                error,
+                phasor_error(current, series_admittance(drawn, omega, &slabs)),
+            );
+            assert!(error < last, "{what}: {error:e} after {last:e}");
+            last = error;
+        }
+        // Converged to the one-dimensional admittance, by either area.
+        assert!(last < 5e-4, "{what}: {last:e}");
+        let against_drawn = phasor_error(current, series_admittance(drawn, omega, &slabs));
+        assert!(against_drawn < 0.01, "{what}: {against_drawn:e}");
+        let excess = against_drawn / (2.0 * GUARDED_GAP / GUARDED_WIDTH);
+        assert!((0.5..1.5).contains(&excess), "{what}: {excess}");
+        finest.push((omega, current));
+    }
+
+    // Well below the lower corner the substrate is a ground plane under
+    // the oxide; well above relaxation it is a dielectric in series with
+    // it. A factor of 100 beyond its corner, the series admittance itself
+    // is still 0.57% from each asymptote, nearly all of it conductance.
+    let oxide = OXIDE * EPSILON_0 * m2(effective) / m(d_ox);
+    let both = EPSILON_0 * m2(effective) / m(d_ox / OXIDE + d_si / SILICON);
+    for ((omega, current), limit) in [(finest[0], oxide), (finest[2], both)] {
+        let error = phasor_error(current, [0.0, omega * limit]);
+        let capacitance = relative_error(current[1] / omega, limit);
+        eprintln!(
+            "lossy guarded plate limit {limit:.6e} F: Y within {error:.3e}, C_eff within \
+             {capacitance:.3e}"
+        );
+        assert!(error < 0.01, "{error:e}");
+        assert!(capacitance < 5e-4, "{capacitance:e}");
+        assert!(current[0] > 0.0);
+    }
+    // Between the two the substrate dissipates most: the loss tangent of
+    // the whole stack peaks between its corners.
+    let tangent = |(_, current): (f64, Phasor)| current[0] / current[1];
+    assert!(tangent(finest[1]) > 30.0 * tangent(finest[0]));
+    assert!(tangent(finest[1]) > 30.0 * tangent(finest[2]));
+
+    // What the roof is for: without it the plate collects on its upper
+    // face too, through the air, and no ring of this width hides that.
+    let omega = 100.0 * relaxation;
+    let open = guarded_plate(d_si + d_ox, 4, false);
+    let y = lossy_solve(&open, &medium, omega / (2.0 * PI));
+    check_admittance(&open, &y, omega / (2.0 * PI), true, "no roof");
+    let excess = phasor_error(
+        guarded_current(&y),
+        series_admittance(effective, omega, &slabs),
+    );
+    eprintln!("lossy guarded plate without its roof: relative error {excess:.3e}");
+    assert!(excess > 0.01, "{excess:e}");
+}
+
+/// Slabs under the three ports of [`three_ports`]: 4 µm of silicon of
+/// `sigma` S/m, 1 µm of oxide and 0.6 µm of a nitride of `ε_r` 7.
+fn three_port_stack(sigma: f64) -> Stackup {
+    conductive_stack(&[
+        (0.0, 4.0, SILICON, sigma),
+        (4.0, 1.0, OXIDE, 0.0),
+        (5.0, 0.6, 7.0, 0.0),
+    ])
+}
+
+/// Two 4 µm squares side by side on the oxide, 1 µm apart, and a 5 by
+/// 2 µm strip on the nitride that bridges them, all on 1 µm cells.
+fn three_ports() -> PanelMesh {
+    let mut panels = sheet(0, &even(4.0, 4), &even(4.0, 4), (0.0, 0.0), 5.0);
+    panels.extend(sheet(1, &even(4.0, 4), &even(4.0, 4), (5.0, 0.0), 5.0));
+    panels.extend(sheet(2, &even(5.0, 5), &even(2.0, 2), (2.0, 1.0), 5.6));
+    named(&["left", "right", "bridge"], panels)
+}
+
+#[test]
+fn lossy_multiport_admittance_is_reciprocal_and_passive() {
+    let panels = three_ports();
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    let stack = three_port_stack(SIGMA_10_OHM_CM);
+    // Over a grounded backside every excitation drives current through
+    // the silicon to ground. A slab in the open is crossed by the field
+    // of every excitation as well, so both fixtures dissipate strictly.
+    for (back, dissipative) in [
+        (Backside::Ground, true),
+        (Backside::Open { epsilon_r: 1.0 }, true),
+    ] {
+        let medium = StratifiedMedium::new(&stack, 1.0, back).unwrap();
+        for scale in [1e-4, 1.0, 1e4] {
+            let frequency_hz = scale * relaxation;
+            let y = lossy_solve(&panels, &medium, frequency_hz);
+            let what = format!("three ports, {back:?}, {scale} of relaxation");
+            check_admittance(&panels, &y, frequency_hz, dissipative, &what);
+            let (g, c) = (&y.conductance, &y.capacitance);
+            eprintln!(
+                "lossy {what}: G diagonal {:.4e}, {:.4e}, {:.4e} S, C_eff diagonal {:.4e}, \
+                 {:.4e}, {:.4e} F",
+                g[0][0], g[1][1], g[2][2], c[0][0], c[1][1], c[2][2]
+            );
+            // Every excitation dissipates, the odd one that puts no net
+            // charge on the two squares included.
+            for v in [
+                [1.0, 0.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, -1.0],
+                [0.3, -0.2, 1.0],
+            ] {
+                let power: f64 = (0..3)
+                    .flat_map(|i| (0..3).map(move |j| (i, j)))
+                    .map(|(i, j)| v[i] * g[i][j] * v[j])
+                    .sum();
+                assert!(power > 0.0, "{what}: {v:?} dissipates {power:e} W");
+            }
+            // The mirror image of the fixture swaps the two squares.
+            assert!(relative_error(g[0][0], g[1][1]) < 1e-6, "{what}");
+            assert!(relative_error(c[0][0], c[1][1]) < 1e-6, "{what}");
+            assert!(relative_error(c[0][2], c[1][2]) < 1e-6, "{what}");
+        }
+    }
+}
+
+#[test]
+fn lossy_epi_over_bulk_keeps_both_silicon_slabs() {
+    // 1 µm of oxide on 2 µm of 10 Ω·cm epi on 3 µm of 0.01 Ω·cm bulk:
+    // two slabs of one permittivity that differ in conductivity alone.
+    let (d_bulk, d_epi, d_ox) = (3.0, 2.0, 1.0);
+    let sigma_bulk = 100.0 / 0.01;
+    let stack = conductive_stack(&[
+        (0.0, d_bulk, SILICON, sigma_bulk),
+        (d_bulk, d_epi, SILICON, SIGMA_10_OHM_CM),
+        (d_bulk + d_epi, d_ox, OXIDE, 0.0),
+    ]);
+    let medium = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+    let slabs = [
+        (d_ox, OXIDE, 0.0),
+        (d_epi, SILICON, SIGMA_10_OHM_CM),
+        (d_bulk, SILICON, sigma_bulk),
+    ];
+    // Were the two merged, all 5 µm would conduct as the epi does.
+    let merged = [
+        (d_ox, OXIDE, 0.0),
+        (d_bulk + d_epi, SILICON, SIGMA_10_OHM_CM),
+    ];
+    let area = (GUARDED_WIDTH + GUARDED_GAP).powi(2);
+    let panels = guarded_plate(d_bulk + d_epi + d_ox, 4, true);
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0);
+    for scale in [0.01, 1.0, 100.0] {
+        let omega = scale * relaxation;
+        let frequency_hz = omega / (2.0 * PI);
+        let y = lossy_solve(&panels, &medium, frequency_hz);
+        let what = format!("epi over bulk at {scale} of the epi relaxation");
+        check_admittance(&panels, &y, frequency_hz, true, &what);
+        let current = guarded_current(&y);
+        let error = phasor_error(current, series_admittance(area, omega, &slabs));
+        let collapsed = phasor_error(current, series_admittance(area, omega, &merged));
+        eprintln!(
+            "lossy {what}: Y = {:.6e} + j {:.6e} S, relative error {error:.3e}, {collapsed:.3e} \
+             to one merged slab",
+            current[0], current[1]
+        );
+        assert!(error < 0.01, "{what}: {error:e}");
+        if scale >= 1.0 {
+            assert!(collapsed > 0.2, "{what}: {collapsed:e}");
+        }
+    }
+
+    // At zero frequency the two are one dielectric: the electrostatic
+    // solve of a single silicon slab, bit for bit, with no conductance.
+    let one_slab = dielectric_stack(&[
+        (0.0, d_bulk + d_epi, SILICON),
+        (d_bulk + d_epi, d_ox, OXIDE),
+    ]);
+    let electrostatic = layered_solve(&panels, &one_slab, 1.0, Backside::Ground);
+    let y = lossy_solve(&panels, &medium, 0.0);
+    assert_eq!(y.capacitance, electrostatic.matrix);
+    assert!(y.conductance.iter().flatten().all(|g| g.to_bits() == 0));
+
+    // A panel through the face between epi and bulk is in two media once
+    // they conduct apart, and in one while they do not.
+    let wall = named(
+        &["wall"],
+        vec![hand_panel(
+            0,
+            &[[0., 0., 1.], [1., 0., 1.], [1., 0., 4.], [0., 0., 4.]],
+        )],
+    );
+    assert!(matches!(
+        solve_admittance(&wall, &medium, 1e9, &SolveControl::default()),
+        Err(SolveError::CrossesInterface { panel: 0, z_um }) if (z_um - d_bulk).abs() < 1e-9
+    ));
+    let at_rest = lossy_solve(&wall, &medium, 0.0);
+    assert!(at_rest.capacitance[0][0] > 0.0 && at_rest.conductance[0][0] == 0.0);
+}
+
+#[test]
+fn lossy_solve_reduces_to_the_electrostatic_solve_without_conduction() {
+    let panels = three_ports();
+    let control = SolveControl::default();
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    for back in [Backside::Ground, Backside::Open { epsilon_r: 1.0 }] {
+        let insulating = StratifiedMedium::new(&three_port_stack(0.0), 1.0, back).unwrap();
+        let conductive =
+            StratifiedMedium::new(&three_port_stack(SIGMA_10_OHM_CM), 1.0, back).unwrap();
+        let reference = solve_stratified(&panels, &insulating, &control).unwrap();
+        check_maxwell(&panels, &reference, "three ports, lossless");
+        let same = |y: &Admittance, frequency_hz: f64, what: &str| {
+            assert_eq!(y.conductors, reference.conductors, "{what}");
+            assert_eq!(y.frequency_hz, frequency_hz, "{what}");
+            assert_eq!(y.capacitance, reference.matrix, "{what}");
+            assert!(
+                y.conductance.iter().flatten().all(|g| g.to_bits() == 0),
+                "{what}: {:?}",
+                y.conductance
+            );
+            assert_eq!(y.conductance.len(), 3, "{what}");
+        };
+        // No slab conducts: the real solve at any frequency, with no G.
+        for frequency_hz in [0.0, 50.0, 1e9, 1e15] {
+            let y = lossy_solve(&panels, &insulating, frequency_hz);
+            same(&y, frequency_hz, "lossless stack");
+            assert_eq!(y.admittance(0, 1)[0], 0.0);
+        }
+        // Zero frequency: the real permittivities, whatever conducts.
+        same(
+            &lossy_solve(&panels, &conductive, 0.0),
+            0.0,
+            "zero frequency",
+        );
+        assert_eq!(
+            solve_stratified(&panels, &conductive, &control).unwrap(),
+            reference
+        );
+
+        // The complex solve tends to the real one from both sides: with
+        // a conductivity that fades, and with a frequency so far above
+        // relaxation that displacement current swamps conduction.
+        let faint = StratifiedMedium::new(&three_port_stack(1e-9), 1.0, back).unwrap();
+        for (what, y) in [
+            ("faint conduction", lossy_solve(&panels, &faint, 1e9)),
+            (
+                "far above relaxation",
+                lossy_solve(&panels, &conductive, 1e6 * relaxation),
+            ),
+        ] {
+            check_admittance(&panels, &y, y.frequency_hz, false, what);
+            let mut worst = [0.0_f64; 2];
+            for i in 0..3 {
+                for j in 0..3 {
+                    let scale = (reference.matrix[i][i] * reference.matrix[j][j]).sqrt();
+                    let c = (y.capacitance[i][j] - reference.matrix[i][j]).abs() / scale;
+                    let g = y.conductance[i][j].abs() / (y.omega() * scale);
+                    worst = [worst[0].max(c), worst[1].max(g)];
+                }
+            }
+            eprintln!(
+                "lossy {what}, {back:?}: C_eff within {:.3e} of the lossless matrix, \
+                 G within {:.3e} of ω C",
+                worst[0], worst[1]
+            );
+            assert!(worst[0] < 1e-6, "{what}: {worst:?}");
+            assert!(worst[1] < 2e-6, "{what}: {worst:?}");
+        }
+    }
+}
+
+#[test]
+fn lossy_invalid_frequencies_and_conductivities_are_refused() {
+    let panels = three_ports();
+    let control = SolveControl::default();
+    let conductive =
+        StratifiedMedium::new(&three_port_stack(SIGMA_10_OHM_CM), 1.0, Backside::Ground).unwrap();
+    let insulating = StratifiedMedium::new(&three_port_stack(0.0), 1.0, Backside::Ground).unwrap();
+    // Refused before anything is solved, lossless or not.
+    for medium in [&conductive, &insulating] {
+        for frequency_hz in [
+            -1.0,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let error = solve_admittance(&panels, medium, frequency_hz, &control).unwrap_err();
+            assert!(
+                matches!(error, SolveError::InvalidFrequency(f) if f.to_bits() == frequency_hz.to_bits()),
+                "{frequency_hz}: {error:?}"
+            );
+        }
+    }
+    // Positive, but σ / (ω ε₀) overflows.
+    let tiny = 1e-310;
+    assert_eq!(
+        solve_admittance(&panels, &conductive, tiny, &control),
+        Err(SolveError::InvalidFrequency(tiny))
+    );
+    assert!(solve_admittance(&panels, &insulating, tiny, &control).is_ok());
+    assert_eq!(
+        SolveError::InvalidFrequency(-1.0).to_string(),
+        "frequency must be finite, not negative and large enough for the complex permittivity \
+         to be finite, got -1 Hz"
+    );
+
+    for sigma in [-1.0, f64::NAN, f64::INFINITY] {
+        let error =
+            StratifiedMedium::new(&three_port_stack(sigma), 1.0, Backside::Ground).unwrap_err();
+        assert!(
+            matches!(error, SolveError::InvalidConductivity(s) if s.to_bits() == sigma.to_bits()),
+            "{sigma}: {error:?}"
+        );
+    }
+    assert_eq!(
+        SolveError::InvalidConductivity(-1.0).to_string(),
+        "conductivity must be finite and not negative, got -1 S/m"
+    );
+
+    // What the real solve refuses, the complex one refuses alike.
+    let invalid = SolveControl {
+        integral_tolerance: 0.0,
+        ..control
+    };
+    assert_eq!(
+        solve_admittance(&panels, &conductive, 1e9, &invalid),
+        Err(SolveError::InvalidControl)
+    );
+    let buried = named(&["p"], sheet(0, &[0., 1.], &[0., 1.], (0., 0.), 0.0));
+    assert_eq!(
+        solve_admittance(&buried, &conductive, 1e9, &control),
+        Err(SolveError::PanelNotAboveGround { panel: 0 })
+    );
+    let mut twice = sheet(0, &[0., 1.], &[0., 1.], (0., 0.), 5.0);
+    twice.extend(sheet(0, &[0., 1.], &[0., 1.], (0., 0.), 5.0));
+    assert_eq!(
+        solve_admittance(&named(&["p"], twice), &conductive, 1e9, &control),
+        Err(SolveError::Singular { panel: 1 })
+    );
+}
+
+#[test]
+fn lossy_meshed_solid_with_walls_is_passive_and_meets_the_lossless_limit() {
+    // The 0.5 µm solid of `stratified_meshed_solid_on_dielectric`, faces
+    // and walls, on its 0.5 µm dielectric of ε_r 4 over ground. Walls are
+    // not horizontal rectangles, so their smooth remainder goes through
+    // the tensor rules, here with complex weights.
+    let geometry = layout(
+        stackup(),
+        SurfaceConvention::FiniteThickness,
+        vec![shape("M1", "solid", rect(0., 0., 0.5, 0.5))],
+    );
+    let panels = ok(&geometry, &base_mesh());
+    assert!(panels.panels.iter().any(|p| p.surface == Surface::Sidewall));
+    let reference = layered_solve(&panels, stackup(), 1., Backside::Ground).matrix[0][0];
+    let leaky = |sigma| {
+        StratifiedMedium::new(
+            &conductive_stack(&[(0., 0.5, 4., sigma)]),
+            1.,
+            Backside::Ground,
+        )
+        .unwrap()
+    };
+    let faint = lossy_solve(&panels, &leaky(1e-9), 1e9);
+    check_admittance(&panels, &faint, 1e9, false, "faint solid");
+    assert!(relative_error(faint.capacitance[0][0], reference) < 1e-6);
+
+    // Relaxation of the slab: σ / (ω ε) = 1.
+    let sigma = 1.0;
+    let frequency_hz = sigma / (4.0 * EPSILON_0) / (2.0 * PI);
+    let y = lossy_solve(&panels, &leaky(sigma), frequency_hz);
+    check_admittance(&panels, &y, frequency_hz, true, "leaky solid");
+    let (g, b) = (y.conductance[0][0], y.omega() * y.capacitance[0][0]);
+    eprintln!("lossy meshed solid: Y = {g:.6e} + j {b:.6e} S, lossless C {reference:.6e} F");
+    // Part of the field is in the air, which stores and does not
+    // dissipate: the loss tangent of the port is below that of the slab,
+    // and the conductance below σ/ε of the lossless capacitance.
+    assert!(g > 0.0 && g < b);
+    assert!(g < sigma / (4.0 * EPSILON_0) * reference);
 }

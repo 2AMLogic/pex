@@ -10,6 +10,9 @@
 //! * every number is finite;
 //! * `thickness_um`, `epsilon_r`, `sheet_resistance_ohm_per_sq`,
 //!   `resistance_per_cut_ohm` and `cut_width_um` are positive;
+//! * a dielectric's `conductivity_s_per_m` is zero or positive, and its
+//!   `resistivity_ohm_cm` is positive;
+//! * a dielectric gives at most one of those two keys;
 //! * conductor names are unique, and so is every `(gds_layer, gds_datatype)`
 //!   pair;
 //! * a via names two existing, distinct conductors in `lower` and `upper`.
@@ -17,6 +20,49 @@
 //! `etch_bias_um` is signed and has no range rule: it is kept exactly as
 //! written, so a negative bias survives loading. Keys beyond the ones listed
 //! on each layer are ignored.
+//!
+//! # Conductive slabs
+//!
+//! A substrate is a dielectric slab that also conducts. Each entry of
+//! `dielectrics` takes an optional bulk conductivity `conductivity_s_per_m`
+//! in siemens per metre. A slab without the key is lossless, exactly as one
+//! that writes zero, so a document from before the key existed loads to the
+//! stackup it always did.
+//!
+//! Wafer resistivity is usually quoted in ohm centimetres, so a slab may give
+//! `resistivity_ohm_cm` in its place. One ohm centimetre is 0.01 Ω·m, and the
+//! loaded value is `conductivity_s_per_m = 100 / resistivity_ohm_cm`: silicon
+//! of 10 Ω·cm conducts 10 S/m, and silicon of 0.01 Ω·cm conducts 10⁴ S/m. A
+//! lossless slab has no finite resistivity; it leaves both keys out.
+//!
+//! A slab that writes both keys is refused as a
+//! [`StackupError::ConflictingConductivity`] whatever the two values are.
+//! Two decimals rounded apart seldom satisfy `σ ρ = 100` exactly, and no
+//! tolerance on that product is right for every document, so one slab has one
+//! source for its conductivity. A resistivity small enough for `100 / ρ` to
+//! overflow is refused as a non-finite `conductivity_s_per_m`.
+//!
+//! ```
+//! use pex::stackup::Stackup;
+//!
+//! let stackup = Stackup::from_toml(r#"
+//! conductors = []
+//! vias = []
+//!
+//! [[dielectrics]]
+//! z_bottom_um = 0.0
+//! thickness_um = 300.0
+//! epsilon_r = 11.9
+//! resistivity_ohm_cm = 10.0
+//!
+//! [[dielectrics]]
+//! z_bottom_um = 300.0
+//! thickness_um = 1.0
+//! epsilon_r = 3.9
+//! "#).unwrap();
+//! assert_eq!(stackup.dielectrics[0].conductivity_s_per_m, 10.0);
+//! assert_eq!(stackup.dielectrics[1].conductivity_s_per_m, 0.0);
+//! ```
 //!
 //! All lengths are in micrometres. `z_bottom_um` is the height of a layer's
 //! bottom face above the stackup origin and may be negative; its top face is at
@@ -89,6 +135,10 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
 
+/// Ohm centimetres in one ohm metre: a resistivity `ρ` in Ω·cm is the
+/// conductivity `100 / ρ` in S/m.
+const OHM_CM_PER_OHM_M: f64 = 100.0;
+
 /// The serialization a stackup document was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackupFormat {
@@ -128,7 +178,7 @@ impl fmt::Display for LayerKind {
     }
 }
 
-/// An insulating slab.
+/// A dielectric slab: an insulator, or a substrate that also conducts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DielectricLayer {
     /// Height of the bottom face above the stackup origin, in micrometres.
@@ -137,6 +187,11 @@ pub struct DielectricLayer {
     pub thickness_um: f64,
     /// Relative permittivity. Positive on a loaded stackup.
     pub epsilon_r: f64,
+    /// Bulk conductivity in siemens per metre: zero for an insulator, and
+    /// never negative on a loaded stackup. A document writes it as
+    /// `conductivity_s_per_m`, or as `resistivity_ohm_cm`, which loads as
+    /// `100 / resistivity_ohm_cm`.
+    pub conductivity_s_per_m: f64,
 }
 
 /// A drawn conductor layer.
@@ -243,6 +298,27 @@ pub enum StackupError {
         /// The offending value.
         value: f64,
     },
+    /// A number that may be zero but not negative is negative.
+    Negative {
+        /// Array the layer comes from.
+        kind: LayerKind,
+        /// Position of the layer in that array.
+        index: usize,
+        /// The offending field.
+        field: &'static str,
+        /// The offending value.
+        value: f64,
+    },
+    /// A dielectric writes both `conductivity_s_per_m` and
+    /// `resistivity_ohm_cm`.
+    ConflictingConductivity {
+        /// Position of the dielectric in `dielectrics`.
+        index: usize,
+        /// The `conductivity_s_per_m` as written.
+        conductivity_s_per_m: f64,
+        /// The `resistivity_ohm_cm` as written.
+        resistivity_ohm_cm: f64,
+    },
     /// Two conductors have the same name.
     DuplicateConductorName {
         /// The repeated name.
@@ -308,6 +384,21 @@ impl fmt::Display for StackupError {
                 field,
                 value,
             } => write!(f, "{kind}[{index}]: `{field}` must be > 0, got {value}"),
+            StackupError::Negative {
+                kind,
+                index,
+                field,
+                value,
+            } => write!(f, "{kind}[{index}]: `{field}` must be >= 0, got {value}"),
+            StackupError::ConflictingConductivity {
+                index,
+                conductivity_s_per_m,
+                resistivity_ohm_cm,
+            } => write!(
+                f,
+                "dielectrics[{index}]: `conductivity_s_per_m` ({conductivity_s_per_m}) and \
+                 `resistivity_ohm_cm` ({resistivity_ohm_cm}) are both given; write one"
+            ),
             StackupError::DuplicateConductorName {
                 name,
                 first,
@@ -380,6 +471,10 @@ struct RawDielectric {
     z_bottom_um: f64,
     thickness_um: f64,
     epsilon_r: f64,
+    #[serde(default)]
+    conductivity_s_per_m: Option<f64>,
+    #[serde(default)]
+    resistivity_ohm_cm: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -443,10 +538,36 @@ fn check_all<T, U>(
 
 fn checked_dielectric(index: usize, raw: RawDielectric) -> Result<DielectricLayer, StackupError> {
     let kind = LayerKind::Dielectric;
+    let z_bottom_um = finite(kind, index, "z_bottom_um", raw.z_bottom_um)?;
+    let thickness_um = positive(kind, index, "thickness_um", raw.thickness_um)?;
+    let epsilon_r = positive(kind, index, "epsilon_r", raw.epsilon_r)?;
+    let conductivity_s_per_m = match (raw.conductivity_s_per_m, raw.resistivity_ohm_cm) {
+        (None, None) => 0.0,
+        (Some(conductivity), None) => {
+            non_negative(kind, index, "conductivity_s_per_m", conductivity)?
+        }
+        (None, Some(resistivity)) => {
+            let resistivity = positive(kind, index, "resistivity_ohm_cm", resistivity)?;
+            finite(
+                kind,
+                index,
+                "conductivity_s_per_m",
+                OHM_CM_PER_OHM_M / resistivity,
+            )?
+        }
+        (Some(conductivity_s_per_m), Some(resistivity_ohm_cm)) => {
+            return Err(StackupError::ConflictingConductivity {
+                index,
+                conductivity_s_per_m,
+                resistivity_ohm_cm,
+            })
+        }
+    };
     Ok(DielectricLayer {
-        z_bottom_um: finite(kind, index, "z_bottom_um", raw.z_bottom_um)?,
-        thickness_um: positive(kind, index, "thickness_um", raw.thickness_um)?,
-        epsilon_r: positive(kind, index, "epsilon_r", raw.epsilon_r)?,
+        z_bottom_um,
+        thickness_um,
+        epsilon_r,
+        conductivity_s_per_m,
     })
 }
 
@@ -552,6 +673,26 @@ fn finite(
             value,
         })
     }
+}
+
+/// Passes a finite number that is not negative through, a negative zero as
+/// zero.
+fn non_negative(
+    kind: LayerKind,
+    index: usize,
+    field: &'static str,
+    value: f64,
+) -> Result<f64, StackupError> {
+    let value = finite(kind, index, field, value)?;
+    if value < 0.0 {
+        return Err(StackupError::Negative {
+            kind,
+            index,
+            field,
+            value,
+        });
+    }
+    Ok(value + 0.0)
 }
 
 /// Passes a finite, positive number through.
@@ -741,6 +882,7 @@ cut_width_um = 0.2
                 z_bottom_um: 0.0,
                 thickness_um: 0.5,
                 epsilon_r: 4.0,
+                conductivity_s_per_m: 0.0,
             }]
         );
         assert_eq!(
@@ -774,6 +916,201 @@ cut_width_um = 0.2
                 resistance_per_cut_ohm: 5.0,
                 cut_width_um: 0.2,
             }]
+        );
+    }
+
+    /// The base document of `format` with `keys` added to its one dielectric,
+    /// each a key and the number to write for it.
+    fn with_dielectric_keys(format: StackupFormat, keys: &[(&str, &str)]) -> String {
+        match format {
+            StackupFormat::Toml => {
+                let added: String = keys
+                    .iter()
+                    .map(|(key, value)| format!("{key} = {value}\n"))
+                    .collect();
+                edited(
+                    TOML,
+                    "epsilon_r = 4.0\n",
+                    &format!("epsilon_r = 4.0\n{added}"),
+                )
+            }
+            StackupFormat::Json => {
+                let added: String = keys
+                    .iter()
+                    .map(|(key, value)| format!(", \"{key}\": {value}"))
+                    .collect();
+                edited(
+                    JSON,
+                    "\"epsilon_r\": 4.0 }",
+                    &format!("\"epsilon_r\": 4.0{added} }}"),
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn a_dielectric_without_a_conductivity_is_lossless() {
+        for format in FORMATS {
+            let implicit = ok(format, base(format));
+            assert_eq!(implicit.dielectrics[0].conductivity_s_per_m.to_bits(), 0);
+            for zero in ["0", "0.0", "-0.0"] {
+                let text = with_dielectric_keys(format, &[("conductivity_s_per_m", zero)]);
+                let explicit = ok(format, &text);
+                assert_eq!(explicit, implicit, "{format}: {zero}");
+                assert_eq!(explicit.dielectrics[0].conductivity_s_per_m.to_bits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn conductivity_and_resistivity_load_to_siemens_per_metre() {
+        for format in FORMATS {
+            for (key, text, expected) in [
+                ("conductivity_s_per_m", "10.0", 10.0),
+                ("conductivity_s_per_m", "0.0125", 0.0125),
+                ("resistivity_ohm_cm", "10.0", 10.0),
+                ("resistivity_ohm_cm", "0.01", 100.0 / 0.01),
+                ("resistivity_ohm_cm", "2000", 0.05),
+            ] {
+                let stackup = ok(format, &with_dielectric_keys(format, &[(key, text)]));
+                let layer = &stackup.dielectrics[0];
+                assert_eq!(
+                    layer.conductivity_s_per_m.to_bits(),
+                    f64::to_bits(expected),
+                    "{format}: {key} = {text}"
+                );
+                assert_eq!(
+                    (layer.z_bottom_um, layer.thickness_um, layer.epsilon_r),
+                    (0.0, 0.5, 4.0)
+                );
+            }
+        }
+        // 10 Ω·cm is 0.1 Ω·m, so 10 S/m; 0.01 Ω·cm is 10⁴ S/m.
+        assert_eq!(100.0 / 10.0, 10.0);
+        assert!((100.0_f64 / 0.01 - 1e4).abs() <= 1e4 * f64::EPSILON);
+    }
+
+    #[test]
+    fn out_of_range_conductivities_and_resistivities_are_refused() {
+        let kind = LayerKind::Dielectric;
+        for format in FORMATS {
+            let refuse = |key: &str, text: &str| {
+                refused(format, &with_dielectric_keys(format, &[(key, text)]))
+            };
+            for (text, value) in [("-1", -1.0), ("-1e-300", -1e-300)] {
+                assert_eq!(
+                    refuse("conductivity_s_per_m", text),
+                    StackupError::Negative {
+                        kind,
+                        index: 0,
+                        field: "conductivity_s_per_m",
+                        value,
+                    },
+                    "{format}: {text}"
+                );
+            }
+            for (text, value) in [("0", 0.0), ("-0.0", 0.0), ("-10", -10.0)] {
+                assert_eq!(
+                    refuse("resistivity_ohm_cm", text),
+                    StackupError::NonPositive {
+                        kind,
+                        index: 0,
+                        field: "resistivity_ohm_cm",
+                        value,
+                    },
+                    "{format}: {text}"
+                );
+            }
+            // 100 / ρ overflows: the conductivity is not finite.
+            assert!(matches!(
+                refuse("resistivity_ohm_cm", "1e-320"),
+                StackupError::NonFinite {
+                    kind: LayerKind::Dielectric,
+                    index: 0,
+                    field: "conductivity_s_per_m",
+                    value,
+                } if value == f64::INFINITY
+            ));
+            assert!(matches!(
+                refuse("conductivity_s_per_m", "1e999"),
+                StackupError::Parse { .. }
+            ));
+            assert!(matches!(
+                refuse("conductivity_s_per_m", "\"high\""),
+                StackupError::Parse { .. }
+            ));
+        }
+        for field in ["conductivity_s_per_m", "resistivity_ohm_cm"] {
+            for (text, value) in [
+                ("nan", f64::NAN),
+                ("inf", f64::INFINITY),
+                ("-inf", f64::NEG_INFINITY),
+            ] {
+                let document = with_dielectric_keys(StackupFormat::Toml, &[(field, text)]);
+                let StackupError::NonFinite {
+                    kind: got_kind,
+                    index: 0,
+                    field: got_field,
+                    value: got_value,
+                } = refused(StackupFormat::Toml, &document)
+                else {
+                    panic!("{field} = {text}: expected NonFinite")
+                };
+                assert_eq!(
+                    (got_kind, got_field, got_value.to_bits()),
+                    (kind, field, value.to_bits()),
+                    "{field} = {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dielectric_with_both_conductivity_and_resistivity_is_refused() {
+        for format in FORMATS {
+            // Consistent or not, one slab has one source for its conductivity.
+            for (conductivity, resistivity) in [(10.0, 10.0), (10.0, 5.0), (0.0, 10.0)] {
+                let document = with_dielectric_keys(
+                    format,
+                    &[
+                        ("conductivity_s_per_m", &format!("{conductivity:?}")),
+                        ("resistivity_ohm_cm", &format!("{resistivity:?}")),
+                    ],
+                );
+                let error = refused(format, &document);
+                assert_eq!(
+                    error,
+                    StackupError::ConflictingConductivity {
+                        index: 0,
+                        conductivity_s_per_m: conductivity,
+                        resistivity_ohm_cm: resistivity,
+                    },
+                    "{format}"
+                );
+            }
+        }
+        let error = refused(
+            StackupFormat::Toml,
+            &with_dielectric_keys(
+                StackupFormat::Toml,
+                &[
+                    ("conductivity_s_per_m", "10.0"),
+                    ("resistivity_ohm_cm", "5.0"),
+                ],
+            ),
+        );
+        assert_eq!(
+            error.to_string(),
+            "dielectrics[0]: `conductivity_s_per_m` (10) and `resistivity_ohm_cm` (5) are both \
+             given; write one"
+        );
+        let error = refused(
+            StackupFormat::Json,
+            &with_dielectric_keys(StackupFormat::Json, &[("conductivity_s_per_m", "-2.5")]),
+        );
+        assert_eq!(
+            error.to_string(),
+            "dielectrics[0]: `conductivity_s_per_m` must be >= 0, got -2.5"
         );
     }
 
