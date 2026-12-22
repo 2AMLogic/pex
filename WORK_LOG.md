@@ -8,6 +8,11 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-22
 
+- **Issue #39** (closed): Implement 2.5D stratified-dielectric and lossy-substrate capacitance/conductance extractor (pex::capacitance)
+- **PR #66**: feat: write RC subcircuits from extracted capacitance and admittance
+- **Issue #44** (closed): Write capacitance and narrowband RC SPICE subcircuits from extracted admittance
+- **PR #65**: feat: extract complex substrate admittance from conductive slabs
+- **Issue #43** (closed): Extract complex substrate admittance from conductive dielectric slabs
 - **PR #63**: feat: solve panel capacitance in planar dielectric stacks
 - **PR #62**: feat: solve homogeneous Maxwell capacitance from panels
 - **Issue #42** (closed): Add a lossless stratified-medium Green function for planar capacitance
