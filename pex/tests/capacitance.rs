@@ -14,8 +14,9 @@ use std::sync::OnceLock;
 
 use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
-    mesh, solve, Boundary, Error, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
-    SolveControl, SolveError, Surface, SurfaceConvention, EPSILON_0,
+    mesh, solve, solve_stratified, Backside, Boundary, Error, Geometry, Maxwell, Medium,
+    MeshControl, Panel, PanelMesh, Shape, SolveControl, SolveError, StratifiedMedium, Surface,
+    SurfaceConvention, EPSILON_0,
 };
 use pex::resistance::Point;
 use pex::stackup::Stackup;
@@ -2712,4 +2713,289 @@ fn the_coupling_of_distant_panels_does_not_depend_on_the_first_vertex() {
             );
         }
     }
+}
+
+fn dielectric_stack(spec: &[(f64, f64, f64)]) -> Stackup {
+    Stackup {
+        dielectrics: spec
+            .iter()
+            .map(
+                |&(z_bottom_um, thickness_um, epsilon_r)| pex::stackup::DielectricLayer {
+                    z_bottom_um,
+                    thickness_um,
+                    epsilon_r,
+                },
+            )
+            .collect(),
+        conductors: vec![],
+        vias: vec![],
+    }
+}
+
+fn layered_solve(p: &PanelMesh, stack: &Stackup, top: f64, back: Backside) -> Maxwell {
+    let medium = StratifiedMedium::new(stack, top, back).unwrap();
+    let maxwell = solve_stratified(p, &medium, &SolveControl::default()).unwrap();
+    check_maxwell(p, &maxwell, "stratified medium");
+    maxwell
+}
+
+fn compare_layered(actual: &Maxwell, reference: &Maxwell) {
+    for (i, row) in reference.matrix.iter().enumerate() {
+        for (j, &c) in row.iter().enumerate() {
+            let scale = (row[i] * reference.matrix[j][j]).sqrt();
+            assert!(
+                (actual.matrix[i][j] - c).abs() < 1e-6 * scale,
+                "{i},{j}: {actual:?} vs {reference:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stratified_uniform_stack_and_single_interface_limits() {
+    let mut sheets = Vec::new();
+    for (i, z) in [0.4, 1.0, 3.0].into_iter().enumerate() {
+        sheets.extend(sheet(i, &[0.0, 1.0], &[0.0, 1.0], (i as f64, 0.0), z));
+    }
+    let panels = named(&["z", "a", "m"], sheets);
+    let uniform = dielectric_stack(&[(1.0, 1.0, 4.0), (0.0, 1.0, 4.0)]);
+    for (back, boundary) in [
+        (Backside::Open { epsilon_r: 4.0 }, Boundary::Open),
+        (Backside::Ground, Boundary::GroundPlane { z_um: 0.0 }),
+    ] {
+        let layered = layered_solve(&panels, &uniform, 4.0, back);
+        compare_layered(
+            &layered,
+            &solved(
+                &panels,
+                &Medium {
+                    epsilon_r: 4.0,
+                    boundary,
+                },
+            ),
+        );
+    }
+    let p = named(
+        &["b", "a"],
+        [
+            sheet(0, &[0., 1.], &[0., 1.], (0., 0.), 2.),
+            sheet(1, &[0., 1.], &[0., 1.], (1.3, 0.), 2.),
+        ]
+        .concat(),
+    );
+    let layered = layered_solve(&p, &uniform, 2., Backside::Open { epsilon_r: 4. });
+    compare_layered(
+        &layered,
+        &solved(
+            &p,
+            &Medium {
+                epsilon_r: 3.,
+                boundary: Boundary::Open,
+            },
+        ),
+    );
+}
+
+#[test]
+fn stratified_split_and_document_order_do_not_change_the_solution() {
+    let pieces = [(0., 0.5, 5.), (0.5, 0.2, 3.), (0.7, 0.3, 3.)];
+    let whole = dielectric_stack(&[(0., 0.5, 5.), (0.5, 0.5, 3.)]);
+    let mut panels = vec![];
+    for (i, z) in [-0.4, 0.3, 0.5, 0.8, 1.2].into_iter().enumerate() {
+        panels.extend(sheet(i, &[0., 0.5], &[0., 0.5], (i as f64, 0.), z));
+    }
+    let p = named(&["e", "d", "c", "b", "a"], panels);
+    let back = Backside::Open { epsilon_r: 2. };
+    let expected = layered_solve(&p, &whole, 1., back);
+    compare_layered(
+        &layered_solve(&p, &dielectric_stack(&pieces), 1., back),
+        &expected,
+    );
+    let rev = pieces.into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(
+        layered_solve(&p, &dielectric_stack(&rev), 1., back),
+        expected
+    );
+}
+
+#[test]
+fn stratified_invalid_stacks_and_panels() {
+    let open = Backside::Open { epsilon_r: 1. };
+    let new = |spec: &[(f64, f64, f64)]| StratifiedMedium::new(&dielectric_stack(spec), 1., open);
+    assert_eq!(new(&[]).unwrap_err(), SolveError::NoDielectrics);
+    for (bottom, depth) in [(0., 0.), (0., -1.), (f64::NAN, 1.), (f64::MAX, f64::MAX)] {
+        assert!(matches!(
+            new(&[(bottom, depth, 1.)]),
+            Err(SolveError::InvalidSlab { slab: 0 })
+        ));
+    }
+    assert!(new(&[(0.1, 0.2, 2.), (0.3, 0.2, 3.)]).is_ok());
+    for z in [0.9, 1.1] {
+        assert!(matches!(
+            new(&[(0., 1., 1.), (z, 1., 2.)]),
+            Err(SolveError::SlabDiscontinuity { .. })
+        ));
+    }
+    for e in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            new(&[(0., 1., e)]),
+            Err(SolveError::InvalidPermittivity(_))
+        ));
+        let s = dielectric_stack(&[(0., 1., 3.)]);
+        assert!(matches!(
+            StratifiedMedium::new(&s, e, open),
+            Err(SolveError::InvalidPermittivity(_))
+        ));
+        assert!(matches!(
+            StratifiedMedium::new(&s, 1., Backside::Open { epsilon_r: e }),
+            Err(SolveError::InvalidPermittivity(_))
+        ));
+    }
+    let m =
+        StratifiedMedium::new(&dielectric_stack(&[(0., 1., 3.)]), 1., Backside::Ground).unwrap();
+    let run = |p: &PanelMesh| solve_stratified(p, &m, &SolveControl::default());
+    for z in [-1., 0.] {
+        assert_eq!(
+            run(&named(&["p"], sheet(0, &[0., 1.], &[0., 1.], (0., 0.), z))),
+            Err(SolveError::PanelNotAboveGround { panel: 0 })
+        );
+    }
+    let wall = |top| {
+        named(
+            &["wall"],
+            vec![hand_panel(
+                0,
+                &[[0., 0., 0.5], [1., 0., 0.5], [1., 0., top], [0., 0., top]],
+            )],
+        )
+    };
+    assert!(matches!(
+        run(&wall(1.1)),
+        Err(SolveError::CrossesInterface { panel: 0, .. })
+    ));
+    let p = wall(1.);
+    check_maxwell(&p, &run(&p).unwrap(), "wall ending at interface");
+    let mut touching = sheet(0, &[0., 1.], &[0., 1.], (0., 0.), 1.);
+    touching.extend(sheet(1, &[1., 2.], &[0., 1.], (0., 0.), 1.));
+    assert!(matches!(
+        run(&named(&["a", "b"], touching)),
+        Err(SolveError::ConductorsTouch { .. })
+    ));
+    let invalid = SolveControl {
+        potential_tolerance: 0.,
+        ..SolveControl::default()
+    };
+    assert_eq!(
+        solve_stratified(&p, &m, &invalid),
+        Err(SolveError::InvalidControl)
+    );
+}
+
+#[test]
+fn stratified_series_dielectric_plate() {
+    let stack = dielectric_stack(&[(0., 0.4, 8.), (0.4, 0.6, 3.)]);
+    let mut last = 1.0;
+    for width in [8., 16., 32., 64.] {
+        let grid = even(width, 2);
+        let p = named(&["plate"], sheet(0, &grid, &grid, (0., 0.), 1.));
+        let c = layered_solve(&p, &stack, 1., Backside::Ground).matrix[0][0];
+        let reference = EPSILON_0 * m(width).powi(2) / m(0.4 / 8. + 0.6 / 3.);
+        let error = relative_error(c, reference);
+        eprintln!("stratified plate W/H={width}: {c:e} F, series {reference:e} F, relative error {error:.6}");
+        assert!(error < last);
+        last = error;
+    }
+    assert!(last < 0.05);
+}
+
+#[test]
+fn stratified_coupled_strips() {
+    let cases = suite().unwrap();
+    let case = cases.iter().find(|c| c.id == "coupled-strips").unwrap();
+    let Inputs::CoupledStrips {
+        width_and_height_um: w,
+        gap_um: gap,
+        epsilon_r,
+    } = case.inputs
+    else {
+        panic!()
+    };
+    let model = case.evaluate().unwrap();
+    let stack = dielectric_stack(&[(0., w, epsilon_r)]);
+    let mut measured = vec![];
+    for levels in [0, 2, 4, 6] {
+        let xs = graded(w, 2, levels);
+        let matrix = |n| {
+            let ys = even(w * n as f64, n);
+            let mut sheets = sheet(0, &xs, &ys, (0., 0.), w);
+            sheets.extend(sheet(1, &xs, &ys, (w + gap, 0.), w));
+            layered_solve(
+                &named(&["left", "right"], sheets),
+                &stack,
+                1.,
+                Backside::Ground,
+            )
+            .matrix
+        };
+        let short = matrix(8);
+        let long = matrix(16);
+        let row = [
+            (long[0][0] - short[0][0]) * 1e12 / m(8. * w),
+            (short[0][1] - long[0][1]) * 1e12 / m(8. * w),
+        ];
+        eprintln!("stratified strips, level {levels}, (self, mutual) {row:.5?} pF/m");
+        measured.push(row);
+    }
+    for (i, name) in ["self_per_length", "mutual_per_length"]
+        .into_iter()
+        .enumerate()
+    {
+        let expected = case.expected.iter().find(|r| r.quantity == name).unwrap();
+        let fit = model.iter().find(|r| r.quantity == name).unwrap().actual;
+        let last = measured.last().unwrap()[i];
+        eprintln!(
+            "stratified strips {name}: model {fit:.5}, reference {:.5} pF/m",
+            expected.value
+        );
+        assert!(measured
+            .windows(2)
+            .all(|pair| relative_error(pair[1][i], fit) < relative_error(pair[0][i], fit)));
+        assert!(
+            expected.compare(&case.id, last).unwrap().passed,
+            "{name} {last}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn stratified_thin_film_pair_integral_matches_rectangle_images() {
+    // One 18 × 12 µm panel on a 0.2 µm film. Invert the one-panel
+    // Maxwell matrix to recover the actual Galerkin pair integral.
+    let (a, b, h) = (18., 12., 0.2);
+    let p = named(&["plate"], sheet(0, &[0., a], &[0., b], (0., 0.), h));
+    let c = layered_solve(&p, &dielectric_stack(&[(0., h, 2.)]), 1., Backside::Ground).matrix[0][0];
+    let actual = 4. * PI * EPSILON_0 * (m(a) * m(b)).powi(2) / c;
+    let r: f64 = -1. / 3.;
+    let mut exact = (1. + r) * aligned_rectangles(a, b, 0.);
+    for n in 1..50 {
+        exact -= (1. - r * r) * r.powi(n - 1) * aligned_rectangles(a, b, 2. * h * f64::from(n));
+    }
+    let error = relative_error(actual, exact * 1e-18);
+    eprintln!("thin-film rectangle pair, relative integral error {error:e}");
+    assert!(error < 1e-6);
+}
+
+#[test]
+fn stratified_meshed_solid_on_dielectric() {
+    let geometry = layout(
+        stackup(),
+        SurfaceConvention::FiniteThickness,
+        vec![shape("M1", "solid", rect(0., 0., 0.5, 0.5))],
+    );
+    let panels = ok(&geometry, &base_mesh());
+    let c = layered_solve(&panels, stackup(), 1., Backside::Ground);
+    // Inserting a zero-contrast face through the metal walls changes no
+    // physics, even when the new boundary would bisect a panel.
+    let split = dielectric_stack(&[(0., 0.5, 4.), (0.5, 0.15, 1.), (0.65, 0.3, 1.)]);
+    assert_eq!(layered_solve(&panels, &split, 1., Backside::Ground), c);
 }
