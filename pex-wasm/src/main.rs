@@ -620,7 +620,7 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
         let conductance_s = to_square_matrix(&extraction.conductance, n);
         let effective_resistance_ohm = to_square_matrix(&extraction.effective_resistance, n);
         let invariants = verify_conductance_matrix(&conductance_s);
-        let field = compute_single_layer_field(&extraction, &conductance_s);
+        let field = compute_single_layer_field(&extraction);
 
         let branches = format_resistor_branches(&extraction, &extraction.terminals);
         let diagnostics = format_diagnostics(&extraction.diagnostics);
@@ -802,35 +802,27 @@ fn verify_conductance_matrix(g: &[Vec<f64>]) -> ResistanceInvariantsOut {
 /// Computes open-circuit floating potentials for terminals `2..n` when
 /// terminal 0 is driven at 1 V and terminal 1 is grounded at 0 V, then evaluates
 /// the interior potential and sheet current density field.
-fn compute_single_layer_field(
-    extraction: &pex::resistance::Extraction,
-    conductance_s: &[Vec<f64>],
-) -> Option<FieldOut> {
+///
+/// A reciprocal network with every other terminal floating holds terminal `k`
+/// at `1/2 + (R_k1 - R_k0) / (2 R_01)` for those effective resistances `R`,
+/// which is 1 V at terminal 0 and 0 V at terminal 1.
+fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Option<FieldOut> {
     let n = extraction.terminal_count();
     let total_unknowns = extraction.diagnostics.unknowns;
     if n < 2 || total_unknowns == 0 || total_unknowns > 8_000 {
         return None;
     }
 
-    let mut voltages = vec![0.0; n];
-    voltages[0] = 1.0;
-    voltages[1] = 0.0;
-    if n > 2 {
-        let m = n - 2;
-        let mut a = vec![vec![0.0; m]; m];
-        let mut rhs = vec![0.0; m];
-        for r in 0..m {
-            rhs[r] = -conductance_s[r + 2][0];
-            for c in 0..m {
-                a[r][c] = conductance_s[r + 2][c + 2];
-            }
-        }
-        if let Some(floating) = solve_small_dense(a, rhs) {
-            for (k, v) in floating.into_iter().enumerate() {
-                voltages[k + 2] = v.clamp(0.0, 1.0);
-            }
-        }
-    }
+    let r01 = extraction.effective_resistance_at(0, 1);
+    let voltages: Vec<f64> = (0..n)
+        .map(|k| {
+            let v = 0.5
+                + (extraction.effective_resistance_at(k, 1)
+                    - extraction.effective_resistance_at(k, 0))
+                    / (2.0 * r01);
+            v.clamp(0.0, 1.0)
+        })
+        .collect();
 
     let field = extraction.field(&voltages).ok()?;
     let (peak_idx, peak_j) = field.peak_current_density();
@@ -871,49 +863,6 @@ fn compute_single_layer_field(
         total_unknowns,
         samples,
     })
-}
-
-fn solve_small_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    for col in 0..n {
-        let mut pivot = col;
-        let mut best = a[col][col].abs();
-        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
-            if a_row[col].abs() > best {
-                best = a_row[col].abs();
-                pivot = row;
-            }
-        }
-        if !(best > 1e-18 && best.is_finite()) {
-            return None;
-        }
-        a.swap(col, pivot);
-        b.swap(col, pivot);
-        let (head, tail) = a.split_at_mut(col + 1);
-        let pivot_row = &head[col];
-        let diag = pivot_row[col];
-        for (row_offset, row_vec) in tail.iter_mut().enumerate() {
-            let row = col + 1 + row_offset;
-            let factor = row_vec[col] / diag;
-            row_vec[col] = 0.0;
-            for (target, &src) in row_vec[(col + 1)..n]
-                .iter_mut()
-                .zip(&pivot_row[(col + 1)..n])
-            {
-                *target -= factor * src;
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for row in (0..n).rev() {
-        let mut sum = b[row];
-        for (k, &xk) in x.iter().enumerate().skip(row + 1) {
-            sum -= a[row][k] * xk;
-        }
-        x[row] = sum / a[row][row];
-    }
-    Some(x)
 }
 
 #[derive(Serialize)]
@@ -1608,6 +1557,32 @@ mod tests {
       "cuts": []
     }"#;
 
+    const PRESET_L_TAPS: &str = r#"{
+      "mode": "resistance",
+      "subckt_name": "l_tap_star",
+      "dbu_um": 1.0,
+      "mesh": {
+        "max_cell": 1.0,
+        "regions": []
+      },
+      "layers": [
+        {
+          "name": "M1",
+          "sheet_resistance": 0.1,
+          "outline": [[0, 0], [20, 0], [20, 6], [6, 6], [6, 20], [0, 20]],
+          "holes": [],
+          "terminals": [
+            { "kind": "edge", "name": "in_east", "start": [20, 0], "end": [20, 6] },
+            { "kind": "edge", "name": "out_north", "start": [0, 20], "end": [6, 20] },
+            { "kind": "rect", "name": "tap_arm", "min": [12, 2], "max": [14, 4] },
+            { "kind": "rect", "name": "tap_stem", "min": [2, 12], "max": [4, 14] },
+            { "kind": "edge", "name": "sense_corner", "start": [8, 6], "end": [11, 6] }
+          ]
+        }
+      ],
+      "cuts": []
+    }"#;
+
     const PRESET_COUPLED_STRATIFIED: &str = r#"{
       "mode": "capacitance",
       "subckt_name": "coupled_ild_crossover",
@@ -1736,6 +1711,60 @@ mod tests {
             let report: Value =
                 serde_json::from_str(parsed["report_json"].as_str().unwrap()).unwrap();
             assert_eq!(report["subcircuit"], name);
+        }
+    }
+
+    fn f64_array(value: &Value) -> Vec<f64> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("not an array: {value}"))
+            .iter()
+            .map(|v| v.as_f64().expect("number"))
+            .collect()
+    }
+
+    #[test]
+    fn field_floating_terminals_carry_no_current() {
+        for (name, payload) in [
+            ("slotted_busbar", PRESET_SLOTTED_BUSBAR),
+            ("oblique_tapered_bend", PRESET_OBLIQUE_BEND),
+            ("l_tap_star", PRESET_L_TAPS),
+        ] {
+            let out = execute_json(payload).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            let field = &parsed["field"];
+            assert!(field.is_object(), "{name} has no field: {field}");
+            let terminals = parsed["terminals"].as_array().unwrap().len();
+            assert!(terminals >= 3, "{name}: {terminals} terminals");
+            let voltages = f64_array(&field["excited_voltages_v"]);
+            let currents = f64_array(&field["terminal_currents_a"]);
+            assert_eq!(voltages.len(), terminals, "{name}");
+            assert_eq!(currents.len(), terminals, "{name}");
+
+            assert!(
+                (voltages[0] - 1.0).abs() <= 1e-12 && voltages[1].abs() <= 1e-12,
+                "{name}: driven terminals at {voltages:?} V"
+            );
+            assert!(
+                voltages.iter().all(|v| (0.0..=1.0).contains(v)),
+                "{name}: {voltages:?}"
+            );
+
+            let port = currents[0].abs().max(currents[1].abs());
+            assert!(port.is_finite() && port > 0.0, "{name}: {currents:?}");
+            let open_circuit = 1e-9 * port;
+            for (terminal, &v) in voltages.iter().enumerate().skip(2) {
+                assert!(
+                    currents[terminal].abs() <= open_circuit,
+                    "{name}: floating terminal {terminal} at {v} V carries {} A against a port current of {port} A",
+                    currents[terminal]
+                );
+            }
+            let injected: f64 = currents.iter().sum();
+            assert!(
+                injected.abs() <= open_circuit,
+                "{name}: terminal currents sum to {injected} A against a port current of {port} A"
+            );
         }
     }
 
