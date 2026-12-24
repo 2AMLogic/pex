@@ -542,6 +542,63 @@ fn the_network_sums_to_the_maxwell_matrix_and_keeps_the_dc_resistance() {
 }
 
 #[test]
+fn the_network_does_not_depend_on_the_order_of_the_nets() {
+    // The victim listed before the aggressor, against the order of the
+    // conductors of the panel mesh: the nodes of the nets change places and
+    // every element is the one of the other order, between the same names.
+    let (aggressor, victim, panels, maxwell, extraction) = pair(10);
+    assert_eq!(panels.conductors, ["a", "v"]);
+    let swapped = extract(
+        &[
+            Net {
+                conductor: "v",
+                sheet: &victim,
+            },
+            Net {
+                conductor: "a",
+                sheet: &aggressor,
+            },
+        ],
+        &panels,
+        &maxwell,
+        DBU_UM,
+    )
+    .unwrap();
+    check(&swapped.network);
+    let names = |extraction: &Extraction, net: usize| {
+        nodes_of(extraction, &[net])
+            .into_iter()
+            .map(|k| extraction.network.nodes()[k].name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&swapped, 0), names(&extraction, 1));
+    assert_eq!(names(&swapped, 1), names(&extraction, 0));
+    let elements = |network: &Network| {
+        network
+            .elements()
+            .iter()
+            .map(|e| {
+                let capacitance = matches!(e.kind, Kind::Capacitance(_));
+                let mut ends = [Some(e.a.clone()), e.b.clone()];
+                ends.sort();
+                ((capacitance, ends), e.kind.value())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (expected, actual) = (elements(&extraction.network), elements(&swapped.network));
+    assert_eq!(expected.len(), extraction.network.elements().len());
+    assert_eq!(actual.len(), swapped.network.elements().len());
+    assert!(actual.keys().eq(expected.keys()));
+    for (key, &value) in &expected {
+        assert!(
+            (actual[key] - value).abs() <= 1e-9 * value,
+            "{key:?}: {:e} against {value:e}",
+            actual[key]
+        );
+    }
+}
+
+#[test]
 fn the_capacitance_of_a_contact_rectangle_lands_on_its_terminal() {
     // The thick wire carries 10 µm deep full-width contact rectangles at
     // its ends. Their metal is the two terminal nodes, so the panels over
@@ -1026,9 +1083,9 @@ fn faults_are_refused() {
         error,
         Error::NegativeShare {
             panel: 20,
-            other: Some(1),
+            other: Some(ref other),
             ..
-        }
+        } if other == "v"
     ));
 
     // A terminal name that repeats across the nets.
@@ -1080,7 +1137,7 @@ fn faults_are_refused() {
         },
         Error::NegativeShare {
             panel: 3,
-            other: Some(1),
+            other: Some("v".into()),
             value: -1e-18,
             tolerance: 1e-26,
         },

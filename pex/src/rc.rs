@@ -85,8 +85,8 @@
 //! panel falls inside a cell. The centroid of a side panel lies on the
 //! outline of the conductor, and any centroid can lie on a face between
 //! two cells; of the cells that hold the point the one whose outline is
-//! nearest takes it, then the one whose centre is nearest, then the first
-//! of the mesh. For a straight wire on a mesh whose columns are the
+//! nearest takes it, then the one whose centre is nearest, then a fixed
+//! order of the mesh. For a straight wire on a mesh whose columns are the
 //! panels, the end walls fall to the first and last cells and the long
 //! walls to the cells along them, so the capacitance is spread along the
 //! wire as it is on the conductor. A panel over a rectangle terminal
@@ -303,11 +303,11 @@ pub enum Error {
     /// drawing unit.
     PanelOffSheet { panel: usize },
     /// Panel `panel` has a capacitance of `value` farads to ground, or to
-    /// the conductor `other`, below zero by more than the `tolerance`
+    /// the net of the conductor ID `other`, below zero by more than the `tolerance`
     /// farads. Refine the mesh.
     NegativeShare {
         panel: usize,
-        other: Option<usize>,
+        other: Option<String>,
         value: f64,
         tolerance: f64,
     },
@@ -346,7 +346,7 @@ impl std::fmt::Display for Error {
             } => match other {
                 Some(other) => write!(
                     f,
-                    "panel {panel} has a capacitance of {value:e} F to conductor {other}, below \
+                    "panel {panel} has a capacitance of {value:e} F to conductor {other:?}, below \
                      zero by more than the tolerance {tolerance:e} F; refine the mesh"
                 ),
                 None => write!(
@@ -395,7 +395,11 @@ pub fn extract(
     {
         return Err(Error::SolveMismatch);
     }
+    // Nets and conductors of the panel mesh are numbered independently:
+    // `net_of_conductor` maps a conductor to its net, `conductor_of` a net
+    // to its conductor, and every other index below is that of a net.
     let mut net_of_conductor = vec![None; conductors];
+    let mut conductor_of = Vec::with_capacity(nets.len());
     for (n, net) in nets.iter().enumerate() {
         let Some(c) = panels.conductors.iter().position(|id| id == net.conductor) else {
             return Err(Error::UnknownConductor {
@@ -407,19 +411,13 @@ pub fn extract(
             return Err(Error::RepeatedConductor { net: n, first });
         }
         net_of_conductor[c] = Some(n);
+        conductor_of.push(c);
     }
     let floor = SHARE_FLOOR
-        * net_of_conductor
+        * conductor_of
             .iter()
-            .enumerate()
-            .filter(|(_, net)| net.is_some())
-            .map(|(c, _)| maxwell.matrix[c][c])
+            .map(|&c| maxwell.matrix[c][c])
             .fold(0.0, f64::max);
-    let conductor_of: Vec<usize> = net_of_conductor
-        .iter()
-        .enumerate()
-        .filter_map(|(c, net)| net.is_some().then_some(c))
-        .collect();
 
     // Node `offsets[n]` is the first cell of net `n`; its terminals follow.
     let cells: Vec<usize> = nets.iter().map(|net| net.sheet.unknowns()).collect();
@@ -467,7 +465,7 @@ pub fn extract(
         ground[k] += share(own, floor, p, None)?;
         for (j, &c) in conductor_of.iter().enumerate() {
             if c != panel.conductor {
-                let value = share(-maxwell.charges[c][p], floor, p, Some(j))?;
+                let value = share(-maxwell.charges[c][p], floor, p, Some(nets[j].conductor))?;
                 let to = coupling
                     .entry((i, j))
                     .or_insert_with(|| vec![0.0; cells[i] + terminals[i]]);
@@ -497,6 +495,10 @@ pub fn extract(
         if i > j {
             continue;
         }
+        // Every panel of a net files a share, zero or not, against every
+        // other net, so `(j, i)` and a positive total are missing only when
+        // net `j` carries none of this coupling: there is then no node of
+        // `j` to put a branch on.
         let Some(to_ji) = coupling.get(&(j, i)) else {
             continue;
         };
@@ -535,11 +537,11 @@ pub fn extract(
 
 /// A share of panel `panel`: `value`, or zero when it is negative within
 /// `floor`, the rounding of the solve. A larger negative share is an error.
-fn share(value: f64, floor: f64, panel: usize, other: Option<usize>) -> Result<f64, Error> {
+fn share(value: f64, floor: f64, panel: usize, other: Option<&str>) -> Result<f64, Error> {
     if value < -floor {
         Err(Error::NegativeShare {
             panel,
-            other,
+            other: other.map(str::to_owned),
             value,
             tolerance: floor,
         })
