@@ -22,10 +22,12 @@ conductors over conductive slabs such as a silicon substrate.
 `pex::spice::write_rc_subckt` writes a Maxwell matrix as a SPICE `.subckt`
 of capacitors, and an admittance at its extraction frequency as a narrowband
 RC network, refusing a matrix that no network of passive branches
-reproduces. `pex::reduce` eliminates quick nodes of an RC network by TICER,
-and `pex::rc` joins a single-layer resistance mesh per net with the panel
-charges of one capacitance solve into the distributed RC network it reduces.
-End-to-end layout extraction and SPEF output remain planned.
+reproduces. `pex::reduce` eliminates the nodes of an RC network whose time
+constant is below a threshold, `pex::rc` joins a single-layer resistance mesh
+per net with the panel charges of one capacitance solve into the distributed
+RC network it reduces, and `pex::spef` writes such a network as IEEE 1481
+SPEF, one `*D_NET` block per net, from the nets and connections the caller
+names. End-to-end layout extraction remains planned.
 
 ## Why build this
 
@@ -74,10 +76,11 @@ geometry, dielectric stackup descriptions, and
    internal nodes below a configurable time-constant threshold, preserving
    DC conductance between retained nodes. Elimination can change the total
    coupling capacitance. Nets across layers with vias remain planned.
-6. **SPICE `.subckt` and IEEE 1481 SPEF writers (SPICE `.subckt`
-   implemented for resistor, capacitor and narrowband RC networks)** with
-   back-annotated port mapping and JSON extraction
-   reports; the SPEF writer waits for the capacitance extractor.
+6. **SPICE `.subckt` and IEEE 1481 SPEF writers (implemented).** `pex::spice`
+   writes a resistor network, a capacitor network or a narrowband RC network
+   as a SPICE `.subckt` with a JSON extraction report of its port mapping;
+   `pex::spef` writes a reduced RC network as SPEF, one `*D_NET` block per
+   net.
 
 ## Correctness
 
@@ -123,6 +126,20 @@ node that stays within `1e-9`, and with ngspice on `PATH` the victim noise
 and the 50 % delay of two coupled wires are the same in the full and the
 reduced network. The mesh and error table is in the documentation of
 [`pex::rc`](pex/src/rc.rs).
+
+`cargo test --test spef` checks the SPEF writer `pex::spef`. A reader
+that follows the module's documentation rebuilds the network from the file:
+every resistance and capacitance is within `1e-12` relative, no element is
+lost or doubled, and each `*D_NET` total is the sum of the records of its
+block, a coupling capacitance in the block of each of its nets. A network
+reduced by `pex::reduce` is written, every refusal has a test, and two runs
+give the same bytes. With `openroad` on `PATH`, OpenSTA reads the file
+through `read_spef` as an external program without a warning, and the wire
+capacitance it reports for each net of a five-buffer design matches the
+total of the net's block within `1e-6` relative: its figure differs from
+the written one at the seventh digit. The test skips where the program is
+absent; the capture of the run at OpenROAD `26Q3-1510-g6cb3f2b704` is
+committed in `pex/tests/fixtures/opensta-spef.txt`.
 
 ## Licence
 

@@ -5,6 +5,7 @@ pub mod capacitance;
 pub mod rc;
 pub mod reduce;
 pub mod resistance;
+pub mod spef;
 pub mod spice;
 pub mod stackup;
 pub mod verify;
