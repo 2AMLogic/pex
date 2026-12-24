@@ -11,155 +11,19 @@
         id: "m1-via-m2-kelvin",
         label: "M1 -> VIA1 -> M2 Kelvin",
         description:
-          "Multilayer M1 (cyan, 0.085 Ohm/sq) to M2 (orange, 0.045 Ohm/sq) transition across a 2x2 VIA1 bank (4.5 Ohm/cut) with orthogonal 4-wire Kelvin sense arms (dbu = 0.1 um).",
-        request: {
-          mode: "resistance",
-          subckt_name: "m1_via_m2_kelvin",
-          dbu_um: 0.1,
-          mesh: {
-            max_cell: 5.0,
-            regions: []
-          },
-          layers: [
-            {
-              name: "M1",
-              sheet_resistance: 0.085,
-              outline: [
-                [0, 70],
-                [105, 70],
-                [105, 15],
-                [125, 15],
-                [125, 70],
-                [150, 70],
-                [150, 130],
-                [0, 130]
-              ],
-              holes: [],
-              terminals: [
-                { kind: "edge", name: "drive_in", start: [0, 70], end: [0, 130] },
-                { kind: "edge", name: "kelvin_m1", start: [105, 15], end: [125, 15] }
-              ]
-            },
-            {
-              name: "M2",
-              sheet_resistance: 0.045,
-              outline: [
-                [90, 70],
-                [240, 70],
-                [240, 130],
-                [135, 130],
-                [135, 185],
-                [115, 185],
-                [115, 130],
-                [90, 130]
-              ],
-              holes: [],
-              terminals: [
-                { kind: "edge", name: "drive_out", start: [240, 70], end: [240, 130] },
-                { kind: "edge", name: "kelvin_m2", start: [115, 185], end: [135, 185] }
-              ]
-            }
-          ],
-          cuts: [
-            { lower: "M1", upper: "M2", centre: [108, 88], cut_width_um: 0.4, resistance_per_cut_ohm: 4.5 },
-            { lower: "M1", upper: "M2", centre: [132, 88], cut_width_um: 0.4, resistance_per_cut_ohm: 4.5 },
-            { lower: "M1", upper: "M2", centre: [108, 112], cut_width_um: 0.4, resistance_per_cut_ohm: 4.5 },
-            { lower: "M1", upper: "M2", centre: [132, 112], cut_width_um: 0.4, resistance_per_cut_ohm: 4.5 }
-          ]
-        }
+          "Multilayer M1 (cyan, 0.085 Ohm/sq) to M2 (orange, 0.045 Ohm/sq) transition across a 2x2 VIA1 bank (4.5 Ohm/cut) with orthogonal 4-wire Kelvin sense arms (dbu = 0.1 um)."
       },
       {
         id: "slotted-busbar",
         label: "Slotted Busbar (Crowding)",
         description:
-          "40 x 12 um copper power strap (R_sq = 0.03 Ohm/sq) with two staggered stress-relief slots, local 0.5 um slot-tip mesh refinement, and solved sheet current-density vector field.",
-        request: {
-          mode: "resistance",
-          subckt_name: "slotted_busbar",
-          dbu_um: 1.0,
-          mesh: {
-            max_cell: 1.0,
-            regions: [{ min: [6, 2], max: [34, 10], max_cell: 0.5 }]
-          },
-          layers: [
-            {
-              name: "M2",
-              sheet_resistance: 0.03,
-              outline: [
-                [0, 0],
-                [40, 0],
-                [40, 12],
-                [0, 12]
-              ],
-              holes: [
-                [
-                  [8, 3],
-                  [24, 3],
-                  [24, 5],
-                  [8, 5]
-                ],
-                [
-                  [16, 7],
-                  [32, 7],
-                  [32, 9],
-                  [16, 9]
-                ]
-              ],
-              terminals: [
-                { kind: "edge", name: "vin", start: [0, 0], end: [0, 12] },
-                { kind: "edge", name: "vout", start: [40, 0], end: [40, 12] },
-                { kind: "edge", name: "sense_mid", start: [18, 12], end: [22, 12] }
-              ]
-            }
-          ],
-          cuts: []
-        }
+          "40 x 12 um copper power strap (R_sq = 0.03 Ohm/sq) with two staggered stress-relief slots, local 0.5 um slot-tip mesh refinement, and solved sheet current-density vector field."
       },
       {
         id: "oblique-tapered-bend",
         label: "Oblique Chamfered L-Bend",
         description:
-          "Non-Manhattan tapered L-bend (R_sq = 0.075 Ohm/sq) with angled feed, 45-degree outer chamfer, inner bevel, rotated diamond slot, and mixed edge + rectangular ports.",
-        request: {
-          mode: "resistance",
-          subckt_name: "oblique_tapered_bend",
-          dbu_um: 1.0,
-          mesh: {
-            max_cell: 1.0,
-            regions: []
-          },
-          layers: [
-            {
-              name: "M1",
-              sheet_resistance: 0.075,
-              outline: [
-                [0, 2],
-                [12, 0],
-                [22, 0],
-                [28, 6],
-                [28, 26],
-                [18, 26],
-                [18, 13],
-                [13, 8],
-                [0, 8]
-              ],
-              holes: [
-                [
-                  [23, 14],
-                  [25, 17],
-                  [23, 20],
-                  [21, 17]
-                ]
-              ],
-              terminals: [
-                { kind: "edge", name: "port_west", start: [0, 2], end: [0, 8] },
-                { kind: "edge", name: "port_north", start: [18, 26], end: [28, 26] },
-                { kind: "rect", name: "tap_corner", min: [19, 3], max: [22, 6] }
-              ]
-            }
-          ],
-          cuts: []
-        }
+          "Non-Manhattan tapered L-bend (R_sq = 0.075 Ohm/sq) with angled feed, 45-degree outer chamfer, inner bevel, rotated diamond slot, and mixed edge + rectangular ports."
       }
     ],
     capacitance: [
@@ -167,177 +31,20 @@
         id: "coupled-ild-crossover",
         label: "Stratified ILD Crossover",
         description:
-          "Coupled M1 aggressor/victim pair under an orthogonal M2 crossover inside a 3-layer grounded SiO2 (3.9) / IMD (4.1) / Si3N4 (7.0) planar dielectric stack.",
-        request: {
-          mode: "capacitance",
-          subckt_name: "coupled_ild_crossover",
-          dbu_um: 1.0,
-          surface: "thin_sheet",
-          max_edge_um: 2.0,
-          medium: {
-            kind: "stratified",
-            top_epsilon_r: 1.0,
-            backside: "ground",
-            dielectrics: [
-              { z_bottom_um: 0.0, thickness_um: 0.6, epsilon_r: 3.9 },
-              { z_bottom_um: 0.6, thickness_um: 1.8, epsilon_r: 4.1 },
-              { z_bottom_um: 2.4, thickness_um: 0.5, epsilon_r: 7.0 }
-            ]
-          },
-          conductors: [
-            { name: "M1", z_bottom_um: 0.7, thickness_um: 0.3 },
-            { name: "M2", z_bottom_um: 1.5, thickness_um: 0.4 }
-          ],
-          shapes: [
-            {
-              layer: "M1",
-              conductor: "aggressor",
-              outline: [
-                [0, 0],
-                [12, 0],
-                [12, 2],
-                [0, 2]
-              ],
-              holes: []
-            },
-            {
-              layer: "M1",
-              conductor: "victim",
-              outline: [
-                [0, 3],
-                [12, 3],
-                [12, 5],
-                [0, 5]
-              ],
-              holes: []
-            },
-            {
-              layer: "M2",
-              conductor: "m2_cross",
-              outline: [
-                [3, 0],
-                [9, 0],
-                [9, 5],
-                [3, 5]
-              ],
-              holes: []
-            }
-          ]
-        }
+          "Coupled M1 aggressor/victim pair under an orthogonal M2 crossover inside a 3-layer grounded SiO2 (3.9) / IMD (4.1) / Si3N4 (7.0) planar dielectric stack."
       },
       {
         id: "lossy-si-diffpair",
         label: "Lossy 10 Ohm-cm Si (Y=G+jwC)",
         description:
           "Coupled differential pair + substrate tap on a 10 Ohm-cm conductive silicon wafer (sigma = 10 S/m, f_z = 15.1 GHz) under SiO2/Si3N4 passivation; extracts narrowband RC subcircuit.",
-        hasFrequencyChips: true,
-        request: {
-          mode: "capacitance",
-          subckt_name: "lossy_si_diffpair",
-          dbu_um: 1.0,
-          surface: "thin_sheet",
-          max_edge_um: 2.0,
-          frequency_hz: 2400000000.0,
-          medium: {
-            kind: "stratified",
-            top_epsilon_r: 1.0,
-            backside: "ground",
-            dielectrics: [
-              { z_bottom_um: 0.0, thickness_um: 4.0, epsilon_r: 11.9, resistivity_ohm_cm: 10.0 },
-              { z_bottom_um: 4.0, thickness_um: 1.0, epsilon_r: 3.9 },
-              { z_bottom_um: 5.0, thickness_um: 0.6, epsilon_r: 7.0 }
-            ]
-          },
-          conductors: [{ name: "M1", z_bottom_um: 3.9, thickness_um: 0.2 }],
-          shapes: [
-            {
-              layer: "M1",
-              conductor: "diff_p",
-              outline: [
-                [0, 0],
-                [6, 0],
-                [6, 2],
-                [0, 2]
-              ],
-              holes: []
-            },
-            {
-              layer: "M1",
-              conductor: "diff_n",
-              outline: [
-                [0, 4],
-                [6, 4],
-                [6, 6],
-                [0, 6]
-              ],
-              holes: []
-            },
-            {
-              layer: "M1",
-              conductor: "sub_tap",
-              outline: [
-                [8, 1],
-                [10, 1],
-                [10, 5],
-                [8, 5]
-              ],
-              holes: []
-            }
-          ]
-        }
+        hasFrequencyChips: true
       },
       {
         id: "slotted-plate-cap",
         label: "3D Slotted Plate Cap",
         description:
-          "Finite-thickness 3D M1/M2 overlapping plate capacitor (120 top, bottom, and vertical sidewall panels) with a 4 x 4 um interior M2 cutout window over a z = 0 ground plane.",
-        request: {
-          mode: "capacitance",
-          subckt_name: "slotted_plate_cap",
-          dbu_um: 1.0,
-          surface: "finite_thickness",
-          max_edge_um: 2.5,
-          medium: {
-            kind: "homogeneous",
-            epsilon_r: 3.9,
-            ground_z_um: 0.0
-          },
-          conductors: [
-            { name: "M1", z_bottom_um: 0.5, thickness_um: 0.3 },
-            { name: "M2", z_bottom_um: 1.1, thickness_um: 0.4 }
-          ],
-          shapes: [
-            {
-              layer: "M1",
-              conductor: "bottom_m1",
-              outline: [
-                [0, 0],
-                [10, 0],
-                [10, 10],
-                [0, 10]
-              ],
-              holes: []
-            },
-            {
-              layer: "M2",
-              conductor: "top_m2_slotted",
-              outline: [
-                [0, 0],
-                [10, 0],
-                [10, 10],
-                [0, 10]
-              ],
-              holes: [
-                [
-                  [3, 3],
-                  [7, 3],
-                  [7, 7],
-                  [3, 7]
-                ]
-              ]
-            }
-          ]
-        }
+          "Finite-thickness 3D M1/M2 overlapping plate capacitor (120 top, bottom, and vertical sidewall panels) with a 4 x 4 um interior M2 cutout window over a z = 0 ground plane."
       }
     ]
   };
@@ -350,7 +57,8 @@
     lastResponse: null,
     lastWallMs: null,
     reqSeq: 0,
-    activeSolveId: 0
+    activeSolveId: 0,
+    presetSeq: 0
   };
 
   const els = {
@@ -407,6 +115,27 @@
     return list.find((p) => p.id === id) || list[0];
   }
 
+  const presetRequests = new Map();
+
+  function loadPresetRequest(id) {
+    const cached = presetRequests.get(id);
+    if (cached) return cached;
+    const url = `./assets/presets/${encodeURIComponent(id)}.json`;
+    const pending = fetch(url)
+      .then((resp) => {
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        }
+        return resp.json();
+      })
+      .catch((err) => {
+        presetRequests.delete(id);
+        throw err;
+      });
+    presetRequests.set(id, pending);
+    return pending;
+  }
+
   function renderPresetButtons() {
     els.presetButtons.textContent = "";
     const list = PRESETS[state.mode] || [];
@@ -445,9 +174,6 @@
     renderPresetButtons();
     els.presetDescription.textContent = preset.description;
     els.freqChipsWrap.hidden = !preset.hasFrequencyChips;
-    if (preset.hasFrequencyChips) {
-      updateFreqChipHighlight(preset.request.frequency_hz);
-    }
 
     if (mode === "resistance") {
       els.editorHint.textContent =
@@ -457,8 +183,19 @@
         "Edit max_edge_um, dielectric epsilon_r / resistivity_ohm_cm, frequency_hz, or conductor outlines and press Cmd+Enter (Ctrl+Enter).";
     }
 
-    els.editor.value = JSON.stringify(preset.request, null, 2);
-    triggerSolve();
+    const seq = ++state.presetSeq;
+    loadPresetRequest(preset.id).then(
+      (request) => {
+        if (seq !== state.presetSeq) return;
+        els.editor.value = JSON.stringify(request, null, 2);
+        triggerSolve();
+      },
+      (err) => {
+        if (seq !== state.presetSeq) return;
+        showError("Preset load error: " + (err && err.message ? err.message : String(err)));
+        setStatus("error", "WASM · PRESET FAULT");
+      }
+    );
   }
 
   function triggerSolve() {

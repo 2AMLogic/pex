@@ -1,0 +1,26 @@
+{
+  "mode": "capacitance",
+  "subckt_name": "coupled_ild_crossover",
+  "dbu_um": 1.0,
+  "surface": "thin_sheet",
+  "max_edge_um": 2.0,
+  "medium": {
+    "kind": "stratified",
+    "top_epsilon_r": 1.0,
+    "backside": "ground",
+    "dielectrics": [
+      { "z_bottom_um": 0.0, "thickness_um": 0.6, "epsilon_r": 3.9 },
+      { "z_bottom_um": 0.6, "thickness_um": 1.8, "epsilon_r": 4.1 },
+      { "z_bottom_um": 2.4, "thickness_um": 0.5, "epsilon_r": 7.0 }
+    ]
+  },
+  "conductors": [
+    { "name": "M1", "z_bottom_um": 0.7, "thickness_um": 0.3 },
+    { "name": "M2", "z_bottom_um": 1.5, "thickness_um": 0.4 }
+  ],
+  "shapes": [
+    { "layer": "M1", "conductor": "aggressor", "outline": [[0, 0], [12, 0], [12, 2], [0, 2]], "holes": [] },
+    { "layer": "M1", "conductor": "victim", "outline": [[0, 3], [12, 3], [12, 5], [0, 5]], "holes": [] },
+    { "layer": "M2", "conductor": "m2_cross", "outline": [[3, 0], [9, 0], [9, 5], [3, 5]], "holes": [] }
+  ]
+}
