@@ -186,8 +186,8 @@
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
-    solve_stratified, validated, PanelMesh, Rules, SolveControl, SolveError, EPSILON_0, PI,
-    PIVOT_FLOOR,
+    refined, solve_stratified, validated, PanelMesh, Rules, SolveControl, SolveError, EPSILON_0,
+    PI, PIVOT_FLOOR,
 };
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -391,21 +391,6 @@ fn substitute(matrix: &[Complex], diagonal: &[Complex], n: usize, rhs: &[Complex
     x
 }
 
-/// `rhs − A x` for the symmetric `A` in the upper triangle of `matrix`.
-fn residual(matrix: &[Complex], n: usize, x: &[Complex], rhs: &[Complex]) -> Vec<Complex> {
-    let mut r = rhs.to_vec();
-    for i in 0..n {
-        let row = &matrix[i * n + i..(i + 1) * n];
-        let mut sum = row[0] * x[i];
-        for (offset, &a) in row.iter().enumerate().skip(1) {
-            sum = sum + a * x[i + offset];
-            r[i + offset] = r[i + offset] - a * x[i];
-        }
-        r[i] = r[i] - sum;
-    }
-    r
-}
-
 /// The first pivot of the `L Lᵀ` factorisation of the symmetric part of
 /// `matrix` plus `shift` on its diagonal that is not above `floor` of its
 /// diagonal entry; `None` when that shifted matrix is positive definite.
@@ -526,34 +511,9 @@ pub fn solve_admittance(
                 im: 0.0,
             })
             .collect();
-        let mut density = substitute(&matrix, &diagonal, count, &rhs);
-        let mut refinements = 0;
-        loop {
-            let left = residual(&matrix, count, &density, &rhs);
-            let mut worst = 0.0_f64;
-            for (error, facet) in left.iter().zip(&facets) {
-                let error = error.modulus() / facet.area;
-                if error.is_nan() {
-                    worst = error;
-                    break;
-                }
-                worst = worst.max(error);
-            }
-            if worst <= control.potential_tolerance {
-                break;
-            }
-            if refinements == control.max_refinements {
-                return Err(SolveError::NotConverged {
-                    conductor: excited,
-                    residual: worst,
-                });
-            }
-            refinements += 1;
-            let correction = substitute(&matrix, &diagonal, count, &left);
-            for (x, &dx) in density.iter_mut().zip(&correction) {
-                *x = *x + dx;
-            }
-        }
+        let density = refined(&matrix, &facets, &rhs, control, excited, |rhs| {
+            substitute(&matrix, &diagonal, count, rhs)
+        })?;
         let mut sums = vec![Complex::ZERO; conductors];
         for ((panel, facet), &x) in panels.panels.iter().zip(&facets).zip(&density) {
             sums[panel.conductor] = sums[panel.conductor] + x * (scale * facet.area);
@@ -600,6 +560,7 @@ pub fn solve_admittance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacitance::residual;
 
     fn c(re: f64, im: f64) -> Complex {
         Complex { re, im }

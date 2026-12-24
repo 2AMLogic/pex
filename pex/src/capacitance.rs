@@ -2449,19 +2449,69 @@ fn substitute(matrix: &[f64], diagonal: &[f64], n: usize, rhs: &[f64]) -> Vec<f6
     x
 }
 
-/// `rhs − A x` for the symmetric `A` in the upper triangle of `matrix`.
-fn residual(matrix: &[f64], n: usize, x: &[f64], rhs: &[f64]) -> Vec<f64> {
+/// `rhs − A x` for the symmetric `A` in the upper triangle of `matrix`,
+/// on either scalar a potential matrix takes.
+fn residual<T: stratified::Scalar>(matrix: &[T], n: usize, x: &[T], rhs: &[T]) -> Vec<T> {
     let mut r = rhs.to_vec();
     for i in 0..n {
         let row = &matrix[i * n + i..(i + 1) * n];
         let mut sum = row[0] * x[i];
         for (offset, &a) in row.iter().enumerate().skip(1) {
-            sum += a * x[i + offset];
-            r[i + offset] -= a * x[i];
+            sum = sum + a * x[i + offset];
+            r[i + offset] = r[i + offset] - a * x[i];
         }
-        r[i] -= sum;
+        r[i] = r[i] - sum;
     }
     r
+}
+
+/// Solves one excitation `A x = rhs` of the symmetric matrix in the upper
+/// triangle of `matrix`, of `rhs.len()` rows, by the triangular
+/// substitution `substitute` of its factor, then refines the result:
+/// the largest residual among `facets` per unit of panel area must be
+/// within [`SolveControl::potential_tolerance`] of zero, a residual that
+/// is not a number being the largest whatever the others are. While it
+/// is not, the residual is solved for and added, up to
+/// [`SolveControl::max_refinements`] times; then the excitation of
+/// conductor `excited` is a [`SolveError::NotConverged`] that carries the
+/// error left.
+fn refined<T: stratified::Scalar>(
+    matrix: &[T],
+    facets: &[Facet],
+    rhs: &[T],
+    control: &SolveControl,
+    excited: usize,
+    substitute: impl Fn(&[T]) -> Vec<T>,
+) -> Result<Vec<T>, SolveError> {
+    let n = rhs.len();
+    let mut x = substitute(rhs);
+    let mut refinements = 0;
+    loop {
+        let left = residual(matrix, n, &x, rhs);
+        let mut worst = 0.0_f64;
+        for (error, facet) in left.iter().zip(facets) {
+            let error = error.modulus() / facet.area;
+            if error.is_nan() {
+                worst = error;
+                break;
+            }
+            worst = worst.max(error);
+        }
+        if worst <= control.potential_tolerance {
+            return Ok(x);
+        }
+        if refinements == control.max_refinements {
+            return Err(SolveError::NotConverged {
+                conductor: excited,
+                residual: worst,
+            });
+        }
+        refinements += 1;
+        let correction = substitute(&left);
+        for (x, &dx) in x.iter_mut().zip(&correction) {
+            *x = *x + dx;
+        }
+    }
 }
 
 /// Solves the Maxwell capacitance matrix of the conductors of `panels` in
@@ -2634,34 +2684,9 @@ fn solve_with(
                 }
             })
             .collect();
-        let mut density = substitute(&matrix, &diagonal, count, &rhs);
-        let mut refinements = 0;
-        loop {
-            let left = residual(&matrix, count, &density, &rhs);
-            let mut worst = 0.0_f64;
-            for (error, facet) in left.iter().zip(&facets) {
-                let error = (error / facet.area).abs();
-                if error.is_nan() {
-                    worst = error;
-                    break;
-                }
-                worst = worst.max(error);
-            }
-            if worst <= control.potential_tolerance {
-                break;
-            }
-            if refinements == control.max_refinements {
-                return Err(SolveError::NotConverged {
-                    conductor: excited,
-                    residual: worst,
-                });
-            }
-            refinements += 1;
-            let correction = substitute(&matrix, &diagonal, count, &left);
-            for (x, dx) in density.iter_mut().zip(&correction) {
-                *x += dx;
-            }
-        }
+        let density = refined(&matrix, &facets, &rhs, control, excited, |rhs| {
+            substitute(&matrix, &diagonal, count, rhs)
+        })?;
         let column: Vec<f64> = density
             .iter()
             .zip(&facets)
@@ -2707,6 +2732,7 @@ fn solve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     const STACKUP: &str = r#"
 dielectrics = []
@@ -3324,5 +3350,97 @@ etch_bias_um = 0.0
         assert_eq!(factor(&mut [1.0, 2.0, 0.0, 1.0], 2), Err(1));
         assert_eq!(factor(&mut [-1.0, 0.0, 0.0, 1.0], 2), Err(0));
         assert_eq!(factor(&mut [1.0, f64::NAN, 0.0, 1.0], 2), Err(1));
+    }
+
+    /// [`refined`] on the scalar `T`: two panels over the identity as the
+    /// potential matrix, so that the residual is `rhs − x`, and a
+    /// substitution that answers as each case scripts it.
+    fn check_refined<T: stratified::Scalar + fmt::Debug>() {
+        let value = |v: f64| T::ONE * v;
+        let matrix = [value(1.0), value(0.0), value(0.0), value(1.0)];
+        // A unit panel and one ten times its area: `small` weighs both
+        // residuals alike, `mixed` by the area they fall on.
+        let unit = || rectangle(0.0, 0.0, 0.0, 1.0, 1.0);
+        let wide = || rectangle(0.0, 0.0, 0.0, 1.0, 10.0);
+        assert_eq!((unit().area, wide().area), (1.0, 10.0));
+        let small = [unit(), unit()];
+        let mixed = [unit(), wide()];
+        let control = SolveControl::default();
+        let twice = SolveControl {
+            max_refinements: 2,
+            ..control
+        };
+
+        // A substitution that never moves. Each error is taken per unit of
+        // panel area, so the smaller residual on the smaller panel is the
+        // larger error; two corrections are spent, three substitutions in
+        // all, before the excitation is given up with that error.
+        let rhs = [value(2e-9), value(1.5e-8)];
+        let calls = Cell::new(0);
+        let stuck = |_: &[T]| {
+            calls.set(calls.get() + 1);
+            vec![T::ZERO; 2]
+        };
+        let error = refined(&matrix, &mixed, &rhs, &twice, 7, stuck).unwrap_err();
+        assert_eq!(
+            (calls.get(), error),
+            (
+                3,
+                SolveError::NotConverged {
+                    conductor: 7,
+                    residual: 2e-9
+                }
+            )
+        );
+        let error = refined(&matrix, &small, &rhs, &twice, 0, stuck).unwrap_err();
+        assert_eq!(
+            (calls.get(), error),
+            (
+                6,
+                SolveError::NotConverged {
+                    conductor: 0,
+                    residual: 1.5e-8
+                }
+            )
+        );
+        // At the tolerance itself the first substitution stands.
+        let lenient = SolveControl {
+            potential_tolerance: 2e-9,
+            ..twice
+        };
+        let x = refined(&matrix, &mixed, &rhs, &lenient, 0, stuck).unwrap();
+        assert_eq!((calls.get(), x), (7, vec![T::ZERO; 2]));
+
+        // A residual that is not a number is the largest error wherever it
+        // falls: taken by `f64::max` alone, the finite error on the other
+        // panel would be reported instead.
+        let rhs = [value(2.0), value(f64::NAN)];
+        let error = refined(&matrix, &small, &rhs, &control, 0, stuck).unwrap_err();
+        assert!(matches!(
+            error,
+            SolveError::NotConverged { conductor: 0, residual } if residual.is_nan()
+        ));
+
+        // A correction is the substitution of the residual, and the
+        // corrected solution is returned once it meets the tolerance.
+        let rhs = [value(1.0), value(2.0)];
+        let calls = Cell::new(0);
+        let step = |right: &[T]| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                vec![value(0.5), value(2.0)]
+            } else {
+                assert_eq!(right.to_vec(), [value(0.5), value(0.0)]);
+                right.to_vec()
+            }
+        };
+        let x = refined(&matrix, &small, &rhs, &control, 0, step).unwrap();
+        assert_eq!((calls.get(), x), (2, vec![value(1.0), value(2.0)]));
+    }
+
+    #[test]
+    fn the_refinement_weighs_each_residual_by_its_panel_and_stops_at_the_limit() {
+        check_refined::<f64>();
+        check_refined::<admittance::Complex>();
     }
 }
