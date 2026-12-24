@@ -605,47 +605,26 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
         max_y = 1.0;
     }
 
+    let geometry = ResistanceGeometryOut {
+        dbu_um: req.dbu_um,
+        bbox: [min_x, min_y, max_x, max_y],
+        layers: layers_vis,
+        cuts: cuts_vis,
+    };
+
     let is_single_layer = req.layers.len() == 1 && req.cuts.is_empty();
     if is_single_layer {
         let extraction =
             extract(&conductors[0], &mesh, &solver).map_err(|err| format!("resistance: {err}"))?;
-        let spice_nodes =
-            node_names(&extraction.terminals).map_err(|err| format!("spice nodes: {err}"))?;
-        let spice_subckt = write_subckt(&extraction, &req.subckt_name)
-            .map_err(|err| format!("spice subckt: {err}"))?;
-        let report_json = write_report(&extraction, &req.subckt_name)
-            .map_err(|err| format!("spice report: {err}"))?;
-
-        let n = extraction.terminal_count();
-        let conductance_s = to_square_matrix(&extraction.conductance, n);
-        let effective_resistance_ohm = to_square_matrix(&extraction.effective_resistance, n);
-        let invariants = verify_conductance_matrix(&conductance_s);
         let field = compute_single_layer_field(&extraction);
-
-        let branches = format_resistor_branches(&extraction, &extraction.terminals);
-        let diagnostics = format_diagnostics(&extraction.diagnostics);
-
-        Ok(ResistanceResponse {
-            extraction_kind: "single_layer",
-            subckt_name: req.subckt_name,
-            dbu_um: req.dbu_um,
-            terminals: extraction.terminals,
-            spice_nodes,
-            conductance_s,
-            effective_resistance_ohm,
-            branches,
-            diagnostics,
-            invariants,
-            geometry: ResistanceGeometryOut {
-                dbu_um: req.dbu_um,
-                bbox: [min_x, min_y, max_x, max_y],
-                layers: layers_vis,
-                cuts: cuts_vis,
-            },
+        resistance_response(
+            &extraction,
+            "single_layer",
             field,
-            spice_subckt,
-            report_json,
-        })
+            req.subckt_name,
+            req.dbu_um,
+            geometry,
+        )
     } else {
         let via_layers: Vec<ViaLayer> = req
             .cuts
@@ -677,42 +656,55 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
             extract_multilayer(&named_layers, &via_cuts, req.dbu_um, &mesh, &solver)
                 .map_err(|err| format!("multilayer resistance: {err}"))?;
         let multilayer = Multilayer::new(&network, &named_layers, &via_cuts, req.dbu_um);
-        let spice_nodes =
-            node_names(&network.terminals).map_err(|err| format!("spice nodes: {err}"))?;
-        let spice_subckt = write_subckt(&multilayer, &req.subckt_name)
-            .map_err(|err| format!("spice subckt: {err}"))?;
-        let report_json = write_report(&multilayer, &req.subckt_name)
-            .map_err(|err| format!("spice report: {err}"))?;
-
-        let n = network.terminal_count();
-        let conductance_s = to_square_matrix(&network.conductance, n);
-        let effective_resistance_ohm = to_square_matrix(&network.effective_resistance, n);
-        let invariants = verify_conductance_matrix(&conductance_s);
-        let branches = format_resistor_branches(&multilayer, &network.terminals);
-        let diagnostics = format_diagnostics(&network.diagnostics);
-
-        Ok(ResistanceResponse {
-            extraction_kind: "multilayer",
-            subckt_name: req.subckt_name,
-            dbu_um: req.dbu_um,
-            terminals: network.terminals,
-            spice_nodes,
-            conductance_s,
-            effective_resistance_ohm,
-            branches,
-            diagnostics,
-            invariants,
-            geometry: ResistanceGeometryOut {
-                dbu_um: req.dbu_um,
-                bbox: [min_x, min_y, max_x, max_y],
-                layers: layers_vis,
-                cuts: cuts_vis,
-            },
-            field: None,
-            spice_subckt,
-            report_json,
-        })
+        resistance_response(
+            &multilayer,
+            "multilayer",
+            None,
+            req.subckt_name,
+            req.dbu_um,
+            geometry,
+        )
     }
+}
+
+fn resistance_response(
+    network: &impl SpiceNetwork,
+    extraction_kind: &'static str,
+    field: Option<FieldOut>,
+    subckt_name: String,
+    dbu_um: f64,
+    geometry: ResistanceGeometryOut,
+) -> Result<ResistanceResponse, String> {
+    let spice_nodes =
+        node_names(network.terminals()).map_err(|err| format!("spice nodes: {err}"))?;
+    let spice_subckt =
+        write_subckt(network, &subckt_name).map_err(|err| format!("spice subckt: {err}"))?;
+    let report_json =
+        write_report(network, &subckt_name).map_err(|err| format!("spice report: {err}"))?;
+
+    let n = network.terminals().len();
+    let conductance_s = to_square_matrix(network.conductance(), n);
+    let effective_resistance_ohm = to_square_matrix(network.effective_resistance(), n);
+    let invariants = verify_conductance_matrix(&conductance_s);
+    let branches = format_resistor_branches(network);
+    let diagnostics = format_diagnostics(network.diagnostics());
+
+    Ok(ResistanceResponse {
+        extraction_kind,
+        subckt_name,
+        dbu_um,
+        terminals: network.terminals().to_vec(),
+        spice_nodes,
+        conductance_s,
+        effective_resistance_ohm,
+        branches,
+        diagnostics,
+        invariants,
+        geometry,
+        field,
+        spice_subckt,
+        report_json,
+    })
 }
 
 fn to_square_matrix(flat: &[f64], n: usize) -> Vec<Vec<f64>> {
@@ -721,10 +713,8 @@ fn to_square_matrix(flat: &[f64], n: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-fn format_resistor_branches(
-    network: &impl SpiceNetwork,
-    terminals: &[String],
-) -> Vec<ResistorBranchOut> {
+fn format_resistor_branches(network: &impl SpiceNetwork) -> Vec<ResistorBranchOut> {
+    let terminals = network.terminals();
     network
         .edges()
         .iter()
