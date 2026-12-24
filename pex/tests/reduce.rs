@@ -159,10 +159,13 @@ fn solve(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
         assert!(a[p][k].abs() > 0.0, "singular matrix {a:?}");
         a.swap(k, p);
         x.swap(k, p);
-        for i in k + 1..n {
-            let f = a[i][k] / a[k][k];
-            for j in k..n {
-                a[i][j] -= f * a[k][j];
+        let (head, tail) = a.split_at_mut(k + 1);
+        let pivot_row = &head[k];
+        for (offset, row) in tail.iter_mut().enumerate() {
+            let i = k + 1 + offset;
+            let f = row[k] / pivot_row[k];
+            for (dst, &src) in row[k..n].iter_mut().zip(&pivot_row[k..n]) {
+                *dst -= f * src;
             }
             x[i] -= f * x[k];
         }
@@ -251,10 +254,13 @@ fn csolve(a: &[Vec<Complex>], b: &[Complex]) -> Vec<Complex> {
         assert!(a[p][k].abs() > 0.0, "singular matrix");
         a.swap(k, p);
         x.swap(k, p);
-        for i in k + 1..n {
-            let f = a[i][k] / a[k][k];
-            for j in k..n {
-                a[i][j] = a[i][j] - a[k][j] * f;
+        let (head, tail) = a.split_at_mut(k + 1);
+        let pivot_row = &head[k];
+        for (offset, row) in tail.iter_mut().enumerate() {
+            let i = k + 1 + offset;
+            let f = row[k] / pivot_row[k];
+            for (dst, src) in row[k..n].iter_mut().zip(&pivot_row[k..n]) {
+                *dst = *dst - *src * f;
             }
             x[i] = x[i] - x[k] * f;
         }

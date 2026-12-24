@@ -1301,7 +1301,7 @@ fn mesh_within(
     if !(geometry.dbu_um.is_finite() && geometry.dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(geometry.dbu_um));
     }
-    if !(control.max_edge_um > 0.0 && !control.max_edge_um.is_nan()) {
+    if control.max_edge_um <= 0.0 || control.max_edge_um.is_nan() {
         return Err(Error::InvalidMesh);
     }
     let layers: HashMap<&str, &ConductorLayer> = geometry
@@ -2479,8 +2479,8 @@ fn solve_with(
     // negative row sum. Constant charge on panels too coarse for the
     // field between close conductors can break either.
     let floor = BRANCH_FLOOR * (0..conductors).map(|i| matrix[i][i]).fold(0.0, f64::max);
-    for row in 0..conductors {
-        let value: f64 = matrix[row].iter().sum();
+    for (row, row_entries) in matrix.iter().enumerate() {
+        let value: f64 = row_entries.iter().sum();
         if value < -floor {
             return Err(SolveError::Underresolved {
                 row,
@@ -2488,8 +2488,8 @@ fn solve_with(
                 value,
             });
         }
-        for column in row + 1..conductors {
-            let value = 0.5 * (matrix[row][column] + matrix[column][row]);
+        for (column, other_row) in matrix.iter().enumerate().skip(row + 1) {
+            let value = 0.5 * (row_entries[column] + other_row[row]);
             if value > floor {
                 return Err(SolveError::Underresolved { row, column, value });
             }

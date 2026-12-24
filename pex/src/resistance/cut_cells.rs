@@ -965,8 +965,8 @@ impl Mesh {
         let mut density = vec![[0.0; 2]; self.centres.len()];
         for c in &self.contacts {
             let drop = x[c.cell] - v[c.terminal];
-            for d in 0..2 {
-                density[c.cell][d] += c.normal[d] * drop;
+            for (dst, &norm) in density[c.cell].iter_mut().zip(&c.normal) {
+                *dst += norm * drop;
             }
         }
         for (k, j) in density.iter_mut().enumerate() {

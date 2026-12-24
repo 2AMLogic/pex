@@ -3773,11 +3773,10 @@ fn parse_rc_subckt(text: &str) -> RcSubckt {
 /// reciprocal entries, then from each port to ground its row sum. A branch
 /// that is not positive is left out.
 fn branches(matrix: &[Vec<f64>]) -> Vec<(usize, Option<usize>, f64)> {
-    let n = matrix.len();
     let mut branches = Vec::new();
-    for i in 0..n {
-        for j in i + 1..n {
-            let value = -matrix[i][j].midpoint(matrix[j][i]);
+    for (i, row_i) in matrix.iter().enumerate() {
+        for (j, row_j) in matrix.iter().enumerate().skip(i + 1) {
+            let value = -row_i[j].midpoint(row_j[i]);
             if value > 0.0 {
                 branches.push((i, Some(j), value));
             }
