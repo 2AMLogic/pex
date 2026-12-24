@@ -1238,6 +1238,66 @@ fn a_repeated_net_is_refused() {
 }
 
 #[test]
+fn a_pin_named_twice_is_refused() {
+    let network = network(
+        &[Node::new("a"), Node::new("b")],
+        vec![cg("a", 1e-15), cg("b", 2e-15), g("a", "b", 1e-3)],
+    );
+    let refused = |nets, name: &str, first_net, net| {
+        assert_eq!(
+            fault(&network, &design("top", nets)),
+            Error::DuplicatePin {
+                name: name.to_string(),
+                first_net,
+                first_connection: 0,
+                net,
+                connection: usize::from(first_net == net),
+            }
+        );
+    };
+    let a = || port("A", Direction::Input, "a");
+    let u = |node| instance(&["u0", "u1"], "Y", Direction::Output, node);
+    // One net: on two nodes, which would merge them, and on one node,
+    // which would declare the pin twice.
+    for second in ["b", "a"] {
+        let twice = vec![a(), port("A", Direction::Input, second)];
+        refused(vec![net("x", &["a", "b"], twice)], "A", 0, 0);
+        refused(
+            vec![net("x", &["a", "b"], vec![u("a"), u(second)])],
+            r"u0/u1:Y",
+            0,
+            0,
+        );
+    }
+    // Two nets, which the pin would short.
+    let split = |first, second| vec![net("x", &[], vec![first]), net("y", &[], vec![second])];
+    let apart = self::network(
+        &[Node::new("a"), Node::new("b")],
+        vec![cg("a", 1e-15), cg("b", 2e-15)],
+    );
+    assert_eq!(
+        fault(
+            &apart,
+            &design("top", split(a(), port("A", Direction::Input, "b")))
+        ),
+        Error::DuplicatePin {
+            name: "A".to_string(),
+            first_net: 0,
+            first_connection: 0,
+            net: 1,
+            connection: 0,
+        }
+    );
+}
+
+#[test]
+fn a_net_without_nodes_is_an_empty_block() {
+    let network = network(&[], Vec::new());
+    let text = write(&network, &design("top", vec![net("x", &[], Vec::new())])).unwrap();
+    assert!(text.ends_with("\n\n*D_NET x 0\n*END\n"), "{text}");
+}
+
+#[test]
 fn a_name_that_cannot_be_written_is_refused() {
     let network = network(&[Node::new("a")], vec![cg("a", 1e-15)]);
     let plain = || net("x", &["a"], vec![port("p", Direction::Input, "a")]);

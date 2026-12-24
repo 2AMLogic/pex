@@ -61,6 +61,10 @@
 //! line is a syntax error to it, and `IN`, `OUT` and `INOUT` draw a
 //! warning. The time and inductance units are declared and never used.
 //!
+//! A net without a connection has no `*CONN` section, and a net without
+//! nodes or connections is a `*D_NET` line with a total of zero and its
+//! `*END`.
+//!
 //! # Units
 //!
 //! The file offers no farad and no siemens, so every value is scaled
@@ -84,6 +88,13 @@
 //! 2. The internal nodes are numbered `1`, `2`, ... in the order of the
 //!    net's `nodes`, and written `<net name>:<number>`. A node without
 //!    an element takes a number all the same.
+//!
+//! A port or an instance pin is named by one connection of the design
+//! and no more: a second one, on the same node or another, in the same
+//! net or another, is refused. So no two nodes of the file share a
+//! written name. [Escaping](#names) keeps different pins apart, and an
+//! internal node cannot take the name of a pin, as net names are not
+//! repeated and a pin name that is a number cannot be written.
 //!
 //! Two connections on one node are both written in `*CONN`, and the
 //! records name the node by the first of them. The format has no record
@@ -136,7 +147,8 @@
 //! The first fault is named and nothing is written: the design name; a
 //! net name, or a repeated one; a node a net lists that the network does
 //! not have, as one eliminated by [`Network::reduce`], or that an
-//! earlier net holds; the pin a connection names, the node it is on when
+//! earlier net holds; the pin a connection names, when it cannot be
+//! written and when an earlier connection names it, the node it is on when
 //! the network does not have it, and that node when it is another net's;
 //! a node of the network in no net; a conductance to ground, as ground
 //! is no node of the file, and a conductance between two nets, as the
@@ -248,6 +260,16 @@ pub enum Error {
     },
     /// Net `index` repeats the name of net `first`.
     DuplicateNet { index: usize, first: usize },
+    /// Connection `connection` of net `net` names the pin written `name`,
+    /// which connection `first_connection` of net `first_net` names
+    /// already.
+    DuplicatePin {
+        name: String,
+        first_net: usize,
+        first_connection: usize,
+        net: usize,
+        connection: usize,
+    },
     /// Net `net` names the node `node`, in its nodes or in a connection,
     /// which is no node of the network.
     UnknownNode { net: usize, node: String },
@@ -316,6 +338,17 @@ impl fmt::Display for Error {
             Self::DuplicateNet { index, first } => {
                 write!(f, "net {index} repeats the name of net {first}")
             }
+            Self::DuplicatePin {
+                name,
+                first_net,
+                first_connection,
+                net,
+                connection,
+            } => write!(
+                f,
+                "connection {connection} of net {net} names the pin {name:?}, which connection \
+                 {first_connection} of net {first_net} names already"
+            ),
             Self::UnknownNode { net, node } => write!(
                 f,
                 "net {net} names the node {node:?}, which is no node of the network"
@@ -526,6 +559,10 @@ impl Layout {
                 })?;
             }
         }
+        // The written name of every pin and the connection that names it.
+        // With unique net names and no numeric pin names, unique pin names
+        // make the names of the nodes of the file unique.
+        let mut pins: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for (net, description) in design.nets.iter().enumerate() {
             for (connection, pin) in description.connections.iter().enumerate() {
                 if !pin_writable(&pin.pin) {
@@ -533,6 +570,17 @@ impl Layout {
                         net,
                         connection,
                         name: written(&pin.pin),
+                    });
+                }
+                if let Some((first_net, first_connection)) =
+                    pins.insert(written(&pin.pin), (net, connection))
+                {
+                    return Err(Error::DuplicatePin {
+                        name: written(&pin.pin),
+                        first_net,
+                        first_connection,
+                        net,
+                        connection,
                     });
                 }
                 let k =
