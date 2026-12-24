@@ -97,8 +97,7 @@ pub fn solve_multilayer_field(
 
     let mut terminal_current = vec![0.0; ports];
     for c in &assembled.circuit.contacts {
-        terminal_current[c.terminal] +=
-            c.g * (terminal_voltages[c.terminal] - solved.x[c.cell]);
+        terminal_current[c.terminal] += c.g * (terminal_voltages[c.terminal] - solved.x[c.cell]);
     }
     for &Link { a, b: tb, g } in &assembled.circuit.terminal_links {
         let i_ab = g * (terminal_voltages[a] - terminal_voltages[tb]);

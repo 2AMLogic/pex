@@ -1,0 +1,25 @@
+{
+  "mode": "resistance",
+  "subckt_name": "oblique_tapered_bend",
+  "dbu_um": 1.0,
+  "mesh": {
+    "max_cell": 1.0,
+    "regions": []
+  },
+  "layers": [
+    {
+      "name": "M1",
+      "sheet_resistance": 0.075,
+      "outline": [[0, 2], [12, 0], [22, 0], [28, 6], [28, 26], [18, 26], [18, 13], [13, 8], [0, 8]],
+      "holes": [
+        [[23, 14], [25, 17], [23, 20], [21, 17]]
+      ],
+      "terminals": [
+        { "kind": "edge", "name": "port_west", "start": [0, 2], "end": [0, 8] },
+        { "kind": "edge", "name": "port_north", "start": [18, 26], "end": [28, 26] },
+        { "kind": "rect", "name": "tap_corner", "min": [19, 3], "max": [22, 6] }
+      ]
+    }
+  ],
+  "cuts": []
+}

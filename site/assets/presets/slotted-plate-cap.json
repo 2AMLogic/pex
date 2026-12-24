@@ -1,0 +1,25 @@
+{
+  "mode": "capacitance",
+  "subckt_name": "slotted_plate_cap",
+  "dbu_um": 1.0,
+  "surface": "finite_thickness",
+  "max_edge_um": 2.5,
+  "medium": {
+    "kind": "homogeneous",
+    "epsilon_r": 3.9,
+    "ground_z_um": 0.0
+  },
+  "conductors": [
+    { "name": "M1", "z_bottom_um": 0.5, "thickness_um": 0.3 },
+    { "name": "M2", "z_bottom_um": 1.1, "thickness_um": 0.4 }
+  ],
+  "shapes": [
+    { "layer": "M1", "conductor": "bottom_m1", "outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "holes": [] },
+    {
+      "layer": "M2",
+      "conductor": "top_m2_slotted",
+      "outline": [[0, 0], [10, 0], [10, 10], [0, 10]],
+      "holes": [[[3, 3], [7, 3], [7, 7], [3, 7]]]
+    }
+  ]
+}

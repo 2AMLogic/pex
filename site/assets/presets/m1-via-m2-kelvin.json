@@ -1,0 +1,37 @@
+{
+  "mode": "resistance",
+  "subckt_name": "m1_via_m2_kelvin",
+  "dbu_um": 0.1,
+  "mesh": {
+    "max_cell": 5.0,
+    "regions": []
+  },
+  "layers": [
+    {
+      "name": "M1",
+      "sheet_resistance": 0.085,
+      "outline": [[0, 70], [105, 70], [105, 15], [125, 15], [125, 70], [150, 70], [150, 130], [0, 130]],
+      "holes": [],
+      "terminals": [
+        { "kind": "edge", "name": "drive_in", "start": [0, 70], "end": [0, 130] },
+        { "kind": "edge", "name": "kelvin_m1", "start": [105, 15], "end": [125, 15] }
+      ]
+    },
+    {
+      "name": "M2",
+      "sheet_resistance": 0.045,
+      "outline": [[90, 70], [240, 70], [240, 130], [135, 130], [135, 185], [115, 185], [115, 130], [90, 130]],
+      "holes": [],
+      "terminals": [
+        { "kind": "edge", "name": "drive_out", "start": [240, 70], "end": [240, 130] },
+        { "kind": "edge", "name": "kelvin_m2", "start": [115, 185], "end": [135, 185] }
+      ]
+    }
+  ],
+  "cuts": [
+    { "lower": "M1", "upper": "M2", "centre": [108, 88], "cut_width_um": 0.4, "resistance_per_cut_ohm": 4.5 },
+    { "lower": "M1", "upper": "M2", "centre": [132, 88], "cut_width_um": 0.4, "resistance_per_cut_ohm": 4.5 },
+    { "lower": "M1", "upper": "M2", "centre": [108, 112], "cut_width_um": 0.4, "resistance_per_cut_ohm": 4.5 },
+    { "lower": "M1", "upper": "M2", "centre": [132, 112], "cut_width_um": 0.4, "resistance_per_cut_ohm": 4.5 }
+  ]
+}

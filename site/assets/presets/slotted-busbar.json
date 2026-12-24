@@ -1,0 +1,28 @@
+{
+  "mode": "resistance",
+  "subckt_name": "slotted_busbar",
+  "dbu_um": 1.0,
+  "mesh": {
+    "max_cell": 1.0,
+    "regions": [
+      { "min": [6, 2], "max": [34, 10], "max_cell": 0.5 }
+    ]
+  },
+  "layers": [
+    {
+      "name": "M2",
+      "sheet_resistance": 0.03,
+      "outline": [[0, 0], [40, 0], [40, 12], [0, 12]],
+      "holes": [
+        [[8, 3], [24, 3], [24, 5], [8, 5]],
+        [[16, 7], [32, 7], [32, 9], [16, 9]]
+      ],
+      "terminals": [
+        { "kind": "edge", "name": "vin", "start": [0, 0], "end": [0, 12] },
+        { "kind": "edge", "name": "vout", "start": [40, 0], "end": [40, 12] },
+        { "kind": "edge", "name": "sense_mid", "start": [18, 12], "end": [22, 12] }
+      ]
+    }
+  ],
+  "cuts": []
+}

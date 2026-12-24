@@ -1,0 +1,26 @@
+{
+  "mode": "capacitance",
+  "subckt_name": "lossy_si_diffpair",
+  "dbu_um": 1.0,
+  "surface": "thin_sheet",
+  "max_edge_um": 2.0,
+  "frequency_hz": 2400000000.0,
+  "medium": {
+    "kind": "stratified",
+    "top_epsilon_r": 1.0,
+    "backside": "ground",
+    "dielectrics": [
+      { "z_bottom_um": 0.0, "thickness_um": 4.0, "epsilon_r": 11.9, "resistivity_ohm_cm": 10.0 },
+      { "z_bottom_um": 4.0, "thickness_um": 1.0, "epsilon_r": 3.9 },
+      { "z_bottom_um": 5.0, "thickness_um": 0.6, "epsilon_r": 7.0 }
+    ]
+  },
+  "conductors": [
+    { "name": "M1", "z_bottom_um": 3.9, "thickness_um": 0.2 }
+  ],
+  "shapes": [
+    { "layer": "M1", "conductor": "diff_p", "outline": [[0, 0], [6, 0], [6, 2], [0, 2]], "holes": [] },
+    { "layer": "M1", "conductor": "diff_n", "outline": [[0, 4], [6, 4], [6, 6], [0, 6]], "holes": [] },
+    { "layer": "M1", "conductor": "sub_tap", "outline": [[8, 1], [10, 1], [10, 5], [8, 5]], "holes": [] }
+  ]
+}
