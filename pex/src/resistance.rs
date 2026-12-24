@@ -25,7 +25,10 @@
 //! column the outline and slots bound disjoint bands of metal. Intersecting
 //! each band with a grid cell gives a convex control volume. Each volume
 //! has its potential at its area centroid. Separate pieces in the same
-//! grid cell remain separate unknowns.
+//! grid cell remain separate unknowns. The mesh keeps the grid cell of
+//! every piece of metal and the outline of every piece a boundary clips,
+//! so that a point of the conductor can be found in it, as
+//! [`pex::rc`](crate::rc) does to place the charge of a panel.
 //!
 //! An edge of any slope meets the grid lines of its column at heights that
 //! are not integers. The assembly keeps every height and clipped vertex as
@@ -147,6 +150,7 @@
 //! squares of its base mesh. `cargo test --test resistance -- --nocapture`
 //! runs these cases.
 
+use std::collections::HashMap;
 use std::fmt;
 
 const COORDINATE_LIMIT: i64 = 1 << 40;
@@ -550,6 +554,39 @@ impl Extraction {
         self.mesh.centres[unknown]
     }
 
+    /// The unknown cells of the mesh.
+    pub(crate) fn unknowns(&self) -> usize {
+        self.mesh.centres.len()
+    }
+
+    /// Every conductance of the mesh in siemens, each once. A `(a, b, g)`
+    /// joins the unknown cell `a` to the unknown cell `b`, or to the
+    /// terminal `b - unknowns` of the conductor.
+    pub(crate) fn links(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        let mesh = &self.mesh;
+        let terminals = mesh.centres.len();
+        mesh.nbr
+            .iter()
+            .enumerate()
+            .flat_map(move |(k, neighbours)| {
+                [EAST, NORTH].into_iter().filter_map(move |face| {
+                    let m = neighbours[face];
+                    (m != u32::MAX)
+                        .then(|| (k, m as usize, mesh.nbr_g[k][face] * mesh.sheet_conductance))
+                })
+            })
+            .chain(
+                mesh.contacts
+                    .iter()
+                    .map(move |c| (c.cell, terminals + c.terminal, c.g * mesh.sheet_conductance)),
+            )
+    }
+
+    /// Locates the points of the conductor in the cells of the mesh.
+    pub(crate) fn locator(&self) -> Locator<'_> {
+        Locator::new(&self.mesh)
+    }
+
     /// The potentials and currents under the given terminal voltages, by
     /// linearity of the problem: one more conjugate gradient solve with the
     /// terminal voltages as the excitation.
@@ -838,6 +875,258 @@ struct Mesh {
     diag: Vec<f64>,
     cells: usize,
     sheet_conductance: f64,
+    /// The refined grid, by axis: each base interval and its equal parts.
+    axes: [Vec<cut_cells::Interval>; 2],
+    /// Grid cell `[column, row]` of each unknown cell.
+    grid_cells: Vec<[u32; 2]>,
+    /// Outlines, counter-clockwise in coordinate units, of the unknown
+    /// cells that a band clips: those of unknown `k` are
+    /// `outlines[starts[k]..starts[k + 1]]`, empty for a cell that fills
+    /// its grid cell and is that rectangle.
+    outlines: Vec<[f64; 2]>,
+    starts: Vec<u32>,
+    /// The pieces of metal that lie inside a rectangle terminal.
+    ports: Vec<PortCell>,
+}
+
+/// A piece of metal inside a rectangle terminal: not an unknown. Its
+/// `outline` is empty when it fills its grid cell.
+#[derive(Debug, Clone)]
+struct PortCell {
+    terminal: usize,
+    cell: [u32; 2],
+    outline: Vec<[f64; 2]>,
+}
+
+/// A point is in the conductor while it lies within this fraction of the
+/// extent of the conductor from a cell.
+const LOCATE_TOLERANCE: f64 = 1e-9;
+
+/// A point within this fraction of the extent of a cell is on its outline
+/// as closely as the arithmetic can tell.
+const LOCATE_TIE: f64 = 1e-12;
+
+/// Where a point of the drawing lies in the mesh of an [`Extraction`].
+#[derive(Debug)]
+pub(crate) struct Locator<'a> {
+    mesh: &'a Mesh,
+    /// The pieces of metal of each grid cell, by unknown or by port.
+    buckets: HashMap<(u32, u32), Vec<Piece>>,
+    /// Refined grid lines before each base interval, by axis.
+    offsets: [Vec<usize>; 2],
+    /// Number of refined cells, by axis.
+    extent: [usize; 2],
+    tolerance: f64,
+    tie: f64,
+}
+
+/// One piece of metal of the mesh, for locating points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Piece {
+    Unknown(usize),
+    Port(usize),
+}
+
+/// The cell of an [`Extraction`] that holds a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Location {
+    /// The unknown cell.
+    Unknown(usize),
+    /// The rectangle terminal whose metal holds the point.
+    Terminal(usize),
+}
+
+impl<'a> Locator<'a> {
+    fn new(mesh: &'a Mesh) -> Self {
+        let mut buckets: HashMap<(u32, u32), Vec<Piece>> = HashMap::new();
+        for (k, &[column, row]) in mesh.grid_cells.iter().enumerate() {
+            buckets
+                .entry((column, row))
+                .or_default()
+                .push(Piece::Unknown(k));
+        }
+        for (p, port) in mesh.ports.iter().enumerate() {
+            buckets
+                .entry((port.cell[0], port.cell[1]))
+                .or_default()
+                .push(Piece::Port(p));
+        }
+        let offsets: [Vec<usize>; 2] = mesh.axes.each_ref().map(|axis| {
+            let mut offsets = Vec::with_capacity(axis.len() + 1);
+            offsets.push(0);
+            for interval in axis {
+                offsets.push(offsets.last().unwrap() + interval.parts);
+            }
+            offsets
+        });
+        let extent = offsets.each_ref().map(|offsets| *offsets.last().unwrap());
+        let span = mesh
+            .axes
+            .each_ref()
+            .map(|axis| (axis.last().unwrap().hi - axis[0].lo) as f64);
+        let extent_units = span[0].max(span[1]);
+        Self {
+            mesh,
+            buckets,
+            offsets,
+            extent,
+            tolerance: LOCATE_TOLERANCE * extent_units,
+            tie: LOCATE_TIE * extent_units,
+        }
+    }
+
+    /// The refined cell of the axis `d` that holds `x`.
+    fn cell(&self, d: usize, x: f64) -> usize {
+        let axis = &self.mesh.axes[d];
+        let base = axis.partition_point(|interval| (interval.hi as f64) <= x);
+        let base = base.min(axis.len() - 1);
+        let interval = &axis[base];
+        let span = (interval.hi - interval.lo) as f64;
+        let step = ((x - interval.lo as f64) / span * interval.parts as f64).floor();
+        let step = if step.is_nan() {
+            0
+        } else {
+            step.clamp(0.0, (interval.parts - 1) as f64) as usize
+        };
+        self.offsets[d][base] + step
+    }
+
+    /// The first and the last grid line of the refined cell `i` of axis
+    /// `d`, in coordinate units.
+    fn lines(&self, d: usize, i: usize) -> [f64; 2] {
+        let base = self.offsets[d].partition_point(|&offset| offset <= i) - 1;
+        let interval = &self.mesh.axes[d][base];
+        let (span, parts) = ((interval.hi - interval.lo) as f64, interval.parts as f64);
+        let line = |k: f64| interval.lo as f64 + span * k / parts;
+        let first = (i - self.offsets[d][base]) as f64;
+        [line(first), line(first + 1.0)]
+    }
+
+    /// The piece of metal `piece` as a point sees it.
+    fn outline(&self, piece: Piece) -> Outline<'_> {
+        let (cell, outline) = match piece {
+            Piece::Unknown(k) => (
+                self.mesh.grid_cells[k],
+                &self.mesh.outlines[self.mesh.starts[k] as usize..self.mesh.starts[k + 1] as usize],
+            ),
+            Piece::Port(p) => (
+                self.mesh.ports[p].cell,
+                self.mesh.ports[p].outline.as_slice(),
+            ),
+        };
+        if outline.is_empty() {
+            Outline::Whole {
+                x: self.lines(0, cell[0] as usize),
+                y: self.lines(1, cell[1] as usize),
+            }
+        } else {
+            Outline::Polygon(outline)
+        }
+    }
+
+    /// The unknown cell or rectangle terminal of the mesh whose metal holds
+    /// the point `(x, y)`, in coordinate units: `None` when the point lies
+    /// outside the conductor by more than [`LOCATE_TOLERANCE`] of its extent.
+    pub(crate) fn locate(&self, x: f64, y: f64) -> Option<Location> {
+        let point = [x, y];
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let [column, row] = [self.cell(0, x), self.cell(1, y)];
+        let mut best: Option<(f64, f64, usize, Piece)> = None;
+        for j in row.saturating_sub(1)..=(row + 1).min(self.extent[1] - 1) {
+            for i in column.saturating_sub(1)..=(column + 1).min(self.extent[0] - 1) {
+                let pieces = self
+                    .buckets
+                    .get(&(i as u32, j as u32))
+                    .map_or(&[][..], |pieces| pieces);
+                for (order, &piece) in pieces.iter().enumerate() {
+                    let (distance, centre) = self.outline(piece).distance(point);
+                    if distance > self.tolerance {
+                        continue;
+                    }
+                    // A point on a shared face is as far from either cell as
+                    // the arithmetic can tell: the nearest centre, then the
+                    // first piece of the mesh, decides.
+                    let tie = if distance <= self.tie { 0.0 } else { distance };
+                    let to_centre = (centre[0] - x).hypot(centre[1] - y);
+                    let candidate = (tie, to_centre, order, piece);
+                    if best.is_none_or(|best| candidate < best) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, _, piece)| match piece {
+            Piece::Unknown(k) => Location::Unknown(k),
+            Piece::Port(p) => Location::Terminal(self.mesh.ports[p].terminal),
+        })
+    }
+}
+
+/// The outline of a piece of metal: the vertices kept of a clipped cell,
+/// or the whole of the grid cell of one that a band fills.
+#[derive(Debug, Clone, Copy)]
+enum Outline<'a> {
+    Polygon(&'a [[f64; 2]]),
+    Whole { x: [f64; 2], y: [f64; 2] },
+}
+
+impl Outline<'_> {
+    /// How far `point` lies from the piece, zero within it, and the centre
+    /// of the smallest box about the piece.
+    fn distance(self, point: [f64; 2]) -> (f64, [f64; 2]) {
+        match self {
+            Self::Whole { x, y } => {
+                let dx = (x[0] - point[0]).max(point[0] - x[1]);
+                let dy = (y[0] - point[1]).max(point[1] - y[1]);
+                (
+                    dx.max(0.0).hypot(dy.max(0.0)),
+                    [(x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0],
+                )
+            }
+            Self::Polygon(outline) => {
+                let mut low = [f64::INFINITY; 2];
+                let mut high = [f64::NEG_INFINITY; 2];
+                for &vertex in outline {
+                    for d in 0..2 {
+                        low[d] = low[d].min(vertex[d]);
+                        high[d] = high[d].max(vertex[d]);
+                    }
+                }
+                (
+                    distance(point, outline),
+                    [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0],
+                )
+            }
+        }
+    }
+}
+
+/// The distance from `point` to the convex counter-clockwise `outline`.
+fn distance(point: [f64; 2], outline: &[[f64; 2]]) -> f64 {
+    let edges = outline.iter().zip(outline.iter().cycle().skip(1));
+    let outside = edges
+        .clone()
+        .any(|(&a, &b)| (b[0] - a[0]) * (point[1] - a[1]) < (b[1] - a[1]) * (point[0] - a[0]));
+    if !outside {
+        return 0.0;
+    }
+    edges
+        .map(|(&a, &b)| segment_distance(point, a, b))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The distance from `point` to the segment `ab`.
+fn segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0.0 {
+        (((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (point[0] - a[0] - t * dx).hypot(point[1] - a[1] - t * dy)
 }
 
 /// One undirected conductance in the assembled circuit.

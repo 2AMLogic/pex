@@ -1,0 +1,86 @@
+26Q3-1510-g6cb3f2b704
+[INFO ODB-0227] LEF file: tech.lef, created 1 layers, 1 library cells
+Net in
+ Pin capacitance: 1.000000
+ Wire capacitance: 2500.600098
+ Total capacitance: 2501.600098
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ in input port
+
+Load pins
+ U1/A input (BUF) 1.000000
+
+Net n1
+ Pin capacitance: 1.000000
+ Wire capacitance: 4.734568
+ Total capacitance: 5.734568
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U1/Z output (BUF)
+
+Load pins
+ U2/A input (BUF) 1.000000
+
+Net n2
+ Pin capacitance: 1.000000
+ Wire capacitance: 20.000000
+ Total capacitance: 21.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U2/Z output (BUF)
+
+Load pins
+ U3/A input (BUF) 1.000000
+
+Net w[0]
+ Pin capacitance: 1.000000
+ Wire capacitance: 3.625000
+ Total capacitance: 4.625000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U3/Z output (BUF)
+
+Load pins
+ U4/A input (BUF) 1.000000
+
+Net w[1]
+ Pin capacitance: 1.000000
+ Wire capacitance: 7.000000
+ Total capacitance: 8.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U4/Z output (BUF)
+
+Load pins
+ U5/A input (BUF) 1.000000
+
+Net out
+ Pin capacitance: 0.000000
+ Wire capacitance: 2.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U5/Z output (BUF)
+
+Load pins
+ out output port
+

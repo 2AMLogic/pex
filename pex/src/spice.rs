@@ -748,7 +748,7 @@ fn check_all(field: &'static str, values: &[f64]) -> Result<(), Error> {
 /// `value` in the shortest decimal that reads back as the same binary64
 /// number: plain notation from `1e-4` up to `1e16` in magnitude and
 /// scientific notation outside.
-fn number(value: f64) -> String {
+pub(crate) fn number(value: f64) -> String {
     let magnitude = value.abs();
     if magnitude != 0.0 && !(1e-4..1e16).contains(&magnitude) {
         format!("{value:e}")
