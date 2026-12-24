@@ -5,29 +5,40 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>2AM LOGIC // pex : Layout Parasitic RC Extraction Workbench</title>
   <meta name="description" content="Interactive WebAssembly workbench for pex: MIT-licensed Rust multilayer polygonal sheet-resistance and 3D surface-panel Maxwell capacitance / substrate admittance extractor.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230b0e13'/%3E%3Crect x='3' y='11' width='17' height='10' fill='none' stroke='%233ee0e8' stroke-width='2'/%3E%3Crect x='12' y='6' width='17' height='10' fill='none' stroke='%23ffa028' stroke-width='2'/%3E%3Crect x='14' y='12' width='4' height='4' fill='%23ffa028'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp">
   <link rel="stylesheet" href="./assets/styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand-group">
-        <div class="wordmark">
-          <span class="wordmark-2am">2AM LOGIC</span>
-          <span class="wordmark-sep">//</span>
-          <span class="wordmark-tool">pex</span>
-        </div>
-        <span class="brand-subtitle">MIT Rust Layout Parasitic RC Extractor &middot; Live Browser Solver</span>
+      <div class="brand-cluster">
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer">
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off">
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">pex</span>
+        <span class="instrument-tag">PARASITIC RC EXTRACTOR</span>
       </div>
+
+      <div class="mode-tabs" role="tablist" aria-label="Extraction solver mode">
+        <button type="button" class="mode-tab active" data-mode="resistance" role="tab" aria-selected="true">
+          [01] Multilayer Resistance
+        </button>
+        <button type="button" class="mode-tab" data-mode="capacitance" role="tab" aria-selected="false">
+          [02] 3D Maxwell Capacitance
+        </button>
+      </div>
+
       <div class="topbar-right">
         <div id="wasm-status" class="status-pill" data-state="loading">
           <span class="status-dot"></span>
-          <span id="wasm-status-text">INIT &middot; wasm32-wasip1</span>
+          <span id="wasm-status-text">WASM &middot; INIT</span>
         </div>
-        <nav class="nav-links" aria-label="External links">
-          <a href="https://2amlogic.com" target="_blank" rel="noopener">2amlogic.com</a>
-          <a href="https://github.com/2AMLogic/pex" target="_blank" rel="noopener">GitHub: 2AMLogic/pex</a>
-        </nav>
+        <a class="gh-link" href="https://github.com/2AMLogic/pex" target="_blank" rel="noreferrer">GitHub &#8599;</a>
       </div>
     </div>
   </header>
@@ -35,41 +46,43 @@
   <main class="page-shell">
     <section aria-label="Extraction workbench controls">
       <div class="control-strip">
-        <div class="mode-tabs" role="tablist" aria-label="Extraction solver mode">
-          <button type="button" class="mode-tab active" data-mode="resistance" role="tab" aria-selected="true">
-            [01] Multilayer Resistance
-          </button>
-          <button type="button" class="mode-tab" data-mode="capacitance" role="tab" aria-selected="false">
-            [02] 3D Maxwell Capacitance
-          </button>
-        </div>
-        <div class="preset-group">
+        <div class="preset-bar">
           <span class="preset-label">Presets:</span>
           <div id="preset-buttons" class="preset-group"></div>
         </div>
+        <div id="freq-chips" class="freq-chips" hidden>
+          <span class="freq-label">f_ext:</span>
+          <button type="button" class="chip-btn" data-freq="100000000">100 MHz</button>
+          <button type="button" class="chip-btn" data-freq="2400000000">2.4 GHz</button>
+          <button type="button" class="chip-btn" data-freq="15100000000">15.1 GHz (f_z)</button>
+          <button type="button" class="chip-btn" data-freq="60000000000">60 GHz</button>
+        </div>
       </div>
 
-      <div class="kpi-strip" id="kpi-strip">
-        <div class="kpi-card">
-          <div class="kpi-title" id="kpi-0-title">PRIMARY METRIC</div>
-          <div class="kpi-value accent-orange" id="kpi-0-val">--</div>
-          <div class="kpi-sub" id="kpi-0-sub">Awaiting WASM solve</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-title" id="kpi-1-title">DISCRETIZATION</div>
-          <div class="kpi-value" id="kpi-1-val">--</div>
-          <div class="kpi-sub" id="kpi-1-sub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-title" id="kpi-2-title">SOLVER REGIME</div>
-          <div class="kpi-value" id="kpi-2-val">--</div>
-          <div class="kpi-sub" id="kpi-2-sub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-title" id="kpi-3-title">INVARIANT VERIFIER</div>
-          <div class="kpi-value accent-cyan" id="kpi-3-val">--</div>
-          <div class="kpi-sub" id="kpi-3-sub">--</div>
-        </div>
+      <div class="readout-strip" id="kpi-strip" role="status" aria-live="polite">
+        <span class="ro-item">
+          <span class="ro-k" id="kpi-0-title">R_EFF</span>
+          <strong class="ro-v accent-orange" id="kpi-0-val">--</strong>
+          <span class="ro-sub" id="kpi-0-sub"></span>
+        </span>
+        <span class="ro-sep">&middot;</span>
+        <span class="ro-item">
+          <span class="ro-k" id="kpi-1-title">MESH</span>
+          <strong class="ro-v" id="kpi-1-val">--</strong>
+          <span class="ro-sub" id="kpi-1-sub"></span>
+        </span>
+        <span class="ro-sep">&middot;</span>
+        <span class="ro-item">
+          <span class="ro-k" id="kpi-2-title">SOLVER</span>
+          <strong class="ro-v" id="kpi-2-val">--</strong>
+          <span class="ro-sub" id="kpi-2-sub"></span>
+        </span>
+        <span class="ro-sep">&middot;</span>
+        <span class="ro-item">
+          <span class="ro-k" id="kpi-3-title">VERIFY</span>
+          <strong class="ro-v accent-cyan" id="kpi-3-val">--</strong>
+          <span class="ro-sub" id="kpi-3-sub"></span>
+        </span>
       </div>
     </section>
 
@@ -85,13 +98,6 @@
           </div>
           <div class="preset-caption">
             <span id="preset-description">Loading preset geometry...</span>
-            <div id="freq-chips" class="freq-chips" hidden>
-              <span class="mono" style="font-size:10.5px;color:#8d97a5;">f_ext:</span>
-              <button type="button" class="chip-btn" data-freq="100000000">100 MHz</button>
-              <button type="button" class="chip-btn" data-freq="2400000000">2.4 GHz</button>
-              <button type="button" class="chip-btn" data-freq="15100000000">15.1 GHz (f_z)</button>
-              <button type="button" class="chip-btn" data-freq="60000000000">60 GHz</button>
-            </div>
           </div>
         </div>
 
@@ -101,13 +107,7 @@
             <div class="sub-tabs" id="matrix-tabs"></div>
           </div>
           <div class="matrix-body">
-            <div class="matrix-layout">
-              <div id="matrix-table-wrap"></div>
-              <div class="heatmap-box" id="heatmap-wrap">
-                <div class="heatmap-label" id="heatmap-title">COUPLING MAP</div>
-                <svg id="heatmap-svg" width="116" height="116" viewBox="0 0 116 116" aria-label="Matrix coupling heatmap"></svg>
-              </div>
-            </div>
+            <div id="matrix-table-wrap"></div>
           </div>
           <div class="invariant-bar">
             <span id="invariant-badge" class="inv-badge">VERIFYING</span>
@@ -119,7 +119,7 @@
       <div class="col-stack">
         <div class="panel-card">
           <div class="panel-header">
-            <span class="panel-title">EXTRACTION DECK (JSON STDIN)</span>
+            <span class="panel-title">EXTRACTION DECK (JSON)</span>
             <div class="action-group">
               <button type="button" id="btn-reset" class="btn-secondary">Reset Preset</button>
               <button type="button" id="btn-solve" class="btn-solve">Solve in WASM (&#8984;&#9166;)</button>
@@ -128,7 +128,7 @@
           <div id="error-banner" class="error-banner" hidden></div>
           <textarea id="deck-editor" spellcheck="false" aria-label="Editable JSON extraction request"></textarea>
           <div class="editor-hint" id="editor-hint">
-            Edit polygon vertices, slot holes, sheet_resistance, or via cuts and press Cmd+Enter (Ctrl+Enter) to re-solve in wasm32-wasip1.
+            Edit polygon vertices, slot holes, sheet_resistance, or via cuts and press Cmd+Enter (Ctrl+Enter) to re-solve.
           </div>
         </div>
 
@@ -139,7 +139,7 @@
               <button type="button" class="sub-tab" data-out="report">JSON Diagnostics</button>
             </div>
             <div class="action-group">
-              <button type="button" id="btn-copy" class="btn-secondary">Copy Deck</button>
+              <button type="button" id="btn-copy" class="btn-secondary">Copy Output</button>
             </div>
           </div>
           <pre id="code-output" class="code-output">* Initializing pex_wasm.wasm...</pre>
@@ -147,54 +147,12 @@
       </div>
     </section>
 
-    <section class="arch-section" aria-label="Architecture and implementation scope">
-      <h2 class="section-heading">What runs on main today</h2>
-      <p class="section-lead">
-        Every solve above executes the unmodified <code class="mono">pex</code> Rust crate compiled to <code class="mono">wasm32-wasip1</code> inside a browser Web Worker. No server RPC is involved. Below is the exact scope implemented on <code class="mono">main</code> today and what remains planned.
-      </p>
-      <div class="arch-grid">
-        <article class="arch-card">
-          <span class="module-tag">pex::resistance</span>
-          <h3>Polygonal &amp; Multilayer Sheet Conductance</h3>
-          <p>
-            Cell-centred finite-volume discretization over integer polygons with holes, slots, and edges of any slope using 128-bit exact rational clipping. Jacobi-preconditioned conjugate gradient eliminates interior cells into a passive Schur-complement conductance matrix <code class="mono">G</code> and pairwise effective resistances <code class="mono">R_eff</code>. <code class="mono">extract_multilayer</code> stitches conductor layers through explicit resistive <code class="mono">ViaCut</code> footprints.
-          </p>
-        </article>
-        <article class="arch-card">
-          <span class="module-tag">pex::capacitance</span>
-          <h3>3D Surface-Panel Maxwell Capacitance</h3>
-          <p>
-            Slab-decomposed convex triangles and quadrilaterals under <code class="mono">ThinSheet</code> midplane or <code class="mono">FiniteThickness</code> top, bottom, and vertical sidewall conventions. Closed-form Wilton potential integrals and adaptive six-node Gauss-Legendre parallel-panel contour integrals assemble symmetric positive-definite Galerkin systems in uniform media and Chew planar dielectric stacks.
-          </p>
-        </article>
-        <article class="arch-card">
-          <span class="module-tag">pex::capacitance::admittance</span>
-          <h3>Lossy Silicon Substrate Admittance</h3>
-          <p>
-            Conductive dielectric slabs (<code class="mono">resistivity_ohm_cm</code> or <code class="mono">conductivity_s_per_m</code>) evaluate the quasi-static complex permittivity <code class="mono">eps(w) = eps - j*sigma/w</code> across the planar stackup. Complex symmetric <code class="mono">L D L^T</code> factorization with iterative refinement extracts the narrowband admittance <code class="mono">Y(w) = G(w) + j*w*C_eff(w)</code> across silicon dielectric relaxation.
-          </p>
-        </article>
-        <article class="arch-card">
-          <span class="module-tag">pex::spice &middot; pex::verify &middot; pex::reduce</span>
-          <h3>Invariants, SPICE2 Subcircuits &amp; Roadmap</h3>
-          <p>
-            <code class="mono">pex::verify</code> certifies reciprocity, non-negative branches, charge conservation, and Gershgorin passivity. <code class="mono">pex::spice</code> emits deterministic SPICE2 <code class="mono">.subckt</code> cards and RFC 8259 JSON reports, refusing matrices with non-passive branches. <code class="mono">pex::reduce</code> implements TICER node elimination. Planned next: GDS/OASIS ingestion, windowed fill/shield coupling, and IEEE 1481 SPEF output.
-          </p>
-        </article>
-      </div>
-
-      <div class="repro-strip">
-        <span>Reproduce all closed-form Hall bend, Palmer plate, Hammerstad-Jensen microstrip, and silicon relaxation checks locally:</span>
-        <code class="repro-cmd">cargo test --workspace</code>
-      </div>
-    </section>
-
     <footer class="site-footer">
-      <span>Two AM Logic, Inc &middot; MIT License &middot; Clean-room Rust parasitic RC extraction</span>
+      <span><span class="mono">pex</span> &middot; MIT &middot; 2AM Logic</span>
       <span>
-        <a href="https://github.com/2AMLogic/pex" target="_blank" rel="noopener">github.com/2AMLogic/pex</a>
+        <a href="https://github.com/2AMLogic/pex" target="_blank" rel="noreferrer">GitHub</a>
         &middot;
-        <a href="https://2amlogic.com" target="_blank" rel="noopener">2amlogic.com</a>
+        <a href="https://2amlogic.com" target="_blank" rel="noreferrer">2amlogic.com</a>
       </span>
     </footer>
   </main>

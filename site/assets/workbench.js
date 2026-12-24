@@ -3,6 +3,7 @@
 
 (function () {
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const MONO_FONT = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
   const PRESETS = {
     resistance: [
@@ -366,9 +367,6 @@
     matrixPanelTitle: document.getElementById("matrix-panel-title"),
     matrixTabs: document.getElementById("matrix-tabs"),
     matrixTableWrap: document.getElementById("matrix-table-wrap"),
-    heatmapWrap: document.getElementById("heatmap-wrap"),
-    heatmapTitle: document.getElementById("heatmap-title"),
-    heatmapSvg: document.getElementById("heatmap-svg"),
     invariantBadge: document.getElementById("invariant-badge"),
     invariantMetrics: document.getElementById("invariant-metrics"),
     editor: document.getElementById("deck-editor"),
@@ -453,7 +451,7 @@
 
     if (mode === "resistance") {
       els.editorHint.textContent =
-        "Edit polygon vertices, slot holes, sheet_resistance, or via cuts and press Cmd+Enter (Ctrl+Enter) to re-solve in wasm32-wasip1.";
+        "Edit polygon vertices, slot holes, sheet_resistance, or via cuts and press Cmd+Enter (Ctrl+Enter) to re-solve.";
     } else {
       els.editorHint.textContent =
         "Edit max_edge_um, dielectric epsilon_r / resistivity_ohm_cm, frequency_hz, or conductor outlines and press Cmd+Enter (Ctrl+Enter).";
@@ -470,7 +468,7 @@
       parsed = JSON.parse(els.editor.value);
     } catch (err) {
       showError("JSON syntax error: " + (err && err.message ? err.message : String(err)));
-      setStatus("error", "JSON ERROR · wasm32-wasip1");
+      setStatus("error", "WASM · JSON ERROR");
       return;
     }
 
@@ -480,7 +478,7 @@
 
     const id = ++state.reqSeq;
     state.activeSolveId = id;
-    setStatus("loading", "SOLVING · wasm32-wasip1");
+    setStatus("loading", "WASM · SOLVING");
     worker.postMessage({
       id,
       type: "solve",
@@ -493,7 +491,7 @@
     const msg = ev.data || {};
     if (msg.type === "ready") {
       if (!state.lastResponse && state.activeSolveId === 0) {
-        setStatus("ready", "READY · wasm32-wasip1");
+        setStatus("ready", "WASM · READY");
       }
       return;
     }
@@ -502,21 +500,21 @@
     }
     if (msg.type === "error") {
       showError(msg.error || "Unknown WASM solver error");
-      setStatus("error", "SOLVE FAULT · wasm32-wasip1");
+      setStatus("error", "WASM · SOLVE FAULT");
       return;
     }
     if (msg.type === "result") {
       state.lastResponse = msg.response;
       state.lastWallMs = msg.wallMs;
       showError(null);
-      setStatus("ready", `READY · ${msg.wallMs.toFixed(1)} ms · wasm32-wasip1`);
+      setStatus("ready", `WASM · READY (${msg.wallMs.toFixed(1)} ms)`);
       renderResponse(msg.response, msg.wallMs);
     }
   };
 
   worker.onerror = (err) => {
     showError("Worker runtime error: " + (err && err.message ? err.message : "failed to load worker"));
-    setStatus("error", "WORKER FAULT · wasm32-wasip1");
+    setStatus("error", "WASM · WORKER FAULT");
   };
 
   function fmtNum(val, digits) {
@@ -574,84 +572,84 @@
     const t = resp.terminals;
     const reff = resp.effective_resistance_ohm;
     let rPrimary = "--";
-    let rPairLabel = `${t.length} terminals`;
+    let rPairLabel = `${t.length}p`;
     if (t.length >= 2) {
       let idxB = 1;
       const driveOutIdx = t.indexOf("drive_out");
       if (driveOutIdx > 0) idxB = driveOutIdx;
       rPrimary = `${fmtNum(reff[0][idxB], 5)} Ohm`;
-      rPairLabel = `R_eff(${t[0]}, ${t[idxB]})`;
+      rPairLabel = `(${t[0]}..${t[idxB]}, ${resp.branches.length} br)`;
     }
-    els.kpis[0].title.textContent = "EFFECTIVE RESISTANCE";
+    els.kpis[0].title.textContent = "R_EFF";
     els.kpis[0].val.textContent = rPrimary;
-    els.kpis[0].sub.textContent = `${rPairLabel} · ${resp.branches.length} SPICE branches`;
+    els.kpis[0].sub.textContent = rPairLabel;
 
-    els.kpis[1].title.textContent = "FINITE-VOLUME MESH";
+    els.kpis[1].title.textContent = "FV MESH";
     els.kpis[1].val.textContent = `${resp.diagnostics.cells.toLocaleString()} cells`;
-    els.kpis[1].sub.textContent = `${resp.diagnostics.unknowns.toLocaleString()} interior unknowns · dbu ${resp.dbu_um} um`;
+    els.kpis[1].sub.textContent = `(${resp.diagnostics.unknowns.toLocaleString()} unk, dbu ${resp.dbu_um} um)`;
 
     const maxIter = resp.diagnostics.iterations.reduce((a, b) => Math.max(a, b), 0);
     const maxRes = resp.diagnostics.residuals.reduce((a, b) => Math.max(a, b), 0);
-    els.kpis[2].title.textContent = "JACOBI PCG SOLVER";
-    els.kpis[2].val.textContent = `${maxIter} max iters · ${wallMs.toFixed(1)} ms`;
-    els.kpis[2].sub.textContent = `max rel residual ${ maxRes === 0 ? "0" : maxRes.toExponential(2) }`;
+    els.kpis[2].title.textContent = "PCG";
+    els.kpis[2].val.textContent = `${maxIter} iters · ${wallMs.toFixed(1)} ms`;
+    els.kpis[2].sub.textContent = `(res ${maxRes === 0 ? "0" : maxRes.toExponential(1)})`;
 
-    els.kpis[3].title.textContent = "LAPLACIAN INVARIANTS";
+    els.kpis[3].title.textContent = "VERIFY";
     els.kpis[3].val.textContent = resp.invariants.conductance_laplacian_ok
-      ? "PASS · Gershgorin PSD"
-      : "CHECK FAILED";
+      ? "PASS · PSD"
+      : "FAILED";
     els.kpis[3].val.className =
-      "kpi-value " + (resp.invariants.conductance_laplacian_ok ? "accent-cyan" : "");
-    els.kpis[3].sub.textContent = `row sum <= ${resp.invariants.max_row_sum_abs_s.toExponential(1)} S`;
+      "ro-v" + (resp.invariants.conductance_laplacian_ok ? " accent-cyan" : "");
+    els.kpis[3].sub.textContent = `(row <= ${resp.invariants.max_row_sum_abs_s.toExponential(1)} S)`;
   }
 
   function renderCapacitanceKpis(resp, wallMs) {
     const c = resp.capacitance_ff;
     const names = resp.conductors;
-    els.kpis[0].title.textContent = "MAXWELL CAPACITANCE";
+    els.kpis[0].title.textContent = "MAXWELL C";
     if (names.length >= 2 && resp.coupling_pairs.length > 0) {
       const topPair = resp.coupling_pairs
         .slice()
         .sort((a, b) => b.mutual_capacitance_ff - a.mutual_capacitance_ff)[0];
-      els.kpis[0].val.textContent = `C_m = ${fmtNum(topPair.mutual_capacitance_ff, 4)} fF`;
-      els.kpis[0].sub.textContent = `${topPair.conductor_a} <-> ${topPair.conductor_b} (${(
+      els.kpis[0].val.textContent = `C_m ${fmtNum(topPair.mutual_capacitance_ff, 4)} fF`;
+      els.kpis[0].sub.textContent = `(${topPair.conductor_a}<->${topPair.conductor_b}, ${(
         topPair.coupling_ratio_a * 100
-      ).toFixed(1)}% of C_self)`;
+      ).toFixed(1)}%)`;
     } else {
-      els.kpis[0].val.textContent = `C_11 = ${fmtNum(c[0][0], 4)} fF`;
-      els.kpis[0].sub.textContent = `${names[0]} self capacitance`;
+      els.kpis[0].val.textContent = `C_11 ${fmtNum(c[0][0], 4)} fF`;
+      els.kpis[0].sub.textContent = `(${names[0]})`;
     }
 
     const pb = resp.panel_breakdown;
-    els.kpis[1].title.textContent = "3D SURFACE PANELS";
-    els.kpis[1].val.textContent = `${resp.panel_count} panels (${resp.surface})`;
+    els.kpis[1].title.textContent = "PANELS";
+    els.kpis[1].val.textContent = `${resp.panel_count} (${resp.surface})`;
     els.kpis[1].sub.textContent =
       resp.surface === "finite_thickness"
-        ? `top ${pb.top} · bot ${pb.bottom} · wall ${pb.sidewall}`
-        : `midplane ${pb.midplane} sheets · ${wallMs.toFixed(1)} ms`;
+        ? `(t${pb.top}/b${pb.bottom}/w${pb.sidewall})`
+        : `(mid ${pb.midplane}, ${wallMs.toFixed(1)} ms)`;
 
-    els.kpis[2].title.textContent = "DIELECTRIC KERNEL";
+    els.kpis[2].title.textContent = "KERNEL";
     if (resp.solver_kind === "lossy_substrate_admittance") {
-      els.kpis[2].val.textContent = `Y = G + jwC @ ${fmtFreq(resp.frequency_hz)}`;
+      els.kpis[2].val.textContent = `Y=G+jwC @ ${fmtFreq(resp.frequency_hz)}`;
       const q0 = resp.shunt_to_ground[0] && resp.shunt_to_ground[0].quality_factor_q;
       els.kpis[2].sub.textContent = Number.isFinite(q0)
-        ? `Complex LDL^T · Port 0 Q = ${fmtNum(q0, 3)}`
-        : "Complex symmetric LDL^T kernel";
+        ? `(Q=${fmtNum(q0, 3)})`
+        : "(LDL^T)";
     } else if (resp.solver_kind === "stratified_maxwell") {
-      els.kpis[2].val.textContent = "Stratified Chew Green Fn";
-      els.kpis[2].sub.textContent = `${resp.geometry.dielectrics.length} planar slabs · backside ${resp.geometry.backside}`;
+      els.kpis[2].val.textContent = "Stratified Chew";
+      els.kpis[2].sub.textContent = `(${resp.geometry.dielectrics.length} slabs, ${resp.geometry.backside})`;
     } else {
-      els.kpis[2].val.textContent = "Homogeneous Wilton BEM";
-      els.kpis[2].sub.textContent = `Backside ${resp.geometry.backside} · ${wallMs.toFixed(1)} ms`;
+      els.kpis[2].val.textContent = "Wilton BEM";
+      els.kpis[2].sub.textContent = `(${resp.geometry.backside}, ${wallMs.toFixed(1)} ms)`;
     }
 
-    els.kpis[3].title.textContent = "MAXWELL INVARIANTS";
+    els.kpis[3].title.textContent = "VERIFY";
     els.kpis[3].val.textContent = resp.invariants.maxwell_verified
-      ? "PASS · Reciprocal & Passive"
+      ? "PASS · Passive"
       : "UNDER-RESOLVED";
     els.kpis[3].val.className =
-      "kpi-value " + (resp.invariants.maxwell_verified ? "accent-cyan" : "");
-    els.kpis[3].sub.textContent = `|C_ij - C_ji| <= ${resp.invariants.reciprocity_max_delta_ff.toExponential(1)} fF`;
+      "ro-v" + (resp.invariants.maxwell_verified ? " accent-cyan" : "");
+    els.kpis[3].sub.textContent = `(|dC| <= ${resp.invariants.reciprocity_max_delta_ff.toExponential(1)} fF)`;
   }
 
   function svgEl(tag, attrs, text) {
@@ -733,7 +731,7 @@
     svg.appendChild(svgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#0b0e13" }));
 
     // Background layout grid
-    const gridG = svgEl("g", { stroke: "#151c26", "stroke-width": 1 });
+    const gridG = svgEl("g", { stroke: "#161b24", "stroke-width": 1 });
     const stepUnits = niceStep(Math.max(spanX, spanY));
     const gx0 = Math.floor((minX - stepUnits) / stepUnits) * stepUnits;
     const gx1 = Math.ceil((maxX + stepUnits) / stepUnits) * stepUnits;
@@ -857,7 +855,7 @@
             x: (tagX + 5).toFixed(1),
             y: (tagY + 11.2).toFixed(1),
             fill: "#ffa028",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.8,
             "font-weight": 700
           },
@@ -932,7 +930,7 @@
             y: (viaBoxY + 11.2).toFixed(1),
             fill: "#ffa028",
             "text-anchor": "middle",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.6,
             "font-weight": 700
           },
@@ -960,7 +958,7 @@
               y1: y1.toFixed(1),
               x2: x2.toFixed(1),
               y2: y2.toFixed(1),
-              stroke: "#ffffff",
+              stroke: "#c6cdd6",
               "stroke-width": 4.2
             })
           );
@@ -987,8 +985,8 @@
               y: Math.min(y1, y2).toFixed(1),
               width: Math.max(4, Math.abs(x2 - x1)).toFixed(1),
               height: Math.max(4, Math.abs(y2 - y1)).toFixed(1),
-              fill: "rgba(255, 255, 255, 0.22)",
-              stroke: "#ffffff",
+              fill: "rgba(198, 205, 214, 0.22)",
+              stroke: "#c6cdd6",
               "stroke-width": 1.6
             })
           );
@@ -1029,7 +1027,7 @@
               y: (by + 11.5).toFixed(1),
               fill: "#c6cdd6",
               "text-anchor": "middle",
-              "font-family": "JetBrains Mono, monospace",
+              "font-family": MONO_FONT,
               "font-size": 10,
               "font-weight": 600
             },
@@ -1073,7 +1071,7 @@
             x: legX + 17,
             y: 20,
             fill: "#c6cdd6",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 10
           },
           txt
@@ -1107,7 +1105,7 @@
             y: by - 5,
             fill: "#8d97a5",
             "text-anchor": "middle",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.5
           },
           `${barUm} um`
@@ -1151,7 +1149,7 @@
     const ty = (y) => cy - (y - midY) * scale;
 
     // Grid in left pane
-    const gridG = svgEl("g", { stroke: "#151c26", "stroke-width": 1 });
+    const gridG = svgEl("g", { stroke: "#161b24", "stroke-width": 1 });
     const stepUm = niceStep(Math.max(spanX, spanY));
     for (
       let gx = Math.floor((minX - stepUm) / stepUm) * stepUm;
@@ -1182,7 +1180,7 @@
           x: 12,
           y: 19,
           fill: "#8d97a5",
-          "font-family": "JetBrains Mono, monospace",
+          "font-family": MONO_FONT,
           "font-size": 10,
           "font-weight": 700
         },
@@ -1321,7 +1319,7 @@
             y: (by + 11.5).toFixed(1),
             fill: "#c6cdd6",
             "text-anchor": "middle",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.8,
             "font-weight": 600
           },
@@ -1341,7 +1339,7 @@
           x: sx0,
           y: 19,
           fill: "#8d97a5",
-          "font-family": "JetBrains Mono, monospace",
+          "font-family": MONO_FONT,
           "font-size": 10,
           "font-weight": 700
         },
@@ -1363,7 +1361,7 @@
           y: zTopY,
           width: sw - 42,
           height: zBotY - zTopY,
-          fill: "#121822",
+          fill: "#10141b",
           stroke: "#232a36"
         })
       );
@@ -1374,7 +1372,7 @@
             x: sx0 + 44,
             y: zTopY + 18,
             fill: "#8d97a5",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.5
           },
           "Homogeneous dielectric"
@@ -1406,7 +1404,7 @@
                 x: sx0 + 42,
                 y: (0.5 * (y1 + y2) + 3).toFixed(1),
                 fill: lossy ? "#ffa028" : "#8d97a5",
-                "font-family": "JetBrains Mono, monospace",
+                "font-family": MONO_FONT,
                 "font-size": 9.2
               },
               label
@@ -1421,7 +1419,7 @@
               y: (y1 + 3).toFixed(1),
               fill: "#8d97a5",
               "text-anchor": "end",
-              "font-family": "JetBrains Mono, monospace",
+              "font-family": MONO_FONT,
               "font-size": 8.8
             },
             `${d.z_top_um.toFixed(1)}`
@@ -1450,7 +1448,7 @@
             x: sx0 + 38,
             y: (gy + 14).toFixed(1),
             fill: "#3ee0e8",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.2,
             "font-weight": 700
           },
@@ -1474,7 +1472,7 @@
           height: barH.toFixed(1),
           fill: pal.stroke,
           "fill-opacity": 0.85,
-          stroke: "#ffffff",
+          stroke: "#c6cdd6",
           "stroke-width": 0.8
         })
       );
@@ -1486,7 +1484,7 @@
             y: (yTop - 4).toFixed(1),
             fill: pal.stroke,
             "text-anchor": "middle",
-            "font-family": "JetBrains Mono, monospace",
+            "font-family": MONO_FONT,
             "font-size": 9.5,
             "font-weight": 700
           },
@@ -1558,76 +1556,6 @@
     return table;
   }
 
-  function renderHeatmap(labels, matrix, offDiagOnly) {
-    const svg = els.heatmapSvg;
-    svg.textContent = "";
-    const n = labels.length;
-    if (n === 0) return;
-    const S = 116;
-    const pad = 16;
-    const cell = (S - pad - 4) / n;
-
-    let maxAbs = 0;
-    for (let i = 0; i < n; i++) {
-      for (let j = 0; j < n; j++) {
-        if (offDiagOnly && i === j) continue;
-        maxAbs = Math.max(maxAbs, Math.abs(matrix[i][j]));
-      }
-    }
-    if (maxAbs <= 0) maxAbs = 1;
-
-    for (let i = 0; i < n; i++) {
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: pad + (i + 0.5) * cell,
-            y: 11,
-            fill: "#8d97a5",
-            "text-anchor": "middle",
-            "font-family": "JetBrains Mono, monospace",
-            "font-size": 8.5
-          },
-          String(i)
-        )
-      );
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: 11,
-            y: pad + (i + 0.5) * cell + 3,
-            fill: "#8d97a5",
-            "text-anchor": "end",
-            "font-family": "JetBrains Mono, monospace",
-            "font-size": 8.5
-          },
-          String(i)
-        )
-      );
-      for (let j = 0; j < n; j++) {
-        const v = Math.abs(matrix[i][j]);
-        const norm = offDiagOnly && i === j ? 0 : Math.min(1, v / maxAbs);
-        const rgb = i === j && !offDiagOnly ? "255, 160, 40" : "62, 224, 232";
-        const fill =
-          offDiagOnly && i === j
-            ? "#10141b"
-            : `rgba(${rgb}, ${(0.1 + 0.82 * norm).toFixed(2)})`;
-        svg.appendChild(
-          svgEl("rect", {
-            x: (pad + j * cell).toFixed(1),
-            y: (pad + i * cell).toFixed(1),
-            width: Math.max(2, cell - 1.5).toFixed(1),
-            height: Math.max(2, cell - 1.5).toFixed(1),
-            fill,
-            stroke: "#232a36",
-            "stroke-width": 0.8
-          })
-        );
-      }
-    }
-  }
-
   function renderResistanceMatrices(resp) {
     els.matrixPanelTitle.textContent = "EXTRACTED TERMINAL MATRICES";
     renderMatrixTabs([
@@ -1641,14 +1569,10 @@
       els.matrixTableWrap.appendChild(
         buildSquareTable(resp.terminals, resp.effective_resistance_ohm, "R_eff [Ohm]", 5)
       );
-      els.heatmapTitle.textContent = "R_EFF MAP";
-      renderHeatmap(resp.terminals, resp.effective_resistance_ohm, true);
     } else if (state.matrixView === "conductance") {
       els.matrixTableWrap.appendChild(
         buildSquareTable(resp.terminals, resp.conductance_s, "G [S]", 4)
       );
-      els.heatmapTitle.textContent = "|G_IJ| MAP";
-      renderHeatmap(resp.terminals, resp.conductance_s, true);
     } else {
       const table = document.createElement("table");
       table.className = "data-table";
@@ -1683,8 +1607,6 @@
       });
       table.appendChild(tbody);
       els.matrixTableWrap.appendChild(table);
-      els.heatmapTitle.textContent = "|G_IJ| MAP";
-      renderHeatmap(resp.terminals, resp.conductance_s, true);
     }
   }
 
@@ -1706,14 +1628,10 @@
       els.matrixTableWrap.appendChild(
         buildSquareTable(resp.conductors, resp.capacitance_ff, "C [fF]", 4)
       );
-      els.heatmapTitle.textContent = "C MATRIX";
-      renderHeatmap(resp.conductors, resp.capacitance_ff, false);
     } else if (state.matrixView === "conductance" && resp.conductance_us) {
       els.matrixTableWrap.appendChild(
         buildSquareTable(resp.conductors, resp.conductance_us, "G [uS]", 4)
       );
-      els.heatmapTitle.textContent = "G MATRIX";
-      renderHeatmap(resp.conductors, resp.conductance_us, false);
     } else {
       const table = document.createElement("table");
       table.className = "data-table";
@@ -1768,8 +1686,6 @@
       });
       table.appendChild(tbody);
       els.matrixTableWrap.appendChild(table);
-      els.heatmapTitle.textContent = "C MATRIX";
-      renderHeatmap(resp.conductors, resp.capacitance_ff, false);
     }
   }
 
@@ -1890,12 +1806,12 @@
       await navigator.clipboard.writeText(text);
       els.btnCopy.textContent = "COPIED";
       setTimeout(() => {
-        els.btnCopy.textContent = "Copy Deck";
+        els.btnCopy.textContent = "Copy Output";
       }, 1200);
     } catch (_) {
       els.btnCopy.textContent = "COPY FAILED";
       setTimeout(() => {
-        els.btnCopy.textContent = "Copy Deck";
+        els.btnCopy.textContent = "Copy Output";
       }, 1200);
     }
   });
