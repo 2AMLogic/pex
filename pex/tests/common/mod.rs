@@ -1,7 +1,9 @@
 //! The ngspice harness shared by the acceptance tests of the written
 //! subcircuits: `pex/tests/resistance.rs` of a resistor network and
 //! `pex/tests/capacitance.rs` of a shunt RC network. Each test crate that
-//! needs it declares `mod common;`.
+//! needs it declares `mod common;`. The OpenSTA harness of
+//! `pex/tests/spef.rs` is in [`openroad`](openroad.rs), declared by path
+//! by that crate alone.
 //!
 //! A deck is run by `ngspice -b` in a private directory under the system
 //! temporary directory, which is removed again whatever ngspice did, and
