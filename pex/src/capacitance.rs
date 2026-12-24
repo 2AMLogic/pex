@@ -61,6 +61,41 @@
 //! and area centroid, and its `conductor` indexes
 //! [`PanelMesh::conductors`].
 //!
+//! [`MeshControl::edge_grading`] then grades the cells towards the edges
+//! of the conductor, where its charge crowds, as the inverse square root
+//! of the distance (Jackson, section 2.11). Each level halves the
+//! outermost cells of the level before, so a cell `k` levels in is `2⁻ᵏ`
+//! of the even cell and the mesh of one level refines that of the level
+//! before it.
+//!
+//! *Which cells.* The rows of every column are graded towards the lower
+//! and the upper edge of its band, which are always edges of the outline
+//! or of a hole. Its columns are graded towards a side of the band that a
+//! vertical edge of a ring lies on, in whole or in part; a side the metal
+//! runs on across, a seam between two slabs, is left even. A wall is
+//! graded in height towards the rims of the two faces, and along its
+//! edge towards each end where the ring turns, a corner it shares with
+//! the wall there; a vertex the ring runs straight through is a seam,
+//! and nothing is graded towards it. An edge of any slope is graded: the
+//! rows of a slanted band narrow onto it, and its ends are corners of
+//! the wall.
+//!
+//! *Narrow slabs and bands.* Every slab, band and wall is graded from
+//! its own cells, so one narrower than `max_edge_um`, as a nearby hole
+//! vertex makes, is one cell halved like any other: after `k` levels its
+//! cells by the edge are `2⁻ᵏ` of its width, finer than
+//! `max_edge_um / 2ᵏ`.
+//!
+//! *One cell against two edges.* The first level cuts a single cell in
+//! the middle from both ends at once, and keeps that cut once: no panel
+//! of no width appears, and the next levels cut at a quarter, and so on.
+//!
+//! *Deep grading.* A halving that `f64` cannot tell from the cut before
+//! it adds none, so the panel count saturates, near 1 126 cells on an
+//! axis. A grading past what the panel limit or the arithmetic holds is
+//! an [`Error::MeshTooLarge`] or an [`Error::GeometryOverflow`], never a
+//! panel of no area.
+//!
 //! # Contacts
 //!
 //! A conductor's panels are its equipotential contact with the field: the
@@ -103,9 +138,9 @@
 //! predicates as `pex::resistance`, and rounds each panel vertex once.
 //! The exact area of a footprint is the sum of its panel areas up to that
 //! rounding; `pex/tests/capacitance.rs` checks it within 1e-9 of the
-//! analytic area at several refinements. A panel whose positive area
-//! vanishes in `f64` is an [`Error::GeometryOverflow`], never a rounded
-//! or zero-area panel.
+//! analytic area at several refinements and gradings, slanted edges and
+//! holes included. A panel whose positive area vanishes in `f64` is an
+//! [`Error::GeometryOverflow`], never a rounded or zero-area panel.
 //!
 //! # Field solve
 //!
@@ -322,13 +357,16 @@
 //! |------|----------|------|--------|
 //! | One panel | 3 by 2 µm sheet, open | 1 panel | `4π ε A²` over the closed form of its self term, to 1e-12 |
 //! | One panel over ground | the same, 0.001 to 300 µm over the plane | 1 panel | the closed form with the image term, to 2.7e-9 at 0.001 µm and 2.8e-8 at 4 µm |
-//! | Square plate | 2 µm thin sheet, open | 1, 2, 4, 8, 16 panels an edge | 0.33634, 0.33634, 0.34998, 0.35766, 0.36198 of `4π ε a`; reference 0.3667874 |
-//! | Cube | 0.3 µm, open | 1, 2, 4, 6 panels an edge | 0.64882, 0.64882, 0.65573, 0.65767 of `4π ε a`; reference 0.6606785 |
+//! | Square plate | 2 µm thin sheet, open | 1, 2, 4, 8, 16 panels an edge: 1 to 256 panels | 0.33634, 0.33634, 0.34998, 0.35766, 0.36198 of `4π ε a`, under the reference 0.3667874 by 8.30, 8.30, 4.58, 2.49 and 1.31% |
+//! | Square plate | the same | `mesh`, 8 even panels an edge, graded 1 to 4: 100, 144, 196, 256 panels | 0.36196, 0.36428, 0.36549, 0.36611 of `4π ε a`, under by 1.32, 0.68, 0.35 and 0.18% |
+//! | Cube | 0.3 µm, open | 1, 2, 4, 6 panels an edge: 6 to 216 panels | 0.64882, 0.64882, 0.65573, 0.65767 of `4π ε a`, under the reference 0.6606785 by 1.79, 1.79, 0.75 and 0.46% |
+//! | Cube | the same | `mesh`, 6 even panels an edge, graded 1 to 3: 384, 600, 864 panels | 0.65941, 0.66015, 0.66046 of `4π ε a`, under by 0.19, 0.08 and 0.03% |
 //! | Coupling over ground | two thin squares of 0.01 µm, 0.1 µm over the plane and 10 000 µm apart, `ε_r` 1 | 1 panel each | the coupling of two point charges over the plane, −2.6041e-35 F, to 7.6e-13 |
 //! | Coupling over ground | two thin 0.7 by 2.4 µm sheets 0.2 µm over the plane, 74.998, 74.999 and 75.001 µm apart, either side of the change of rule | 1 panel each | −2.93713e-23, −2.93701e-23 and −2.93677e-23 F, each within 1.7e-4 of the point charges |
-//! | Parallel plates | thin, 12 by 30 µm, 0.25 µm apart, `ε_r` 3.9, floating | even cells of 6, 3, 1.5 µm | 52.1397, 52.1761, 52.2303 fF |
-//! | Parallel plates | the same | 6 µm cells, those at the edges halved 0, 2, 4, 6 times: 20, 108, 260, 476 panels | 52.1397, 52.2303, 52.3979, 52.5744 fF; reference 52.9880 fF |
-//! | Coupled strips | thin, 500 µm wide, 250 µm apart, 500 µm over ground, `ε_r` 1 | cells one width long, two across, those at the edges halved 0 to 4 times | self 27.1769, 28.1483, 28.6486, 28.9105, 29.0437 pF/m, reference 29.1056; coupling 6.8506, 7.4826, 7.8077, 7.9764, 8.0616 pF/m, reference 8.1900 |
+//! | Parallel plates | thin, 12 by 30 µm, 0.25 µm apart, `ε_r` 3.9, floating | `mesh`, even cells of 6, 3, 1.5 µm: 20, 80, 320 panels | 52.1397, 52.1761, 52.2303 fF, under the reference 52.9880 fF by 1.60, 1.53 and 1.43% |
+//! | Parallel plates | the same | `mesh`, 6 µm cells graded 0, 2, 4, 6: 20, 108, 260, 476 panels | 52.1397, 52.2303, 52.3979, 52.5744 fF, under by 1.60, 1.43, 1.11 and 0.78% |
+//! | Coupled strips | thin, 500 µm wide, 250 µm apart, 500 µm over ground, `ε_r` 1 | `mesh`, cells of half a width graded 0 to 4: 64, 144, 240, 352, 480 panels on 8 widths and 128, 272, 432, 608, 800 on 16 | self 27.1766, 28.1478, 28.6478, 28.9097, 29.0429 pF/m, under the reference 29.1056 by 6.63, 3.29, 1.57, 0.67 and 0.22%; coupling 6.8509, 7.4832, 7.8085, 7.9773, 8.0625 pF/m, under 8.1900 by 16.35, 8.63, 4.66, 2.60 and 1.56% |
+//! | Coupled strips on a dielectric | thin, 500 µm wide, 250 µm apart, on 500 µm of `ε_r` 3.9 over ground | `mesh`, one cell a strip graded 0, 2, 4, 6: 2, 32, 128, 288 panels | self 170.71, 177.75, 182.17, 183.98 pF/m, under the reference 185.02 by 7.73, 3.93, 1.54 and 0.56%; coupling 25.52, 29.15, 31.48, 32.06 pF/m, under 32.473 by 21.41, 10.22, 3.06 and 1.27% |
 //!
 //! The references of the square plate and of the cube are F. H. Read,
 //! *Improved extrapolation technique in the boundary element method to
@@ -339,16 +377,23 @@
 //! model with its substrate set to `ε_r` 1, and the capacitances per
 //! length are the difference of two solves, 8 and 16 widths long, over
 //! the 8 widths between them, which removes the ends. The last mesh of
-//! each is inside the band of its reference: 0.78% under the plate
-//! reference, 0.21% under the self and 1.57% under the coupling of the
-//! strips.
+//! each graded row is inside the band of its reference: 0.78% under the
+//! plate reference, 0.22% under the self and 1.56% under the coupling of
+//! the strips, 0.56% and 1.27% under those of the strips on a dielectric;
+//! the bands are 1% wide, 3% on the coupling.
 //!
 //! The charge density of a thin sheet grows without bound towards its
 //! edge, as the inverse square root of the distance (Jackson, section
 //! 2.11), and even cells follow that slowly: 1.43% under the plate
-//! reference at 1.5 µm. The tests reach the bands with panels cut by
-//! hand on a grid graded towards the edges, which [`solve`] takes as it
-//! takes any [`PanelMesh`]; [`mesh`] itself cuts even cells alone.
+//! reference at 1.5 µm, outside its 1% band, and 1.31% under Read's
+//! value at 256 panels on the square. Graded cells follow it faster,
+//! panel for panel: the square of 256 graded panels is 0.18% under Read's
+//! value, the cube of 864 is 0.03% under it where 216 even panels are
+//! 0.46% under it, and `mesh` reaches the plate band at a grading of 6,
+//! with 476 panels, and both strip bands at a grading of 4, with 480 on
+//! the 8 widths. The tests also cut the graded plates and strips by hand,
+//! on the same grid, and the mesher's panels give the same capacitance
+//! within 1.2e-8 and 1e-3.
 //!
 //! The tests hold the matrices of these solves to reciprocity within
 //! 1e-12 of `√(C[i][i] C[j][j])`, to positive definiteness, and to no
@@ -417,7 +462,7 @@
 //!         Shape { layer: "M2".into(), conductor: "top".into(), outline: square(), holes: Vec::new() },
 //!     ],
 //! };
-//! let panels = mesh(&geometry, &MeshControl { max_edge_um: 5.0 }).unwrap();
+//! let panels = mesh(&geometry, &MeshControl { max_edge_um: 5.0, edge_grading: 0 }).unwrap();
 //! assert_eq!(panels.conductors, ["bottom", "top"]);
 //! // Each plate: a 2 by 2 top face, the same bottom face and two walls
 //! // per edge, so 16 panels. The plates face each other 0.3 µm apart.
@@ -425,6 +470,13 @@
 //! let bottom_plate = &panels.panels[0];
 //! assert_eq!(bottom_plate.surface, Surface::Top);
 //! assert!((bottom_plate.vertices[0][2] - 0.8e-6).abs() < 1e-15);
+//!
+//! // Grading halves the cells next to every edge once: a face of four
+//! // columns by four rows, the first 2.5 µm wide, and walls of four
+//! // panels in two rows.
+//! let graded = mesh(&geometry, &MeshControl { max_edge_um: 5.0, edge_grading: 1 }).unwrap();
+//! assert_eq!(graded.panels.len(), 2 * (16 + 16 + 32));
+//! assert!((graded.panels[0].vertices[2][0] - 2.5e-6).abs() < 1e-12);
 //!
 //! // The plates in a dielectric of 3.9 that fills all space.
 //! let medium = Medium { epsilon_r: 3.9, boundary: Boundary::Open };
@@ -527,12 +579,17 @@ pub struct MeshControl {
     /// wall panel along its edge and in height, in micrometres. Infinite
     /// leaves one panel per trapezoid of the outline.
     pub max_edge_um: f64,
+    /// Grading of the cells next to a conductor edge: the times each is
+    /// halved, the halved cell halved again at the next level. Zero cuts
+    /// even cells alone.
+    pub edge_grading: u32,
 }
 
 impl Default for MeshControl {
     fn default() -> Self {
         Self {
             max_edge_um: f64::INFINITY,
+            edge_grading: 0,
         }
     }
 }
@@ -795,6 +852,9 @@ struct Prepared {
     /// Each clockwise, so the metal lies left of every edge.
     holes: Vec<Vec<Segment>>,
     extent: Extent,
+    /// The vertical edges of every ring, by x coordinate, each from its
+    /// lower to its upper y.
+    vertical: HashMap<i64, Vec<[i64; 2]>>,
 }
 
 /// A trapezoid of metal across one slab: between a lower and an upper
@@ -804,6 +864,9 @@ struct Band {
     x1: i64,
     lower: [Fraction; 2],
     upper: [Fraction; 2],
+    /// Whether a vertical edge of a ring lies on the side at `x0`, and
+    /// on the side at `x1`, where the columns are graded towards it.
+    edges: [bool; 2],
 }
 
 impl Band {
@@ -815,35 +878,44 @@ impl Band {
         ])
     }
 
+    /// The positions, in cells, of the cuts across the slab.
+    fn columns(&self, cells: usize, grading: u32) -> Vec<f64> {
+        graded(cells, grading, self.edges[0], self.edges[1])
+    }
+
     /// Columns of no more than `edge` database units across the slab and
     /// the most rows any column is cut into.
-    fn cuts(&self, edge: f64) -> Result<(usize, usize), ()> {
+    fn cuts(&self, edge: f64, grading: u32) -> Result<(usize, usize), ()> {
         let [h0, h1] = self.heights()?;
         Ok((
-            parts((self.x1 - self.x0) as f64, edge),
-            parts(h0.max(h1), edge),
+            graded_parts(
+                parts((self.x1 - self.x0) as f64, edge),
+                grading,
+                self.edges[0],
+                self.edges[1],
+            ),
+            graded_parts(parts(h0.max(h1), edge), grading, true, true),
         ))
     }
 
     /// Panels of the band in database units, columns left to right and
     /// rows bottom to top.
-    fn panels(&self, edge: f64) -> Result<Vec<Vec<[f64; 2]>>, ()> {
+    fn panels(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, ()> {
         let [h0, h1] = self.heights()?;
         let (x0, x1) = (self.x0 as f64, self.x1 as f64);
         let (l0, l1) = (self.lower[0].to_f64(), self.lower[1].to_f64());
-        let columns = parts(x1 - x0, edge);
+        let cells = parts(x1 - x0, edge);
+        let columns = self.columns(cells, grading);
         let mut panels = Vec::new();
-        for column in 0..columns {
-            let (ta, tb) = (
-                column as f64 / columns as f64,
-                (column + 1) as f64 / columns as f64,
-            );
+        for column in columns.windows(2) {
+            let (ta, tb) = (column[0] / cells as f64, column[1] / cells as f64);
             let (xa, xb) = (x0 + (x1 - x0) * ta, x0 + (x1 - x0) * tb);
             let (la, lb) = (l0 + (l1 - l0) * ta, l0 + (l1 - l0) * tb);
             let (ha, hb) = (h0 + (h1 - h0) * ta, h0 + (h1 - h0) * tb);
-            let rows = parts(ha.max(hb), edge);
-            for row in 0..rows {
-                let (fa, fb) = (row as f64 / rows as f64, (row + 1) as f64 / rows as f64);
+            let height = parts(ha.max(hb), edge);
+            let rows = graded(height, grading, true, true);
+            for row in rows.windows(2) {
+                let (fa, fb) = (row[0] / height as f64, row[1] / height as f64);
                 panels.push(quad(
                     [xa, la + fa * ha],
                     [xb, lb + fa * hb],
@@ -866,8 +938,17 @@ impl Prepared {
         let (outline, holes) = validate_region(&shape.outline, &shape.holes)
             .map_err(|error| Error::of_region(index, error))?;
         let outline = orient(outline, false);
-        let holes = holes.into_iter().map(|hole| orient(hole, true)).collect();
+        let holes: Vec<Vec<Segment>> = holes.into_iter().map(|hole| orient(hole, true)).collect();
         let extent = Extent::of(&outline);
+        let mut vertical: HashMap<i64, Vec<[i64; 2]>> = HashMap::new();
+        for segment in outline.iter().chain(holes.iter().flatten()) {
+            if segment.a.x == segment.b.x {
+                vertical
+                    .entry(segment.a.x)
+                    .or_default()
+                    .push([segment.a.y.min(segment.b.y), segment.a.y.max(segment.b.y)]);
+            }
+        }
         Ok(Self {
             index,
             conductor,
@@ -876,6 +957,7 @@ impl Prepared {
             outline,
             holes,
             extent,
+            vertical,
         })
     }
 
@@ -939,17 +1021,36 @@ impl Prepared {
                 x1,
                 lower: pair[0],
                 upper: pair[1],
+                edges: [
+                    self.on_vertical_edge(x0, &pair[0][0], &pair[1][0]),
+                    self.on_vertical_edge(x1, &pair[0][1], &pair[1][1]),
+                ],
             })
             .collect()
     }
 
+    /// Whether a vertical edge of a ring lies along the side of a band
+    /// that runs from `lower` to `upper` at `x`, over a length of its
+    /// own: an edge of the conductor, in whole or in part, that the
+    /// columns next to it are graded towards. A side the metal continues
+    /// across has none, and is a seam.
+    fn on_vertical_edge(&self, x: i64, lower: &Fraction, upper: &Fraction) -> bool {
+        lower.cmp(*upper) == Ordering::Less
+            && self.vertical.get(&x).is_some_and(|spans| {
+                spans.iter().any(|&[low, high]| {
+                    i128::from(low) * upper.den < upper.num
+                        && i128::from(high) * lower.den > lower.num
+                })
+            })
+    }
+
     /// An upper bound on the panels of one face of the shape.
-    fn face_bound(&self, edge: f64) -> Result<usize, Error> {
+    fn face_bound(&self, edge: f64, grading: u32) -> Result<usize, Error> {
         let xs = self.slabs();
         let mut bound = 0usize;
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                let (columns, rows) = band.cuts(edge).map_err(|()| self.overflow())?;
+                let (columns, rows) = band.cuts(edge, grading).map_err(|()| self.overflow())?;
                 bound = bound.saturating_add(columns.saturating_mul(rows));
             }
         }
@@ -958,11 +1059,18 @@ impl Prepared {
 
     /// The number of wall panels of the shape, for edges no longer than
     /// `edge_dbu` database units and no taller than `edge_um` micrometres.
-    fn wall_count(&self, edge_dbu: f64, edge_um: f64) -> usize {
+    fn wall_count(&self, edge_dbu: f64, edge_um: f64, grading: u32) -> usize {
+        let up = graded_parts(parts(self.thickness_um, edge_um), grading, true, true);
         self.rings()
-            .flatten()
-            .map(|s| {
-                parts(length_dbu(s), edge_dbu).saturating_mul(parts(self.thickness_um, edge_um))
+            .flat_map(corners)
+            .map(|(segment, turns)| {
+                let along = graded_parts(
+                    parts(length_dbu(&segment), edge_dbu),
+                    grading,
+                    turns[0],
+                    turns[1],
+                );
+                along.saturating_mul(up)
             })
             .fold(0, usize::saturating_add)
     }
@@ -970,16 +1078,39 @@ impl Prepared {
     /// Footprint panels in database units: convex counter-clockwise
     /// triangles and quadrilaterals, slabs left to right, bands bottom to
     /// top, columns left to right, rows bottom to top.
-    fn footprint(&self, edge: f64) -> Result<Vec<Vec<[f64; 2]>>, Error> {
+    fn footprint(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, Error> {
         let xs = self.slabs();
         let mut panels = Vec::new();
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                panels.extend(band.panels(edge).map_err(|()| self.overflow())?);
+                panels.extend(band.panels(edge, grading).map_err(|()| self.overflow())?);
             }
         }
         Ok(panels)
     }
+}
+
+/// The segments of `ring`, each with whether the ring turns at its start
+/// and at its end: a corner of the conductor, where two walls meet, as
+/// against a vertex the ring runs straight through, a seam between two
+/// walls that no grading is spent on.
+fn corners(ring: &[Segment]) -> impl Iterator<Item = (Segment, [bool; 2])> + '_ {
+    let turns = |from: usize, to: usize| {
+        let (p, q) = (ring[from], ring[to]);
+        let (dx, dy) = (i128::from(p.b.x - p.a.x), i128::from(p.b.y - p.a.y));
+        let (ex, ey) = (i128::from(q.b.x - q.a.x), i128::from(q.b.y - q.a.y));
+        !(dx * ey == dy * ex && dx * ex + dy * ey > 0)
+    };
+    let last = ring.len() - 1;
+    (0..ring.len()).map(move |i| {
+        (
+            ring[i],
+            [
+                turns(if i == 0 { last } else { i - 1 }, i),
+                turns(i, if i == last { 0 } else { i + 1 }),
+            ],
+        )
+    })
 }
 
 /// Twice the signed area of `ring`, exactly.
@@ -1032,6 +1163,70 @@ fn parts(span: f64, edge: f64) -> usize {
         return usize::MAX;
     }
     (ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize
+}
+
+/// The cuts that grade `cells` equal cells `levels` times, in cells from
+/// the start of the span: `2⁻ʲ` when `low` grades the first cell towards
+/// the edge at the start, `cells − 2⁻ʲ` when `high` grades the last cell
+/// towards the edge at the end, for `j` from 1 to `levels`, ascending and
+/// distinct. Level `j` halves the outermost cell of the level before it
+/// on its side. A halving the cut of which `f64` cannot tell from the one
+/// before ends the grading of its side, so the count saturates; a span
+/// of one cell graded from both ends is cut in the middle once.
+fn grade_offsets(cells: usize, levels: u32, low: bool, high: bool) -> Vec<f64> {
+    let cells = cells as f64;
+    let (mut below, mut above) = (Vec::new(), Vec::new());
+    let (mut last_below, mut last_above) = (None, None);
+    let mut near = 0.5f64;
+    for _ in 0..levels {
+        let mut fresh = false;
+        if low {
+            let at = near / cells;
+            if at > 0.0 && last_below != Some(at) {
+                below.push(near);
+                last_below = Some(at);
+                fresh = true;
+            }
+        }
+        if high {
+            let at = (cells - near) / cells;
+            if at < 1.0 && last_above != Some(at) {
+                above.push(cells - near);
+                last_above = Some(at);
+                fresh = true;
+            }
+        }
+        if !fresh {
+            break;
+        }
+        near *= 0.5;
+    }
+    below.reverse();
+    below.append(&mut above);
+    below.dedup();
+    below
+}
+
+/// The cuts of a span of `cells` equal cells graded `levels` times
+/// towards its first cell when `low` and its last when `high`, in cells
+/// from its start: the whole cells, with the grading between.
+fn graded(cells: usize, levels: u32, low: bool, high: bool) -> Vec<f64> {
+    let mut offsets = grade_offsets(cells, levels, low, high)
+        .into_iter()
+        .peekable();
+    let mut cuts = Vec::with_capacity(cells.saturating_add(offsets.len()).saturating_add(1));
+    for cell in 0..=cells {
+        while let Some(at) = offsets.next_if(|&at| at < cell as f64) {
+            cuts.push(at);
+        }
+        cuts.push(cell as f64);
+    }
+    cuts
+}
+
+/// The parts [`graded`] cuts the span into.
+fn graded_parts(cells: usize, levels: u32, low: bool, high: bool) -> usize {
+    cells.saturating_add(grade_offsets(cells, levels, low, high).len())
 }
 
 /// A convex panel of up to four vertices, dropping a vertex that repeats
@@ -1118,6 +1313,8 @@ struct Meshing {
     edge_dbu: f64,
     /// Largest edge in micrometres, for heights.
     edge_um: f64,
+    /// Times the cells next to a conductor edge are halved.
+    grading: u32,
     /// Metres per database unit.
     dbu_m: f64,
     /// Panels the whole mesh may hold.
@@ -1129,12 +1326,12 @@ impl Meshing {
     /// the one sheet of a thin sheet, the two faces and the walls of a
     /// finite thickness.
     fn bound(&self, shape: &Prepared) -> Result<usize, Error> {
-        let faces = shape.face_bound(self.edge_dbu)?;
+        let faces = shape.face_bound(self.edge_dbu, self.grading)?;
         Ok(match self.convention {
             SurfaceConvention::ThinSheet => faces,
             SurfaceConvention::FiniteThickness => faces
                 .saturating_mul(2)
-                .saturating_add(shape.wall_count(self.edge_dbu, self.edge_um)),
+                .saturating_add(shape.wall_count(self.edge_dbu, self.edge_um, self.grading)),
         })
     }
 
@@ -1155,7 +1352,7 @@ impl Meshing {
     }
 
     fn shape(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
-        let footprint = shape.footprint(self.edge_dbu)?;
+        let footprint = shape.footprint(self.edge_dbu, self.grading)?;
         self.faces(shape, &footprint, panels)?;
         self.walls(shape, panels)
     }
@@ -1209,7 +1406,11 @@ impl Meshing {
 
     /// A wall along every edge of every ring, cut along the edge and from
     /// the bottom face up to the top face, the vertices ordered so that
-    /// the normal points away from the metal.
+    /// the normal points away from the metal. Both cuts are graded
+    /// towards the ends of the wall: in height towards the rims of the
+    /// two faces, always edges; along the edge towards a corner of the
+    /// ring, where the wall meets its neighbour, and not towards a vertex
+    /// the ring runs straight through.
     fn walls(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
         if self.convention == SurfaceConvention::ThinSheet {
             return Ok(());
@@ -1217,31 +1418,31 @@ impl Meshing {
         let to_m = |um: f64| um * MICROMETRE;
         let low = to_m(shape.z_bottom_um);
         let top = to_m(shape.z_bottom_um + shape.thickness_um);
-        for segment in shape.rings().flatten() {
-            let along = parts(length_dbu(segment), self.edge_dbu);
-            let up = parts(shape.thickness_um, self.edge_um);
+        let rows = parts(shape.thickness_um, self.edge_um);
+        let up = graded(rows, self.grading, true, true);
+        for (segment, turns) in shape.rings().flat_map(corners) {
+            let length = parts(length_dbu(&segment), self.edge_dbu);
+            let along = graded(length, self.grading, turns[0], turns[1]);
             let at = |t: f64| {
                 [
                     (segment.a.x as f64 + (segment.b.x - segment.a.x) as f64 * t) * self.dbu_m,
                     (segment.a.y as f64 + (segment.b.y - segment.a.y) as f64 * t) * self.dbu_m,
                 ]
             };
-            for k in 0..along {
-                let (p, q) = (
-                    at(k as f64 / along as f64),
-                    at((k + 1) as f64 / along as f64),
-                );
-                for j in 0..up {
-                    // The top row ends exactly on the top face.
-                    let z0 = if j == 0 {
+            for cut in along.windows(2) {
+                let (p, q) = (at(cut[0] / length as f64), at(cut[1] / length as f64));
+                for row in up.windows(2) {
+                    // The bottom row starts exactly on the bottom face and
+                    // the top row ends exactly on the top face.
+                    let z0 = if row[0] == 0.0 {
                         low
                     } else {
-                        low + (top - low) * j as f64 / up as f64
+                        low + (top - low) * row[0] / rows as f64
                     };
-                    let z1 = if j + 1 == up {
+                    let z1 = if row[1] == rows as f64 {
                         top
                     } else {
-                        low + (top - low) * (j + 1) as f64 / up as f64
+                        low + (top - low) * row[1] / rows as f64
                     };
                     let lifted = vec![
                         [p[0], p[1], z0],
@@ -1358,6 +1559,7 @@ fn mesh_within(
         convention: geometry.surface,
         edge_dbu: control.max_edge_um / geometry.dbu_um,
         edge_um: control.max_edge_um,
+        grading: control.edge_grading,
         dbu_m: geometry.dbu_um * MICROMETRE,
         max_panels,
     };
@@ -2545,6 +2747,17 @@ etch_bias_um = 0.0
         surface: SurfaceConvention,
         max_panels: usize,
     ) -> Result<PanelMesh, Error> {
+        within_graded(shapes, surface, 0, max_panels)
+    }
+
+    /// [`within`] with the cells next to every edge graded `grading`
+    /// times.
+    fn within_graded(
+        shapes: Vec<Shape>,
+        surface: SurfaceConvention,
+        grading: u32,
+        max_panels: usize,
+    ) -> Result<PanelMesh, Error> {
         let stackup = Stackup::from_toml(STACKUP).unwrap();
         let geometry = Geometry {
             stackup: &stackup,
@@ -2552,7 +2765,14 @@ etch_bias_um = 0.0
             surface,
             shapes,
         };
-        mesh_within(&geometry, &MeshControl { max_edge_um: 1.0 }, max_panels)
+        mesh_within(
+            &geometry,
+            &MeshControl {
+                max_edge_um: 1.0,
+                edge_grading: grading,
+            },
+            max_panels,
+        )
     }
 
     fn count(mesh: &PanelMesh, surface: Surface) -> usize {
@@ -2649,6 +2869,90 @@ etch_bias_um = 0.0
             within(vec![a(), b], SurfaceConvention::FiniteThickness, 37),
             Err(Error::MeshTooLarge(38))
         );
+    }
+
+    #[test]
+    fn the_limit_counts_the_graded_cells() {
+        // The 4 by 2 µm sheet on 1 µm cells graded once: four columns and
+        // two rows gain a halved cell at each end, 6 by 4 = 24 sheets
+        // where the even mesh has 8.
+        let sheet = || vec![plate(0, 0, 4, 2, "a")];
+        assert_eq!(
+            within_graded(sheet(), SurfaceConvention::ThinSheet, 1, 23),
+            Err(Error::MeshTooLarge(24))
+        );
+        let mesh = within_graded(sheet(), SurfaceConvention::ThinSheet, 1, 24).unwrap();
+        assert_eq!(count(&mesh, Surface::Midplane), 24);
+
+        // Finite thickness: two such faces, and walls graded along their
+        // edges and in height: the 4 µm edges into 6 panels, the 2 µm
+        // edges into 4, each in two rows, so 40 walls.
+        assert_eq!(
+            within_graded(sheet(), SurfaceConvention::FiniteThickness, 1, 87),
+            Err(Error::MeshTooLarge(88))
+        );
+        let mesh = within_graded(sheet(), SurfaceConvention::FiniteThickness, 1, 88).unwrap();
+        assert_eq!(count(&mesh, Surface::Sidewall), 40);
+        assert_eq!(mesh.panels.len(), 88);
+
+        // A 1 µm sheet graded as deep as `u32` allows: a halving `f64`
+        // cannot tell from the cut before it adds nothing, so the count
+        // saturates. From the low end 1074 cuts survive, down to the
+        // smallest subnormal, from the high end 53, before `1 − 2⁻ʲ`
+        // rounds to 1, and the one in the middle is made once: 1127 cells
+        // on an axis, and the bound is their product, not an overflow.
+        let one = || vec![plate(0, 0, 1, 1, "a")];
+        assert_eq!(
+            within_graded(one(), SurfaceConvention::ThinSheet, u32::MAX, 100),
+            Err(Error::MeshTooLarge(1127 * 1127))
+        );
+        // Within the limit, the same grading is cut, and the first row
+        // off the bottom edge has no height left: refused as too small
+        // for the arithmetic, never a panel of no area.
+        assert_eq!(
+            within_graded(one(), SurfaceConvention::ThinSheet, u32::MAX, 1127 * 1127),
+            Err(Error::GeometryOverflow { shape: 0 })
+        );
+    }
+
+    #[test]
+    fn graded_cuts_nest_and_never_repeat() {
+        for cells in [1, 2, 3, 5, 8] {
+            for (low, high) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut previous = Vec::new();
+                for levels in 0..=12 {
+                    let cuts = graded(cells, levels, low, high);
+                    assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]), "{cuts:?}");
+                    assert_eq!(cuts.len() - 1, graded_parts(cells, levels, low, high));
+                    assert_eq!(
+                        (cuts.first(), cuts.last()),
+                        (Some(&0.0), Some(&(cells as f64)))
+                    );
+                    // Each level keeps every cut of the one before.
+                    assert!(
+                        previous.iter().all(|&t| cuts.contains(&t)),
+                        "{previous:?} in {cuts:?}"
+                    );
+                    previous = cuts;
+                }
+            }
+        }
+        // One cell graded from both ends is cut in the middle once.
+        assert_eq!(graded(1, 1, true, true), [0.0, 0.5, 1.0]);
+        assert_eq!(graded(1, 2, true, true), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(
+            graded(2, 2, true, true),
+            [0.0, 0.25, 0.5, 1.0, 1.5, 1.75, 2.0]
+        );
+        assert_eq!(graded(2, 2, true, false), [0.0, 0.25, 0.5, 1.0, 2.0]);
+        assert_eq!(graded(3, 1, false, false), [0.0, 1.0, 2.0, 3.0]);
+        // The grading of a level too deep for `f64` ends in a cut it can
+        // still tell apart, and stops there.
+        for levels in [1000u32, u32::MAX] {
+            let cuts = graded(1, levels, true, true);
+            assert!(cuts.len() < 2200, "{}", cuts.len());
+            assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 
     fn facet(vertices: &[[f64; 3]]) -> Facet {

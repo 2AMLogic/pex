@@ -16,7 +16,8 @@ every cut. The `pex::stackup` module loads and validates dielectric, conductor
 and via layers from TOML or JSON, and
 `pex::benchmarks` and `pex::verify` provide analytic RC references and physical
 invariant checks. `pex::capacitance` computes the Maxwell capacitance matrix
-from conductor surface panels in homogeneous media and lossless planar
+from conductor surface panels, cut evenly or graded towards the conductor
+edges, in homogeneous media and lossless planar
 dielectric stacks, and the complex shunt admittance `Y = G + jωC` of the
 conductors over conductive slabs such as a silicon substrate.
 `pex::spice::write_rc_subckt` writes a Maxwell matrix as a SPICE `.subckt`
