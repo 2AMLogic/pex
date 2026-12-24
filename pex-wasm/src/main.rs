@@ -836,7 +836,13 @@ fn select_drive_sink_terminals(terminals: &[String]) -> (usize, usize) {
                 let l = terminals[i].to_ascii_lowercase();
                 l.contains("out") || l.contains("gnd") || l.contains("sink") || l.contains("ret")
             })
-            .unwrap_or_else(|| main_ports.iter().copied().find(|&i| i != drive).unwrap_or(1));
+            .unwrap_or_else(|| {
+                main_ports
+                    .iter()
+                    .copied()
+                    .find(|&i| i != drive)
+                    .unwrap_or(1)
+            });
         (drive, sink)
     } else if main_ports.len() == 1 {
         let drive = main_ports[0];
@@ -1873,7 +1879,12 @@ mod tests {
         );
         for (name, payload, drive_idx, sink_idx) in [
             ("slotted_busbar", PRESET_SLOTTED_BUSBAR, 0usize, 1usize),
-            ("slotted_busbar_sense_second", reordered_busbar.as_str(), 0, 2),
+            (
+                "slotted_busbar_sense_second",
+                reordered_busbar.as_str(),
+                0,
+                2,
+            ),
             ("m1_via_m2_kelvin", PRESET_MULTILAYER_KELVIN, 0, 2),
             ("oblique_tapered_bend", PRESET_OBLIQUE_BEND, 0, 1),
             ("l_tap_star", PRESET_L_TAPS, 0, 1),
