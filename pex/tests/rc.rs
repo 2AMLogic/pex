@@ -4,7 +4,7 @@
 //! Every length is a micrometre, drawn in a database unit of 1 nm. The
 //! conductances are in siemens, the capacitances in farads and the delays
 //! in seconds. Every matrix here is built from the elements of a network
-//! by this file's own code, independently of the extraction. A wire is
+//! by this crate's own code, independently of the extraction. A wire is
 //! 100 by 1 µm, 0.3 µm thick, of 10 ohm per square, 0.5 µm over a ground
 //! plane in a dielectric of 3.9: 1 kohm, and 17 fF as a thick conductor
 //! and 12 fF as a thin sheet, so its Elmore delay at the open end is
@@ -16,7 +16,11 @@ use std::sync::OnceLock;
 
 mod common;
 
+#[path = "common/network.rs"]
+mod network;
+
 use common::{ngspice_on_path, ngspice_raw};
+use network::{capacitance, check_invariants, conductance, index};
 use pex::capacitance::{
     mesh as cut_panels, solve, Boundary, Geometry, Maxwell, Medium,
     MeshControl as PanelMeshControl, PanelMesh, Shape, SolveControl, SurfaceConvention,
@@ -27,7 +31,6 @@ use pex::resistance::{
     extract as sheet_of, Conductor, Extraction as Sheet, MeshControl, Point, Solver, Terminal,
 };
 use pex::stackup::Stackup;
-use pex::verify;
 
 const DBU_UM: f64 = 0.001;
 
@@ -141,53 +144,6 @@ fn net(id: &str, y: f64, length: f64, cell: f64) -> Sheet {
     .unwrap()
 }
 
-fn index(network: &Network, name: &str) -> usize {
-    network
-        .nodes()
-        .iter()
-        .position(|node| node.name == name)
-        .unwrap_or_else(|| panic!("no node {name}"))
-}
-
-/// The full nodal conductance matrix of `network`, with ground as the last
-/// node.
-fn conductance(network: &Network) -> Vec<Vec<f64>> {
-    let n = network.nodes().len();
-    let mut matrix = vec![vec![0.0; n + 1]; n + 1];
-    for element in network.elements() {
-        let Kind::Conductance(g) = element.kind else {
-            continue;
-        };
-        let a = index(network, &element.a);
-        let b = element.b.as_deref().map_or(n, |name| index(network, name));
-        matrix[a][a] += g;
-        matrix[b][b] += g;
-        matrix[a][b] -= g;
-        matrix[b][a] -= g;
-    }
-    matrix
-}
-
-/// The Maxwell capacitance matrix of `network` with ground omitted.
-fn capacitance(network: &Network) -> Vec<Vec<f64>> {
-    let n = network.nodes().len();
-    let mut matrix = vec![vec![0.0; n]; n];
-    for element in network.elements() {
-        let Kind::Capacitance(c) = element.kind else {
-            continue;
-        };
-        let a = index(network, &element.a);
-        matrix[a][a] += c;
-        if let Some(name) = &element.b {
-            let b = index(network, name);
-            matrix[b][b] += c;
-            matrix[a][b] -= c;
-            matrix[b][a] -= c;
-        }
-    }
-    matrix
-}
-
 /// Solves `a x = b` by Gauss elimination with partial pivoting.
 fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
     let n = b.len();
@@ -261,19 +217,6 @@ fn nodes_of(extraction: &pex::rc::Extraction, nets: &[usize]) -> Vec<usize> {
                 .copied()
         })
         .collect()
-}
-
-/// Checks a network against the invariants: every element is non-negative,
-/// its full nodal conductance matrix passes [`verify::conductance`] within
-/// `g_tol` siemens and its Maxwell capacitance matrix
-/// [`verify::capacitance`] within `c_tol` farads.
-fn check_invariants(network: &Network, g_tol: f64, c_tol: f64) {
-    assert!(
-        network.elements().iter().all(|e| e.kind.value() >= 0.0),
-        "negative element"
-    );
-    verify::conductance(&conductance(network), g_tol).unwrap();
-    verify::capacitance(&capacitance(network), c_tol).unwrap();
 }
 
 /// The one-wire extraction: `count` cells of `length / count` µm, panel

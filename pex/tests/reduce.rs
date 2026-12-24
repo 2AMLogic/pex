@@ -3,7 +3,7 @@
 //!
 //! Conductances are in siemens, capacitances in farads, resistances in ohms
 //! and time constants in seconds. Every matrix here is built from the
-//! elements of a network by this file's own code, independently of the
+//! elements of a network by this crate's own code, independently of the
 //! reduction.
 
 use std::fmt::Write as _;
@@ -12,9 +12,12 @@ use std::path::Path;
 
 mod common;
 
+#[path = "common/network.rs"]
+mod network;
+
 use common::ngspice_on_path;
+use network::{capacitance, check_invariants, conductance, index};
 use pex::reduce::{Element, Eliminated, End, Error, Kind, Network, Node};
-use pex::verify;
 
 const TAU: f64 = std::f64::consts::TAU;
 
@@ -38,14 +41,6 @@ fn c(a: &str, b: &str, farads: f64) -> Element {
 /// A capacitance of `farads` from the node `a` to ground.
 fn cg(a: &str, farads: f64) -> Element {
     Element::capacitance(a, None, farads)
-}
-
-fn index(network: &Network, name: &str) -> usize {
-    network
-        .nodes()
-        .iter()
-        .position(|node| node.name == name)
-        .unwrap_or_else(|| panic!("no node {name}"))
 }
 
 fn node_names(network: &Network) -> Vec<&str> {
@@ -82,45 +77,6 @@ fn close(actual: f64, expected: f64, tolerance: f64) -> bool {
     (actual - expected).abs() <= tolerance
 }
 
-/// The full nodal conductance matrix of `network`, with ground as the last
-/// node.
-fn conductance(network: &Network) -> Vec<Vec<f64>> {
-    let n = network.nodes().len();
-    let mut matrix = vec![vec![0.0; n + 1]; n + 1];
-    for element in network.elements() {
-        let Kind::Conductance(g) = element.kind else {
-            continue;
-        };
-        let a = index(network, &element.a);
-        let b = element.b.as_deref().map_or(n, |name| index(network, name));
-        matrix[a][a] += g;
-        matrix[b][b] += g;
-        matrix[a][b] -= g;
-        matrix[b][a] -= g;
-    }
-    matrix
-}
-
-/// The Maxwell capacitance matrix of `network` with ground omitted.
-fn capacitance(network: &Network) -> Vec<Vec<f64>> {
-    let n = network.nodes().len();
-    let mut matrix = vec![vec![0.0; n]; n];
-    for element in network.elements() {
-        let Kind::Capacitance(c) = element.kind else {
-            continue;
-        };
-        let a = index(network, &element.a);
-        matrix[a][a] += c;
-        if let Some(name) = &element.b {
-            let b = index(network, name);
-            matrix[b][b] += c;
-            matrix[a][b] -= c;
-            matrix[b][a] -= c;
-        }
-    }
-    matrix
-}
-
 /// The capacitance from every node to ground, added over the network.
 fn ground_capacitance(network: &Network) -> f64 {
     network
@@ -132,19 +88,6 @@ fn ground_capacitance(network: &Network) -> f64 {
             Kind::Conductance(_) => None,
         })
         .sum()
-}
-
-/// Checks a network against the invariants: every element is
-/// non-negative, its full nodal conductance matrix passes
-/// [`verify::conductance`] within `g_tol` siemens and its Maxwell
-/// capacitance matrix [`verify::capacitance`] within `c_tol` farads.
-fn check_invariants(network: &Network, g_tol: f64, c_tol: f64) {
-    assert!(
-        network.elements().iter().all(|e| e.kind.value() >= 0.0),
-        "negative element"
-    );
-    verify::conductance(&conductance(network), g_tol).unwrap();
-    verify::capacitance(&capacitance(network), c_tol).unwrap();
 }
 
 /// Solves `a x = b` by Gauss elimination with partial pivoting.
