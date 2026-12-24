@@ -22,7 +22,10 @@ conductors over conductive slabs such as a silicon substrate.
 `pex::spice::write_rc_subckt` writes a Maxwell matrix as a SPICE `.subckt`
 of capacitors, and an admittance at its extraction frequency as a narrowband
 RC network, refusing a matrix that no network of passive branches
-reproduces. End-to-end layout extraction and SPEF output remain planned.
+reproduces. `pex::reduce` eliminates quick nodes of an RC network by TICER,
+and `pex::rc` joins a single-layer resistance mesh per net with the panel
+charges of one capacitance solve into the distributed RC network it reduces.
+End-to-end layout extraction and SPEF output remain planned.
 
 ## Why build this
 
@@ -65,9 +68,12 @@ geometry, dielectric stackup descriptions, and
    capacitance between lossless slabs, and frequency-dependent admittance once
    a slab conducts. Windowed coupling and ground capacitance with shield/fill
    awareness remain planned.
-5. **RC network reduction (TICER).** `pex::reduce` eliminates internal nodes
-   below a configurable time-constant threshold and preserves DC conductance
-   between retained nodes. Elimination can change the total coupling capacitance.
+5. **RC network reduction (TICER, implemented for one layer).** `pex::rc`
+   joins a single-layer resistance mesh per net with the panel charges of one
+   capacitance solve into an RC network, and `pex::reduce` eliminates its
+   internal nodes below a configurable time-constant threshold, preserving
+   DC conductance between retained nodes. Elimination can change the total
+   coupling capacitance. Nets across layers with vias remain planned.
 6. **SPICE `.subckt` and IEEE 1481 SPEF writers (SPICE `.subckt`
    implemented for resistor, capacitor and narrowband RC networks)** with
    back-annotated port mapping and JSON extraction
@@ -105,6 +111,18 @@ AC analysis at the extraction frequency, one port at 1 V and the others at
 0 V, match every column of `Y` within `1e-9` of the largest magnitude of the
 column, for a lossless capacitor network over a grounded and over an open
 backside and for lossy networks over a grounded substrate.
+
+`cargo test --test rc -- --nocapture` checks the distributed RC network that
+`pex::rc` joins from a resistance mesh per net and a capacitance solve: the
+capacitances summed over the nodes of each net are the Maxwell matrix within
+`1e-9` of its largest entry, the direct currents of the terminals are those
+of the resistance extraction within `1e-9`, the Elmore delay of a wire is
+`R C / 2` at its open end within `1e-9` and `3 R C / 8` at its midpoint
+within 10 % from five cells on, a reduction keeps the Elmore delay at every
+node that stays within `1e-9`, and with ngspice on `PATH` the victim noise
+and the 50 % delay of two coupled wires are the same in the full and the
+reduced network. The mesh and error table is in the documentation of
+[`pex::rc`](pex/src/rc.rs).
 
 ## Licence
 

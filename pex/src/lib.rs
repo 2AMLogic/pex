@@ -2,6 +2,7 @@
 
 pub mod benchmarks;
 pub mod capacitance;
+pub mod rc;
 pub mod reduce;
 pub mod resistance;
 pub mod spice;
