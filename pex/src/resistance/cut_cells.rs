@@ -5,14 +5,15 @@ use std::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use std::ops::{Add, Div, Mul, Sub};
 
 use super::{
-    divisions, Conductor, Contact, Error, Mesh, MeshControl, Point, Segment, TerminalShape, EAST,
-    MAX_CELLS, NORTH, SOUTH, WEST,
+    divisions, Conductor, Contact, Error, Mesh, MeshControl, Point, PortCell, Segment,
+    TerminalShape, EAST, MAX_CELLS, NORTH, SOUTH, WEST,
 };
 
-struct Interval {
-    lo: i64,
-    hi: i64,
-    parts: usize,
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Interval {
+    pub(super) lo: i64,
+    pub(super) hi: i64,
+    pub(super) parts: usize,
 }
 
 /// Every input coordinate is a base grid line, even when it lies outside metal.
@@ -333,6 +334,8 @@ struct GridCell {
     origin: [i128; 2],
     size: [i128; 2],
     scale: i128,
+    /// Column and row of the cell in the refined grid.
+    index: [u32; 2],
 }
 
 /// Height after a horizontal displacement of `run` from `y` along a
@@ -394,7 +397,14 @@ impl GridCell {
             origin: [x.lo * y.den, y.lo * x.den],
             size: [x.width * y.den, y.width * x.den],
             scale: x.den * y.den,
+            index: [0, 0],
         }
+    }
+
+    /// The same cell, placed at the grid cell `index`.
+    fn at(mut self, index: [u32; 2]) -> Self {
+        self.index = index;
+        self
     }
 
     /// The next cell east, in the same row and slab.
@@ -403,6 +413,7 @@ impl GridCell {
             origin: [self.origin[0] + self.size[0], self.origin[1]],
             size: self.size,
             scale: self.scale,
+            index: [self.index[0] + 1, self.index[1]],
         }
     }
 
@@ -784,6 +795,26 @@ impl Mesh {
         Ok(())
     }
 
+    /// Keeps the place of the piece of metal `node` in the grid cell
+    /// `cell`, so that a point of the conductor can be found in the mesh.
+    /// `outline` is empty for a piece that fills its grid cell, whose
+    /// outline the grid gives.
+    fn record(&mut self, node: Node, cell: [u32; 2], outline: Vec<[f64; 2]>) {
+        match node {
+            Node::Unknown(k) => {
+                debug_assert_eq!(k, self.grid_cells.len());
+                self.grid_cells.push(cell);
+                self.starts.push(self.outlines.len() as u32);
+                self.outlines.extend(outline);
+            }
+            Node::Port(terminal) => self.ports.push(PortCell {
+                terminal,
+                cell,
+                outline,
+            }),
+        }
+    }
+
     /// Across a grid face the band openings occur in the same order on
     /// both sides. No polygon vertex can end in the interior of the face:
     /// either it is insulated on one side, or its open intervals coincide.
@@ -878,6 +909,7 @@ impl Mesh {
             let (xx, yy) = (west[0] * west[1], south[0] * south[1]);
             self.metric[k] = [xx + xx, 0.0, yy + yy];
         }
+        self.record(node, grid.index, Vec::new());
         for face in [WEST, SOUTH, EAST, NORTH] {
             let [length, depth] = whole.sides[face];
             if let Some(p) = edges.iter().find(|p| p.covers_whole_face(grid, face)) {
@@ -913,6 +945,15 @@ impl Mesh {
             [0, 1].map(|d| centroid.mean(polygon, |p| (p[d] - anchor[d]).to_f64()))
         })?;
         let units = float(grid.scale);
+        let base = [0, 1].map(|d| (Rational::integer(grid.origin[d]) + anchor[d]).to_f64());
+        self.record(
+            node,
+            grid.index,
+            polygon
+                .iter()
+                .map(|p| [0, 1].map(|d| (base[d] + (p[d] - anchor[d]).to_f64()) / units))
+                .collect(),
+        );
         let mut a = *polygon.last().unwrap();
         for &b in polygon {
             if a != b {
@@ -1018,6 +1059,7 @@ pub(super) fn build_mesh(
         .collect();
     let mut mesh = Mesh {
         sheet_conductance: 1.0 / conductor.sheet_resistance,
+        axes: [xs.clone(), ys.clone()],
         ..Mesh::default()
     };
     let mut touched = vec![false; conductor.terminals.len()];
@@ -1026,6 +1068,7 @@ pub(super) fn build_mesh(
     let (mut polygon, mut scratch) = (Vec::new(), Vec::new());
     let mut east = Vec::new();
     let mut candidates = Vec::new();
+    let mut j = 0;
     for y in ys {
         for row in y.steps() {
             east.clear();
@@ -1071,7 +1114,7 @@ pub(super) fn build_mesh(
                     [band] => span.heights_of(band).fills(span.size[1]),
                     _ => false,
                 };
-                let mut grid = GridCell::new(x.first(), row);
+                let mut grid = GridCell::new(x.first(), row).at([i as u32, j]);
                 let whole = Whole::new(&grid);
                 for _ in 0..x.parts {
                     for f in &mut faces {
@@ -1125,8 +1168,10 @@ pub(super) fn build_mesh(
                     i += 1;
                 }
             }
+            j += 1;
         }
     }
+    mesh.starts.push(mesh.outlines.len() as u32);
     if overflowed() {
         return Err(Error::GeometryOverflow);
     }
