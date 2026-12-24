@@ -6,6 +6,23 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #82**: refactor: share the residual and iterative refinement of the capacitance solves
+- **PR #81**: refactor: build pex-wasm resistance responses in one function
+- **PR #80**: refactor: share the network invariant helpers between the rc and reduce tests
+- **PR #78**: feat: grade capacitance panels towards conductor edges in mesh
+- **PR #76**: feat: join a resistance mesh per net with panel charges into an RC network
+- **PR #75**: feat: write SPEF from a reduced RC network
+- **PR #73**: refactor: derive pex-wasm floating-terminal voltages from effective resistance
+- **Issue #74** (closed): Share the residual and iterative-refinement loop between the real and complex capacitance solves
+- **Issue #77** (closed): Build pex-wasm's single-layer and multilayer resistance responses in one function
+- **Issue #79** (closed): Share the network invariant helpers between the rc and reduce tests
+- **Issue #71** (closed): Grade capacitance panels towards conductor edges in mesh
+- **Issue #70** (closed): Build a distributed RC network from the resistance and capacitance solutions
+- **Issue #69** (closed): Write SPEF from a reduced RC network
+- **Issue #72** (closed): Replace pex-wasm's dense floating-terminal solver with the effective-resistance identity
+
 ### 2026-12-22
 
 - **Issue #39** (closed): Implement 2.5D stratified-dielectric and lossy-substrate capacitance/conductance extractor (pex::capacitance)
