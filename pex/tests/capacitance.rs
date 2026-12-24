@@ -83,6 +83,11 @@ const CONVENTIONS: [SurfaceConvention; 2] = [
 /// The base mesh, a 2 µm largest edge and a 0.5 µm one.
 const REFINEMENTS: [f64; 3] = [f64::INFINITY, 2.0, 0.5];
 
+/// Grading levels a mesh is checked at: the even cells, then three that
+/// end with the cells at the edges a second, an eighth and a sixty-fourth
+/// of the even cell.
+const GRADINGS: [u32; 4] = [0, 1, 3, 6];
+
 /// The test stackup, shared by every geometry that needs one.
 fn stackup() -> &'static Stackup {
     static STACKUP_ONCE: OnceLock<Stackup> = OnceLock::new();
@@ -129,7 +134,19 @@ fn layout<'a>(
 
 /// Every interval cut so that no panel is wider than `max_edge_um`.
 fn cells(max_edge_um: f64) -> MeshControl {
-    MeshControl { max_edge_um }
+    MeshControl {
+        max_edge_um,
+        edge_grading: 0,
+    }
+}
+
+/// [`cells`], the cells next to every conductor edge halved `levels`
+/// times, level on level.
+fn graded_cells(max_edge_um: f64, levels: u32) -> MeshControl {
+    MeshControl {
+        max_edge_um,
+        edge_grading: levels,
+    }
 }
 
 /// The base mesh: one panel per trapezoid of the outline.
@@ -244,8 +261,9 @@ fn fixture_geometry<'a>(
 }
 
 /// Area of a planar panel from its vertices, by a different route than the
-/// mesh: the shoelace formula on a horizontal face, the product of two
-/// sides of a rectangular wall.
+/// mesh: the shoelace formula on a horizontal face, taken about the
+/// centroid so that a cell far from the origin keeps its digits, and the
+/// product of two sides of a rectangular wall.
 fn independent_area(panel: &Panel) -> f64 {
     match panel.surface {
         Surface::Sidewall => {
@@ -261,11 +279,12 @@ fn independent_area(panel: &Panel) -> f64 {
         }
         _ => {
             let n = panel.vertices.len();
+            let c = [panel.centroid[0], panel.centroid[1]];
             (0..n)
                 .map(|i| {
                     let a = panel.vertices[i];
                     let b = panel.vertices[(i + 1) % n];
-                    a[0] * b[1] - b[0] * a[1]
+                    (a[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (a[1] - c[1])
                 })
                 .sum::<f64>()
                 .abs()
@@ -398,6 +417,52 @@ fn panel_areas_match_the_analytic_area_at_every_refinement() {
 }
 
 #[test]
+fn graded_cells_keep_the_analytic_area_and_its_bounds() {
+    // The same fixtures at every grading. Grading only cuts the even cells
+    // further, so every surface still sums to its analytic area, no panel
+    // is wider than on the even mesh, and some cell is smaller than the
+    // smallest even one.
+    let stackup = stackup();
+    let finest = |mesh: &PanelMesh| {
+        mesh.panels
+            .iter()
+            .map(|p| p.area)
+            .fold(f64::INFINITY, f64::min)
+    };
+    for fixture in fixtures() {
+        for surface in CONVENTIONS {
+            for max_edge in REFINEMENTS {
+                let geometry = fixture_geometry(stackup, &fixture, surface);
+                let even = ok(&geometry, &cells(max_edge));
+                let (face, wall) = largest_extents(&even);
+                for grading in GRADINGS {
+                    let mesh = ok(&geometry, &graded_cells(max_edge, grading));
+                    check_fixture(&mesh, &fixture, surface);
+                    let (graded_face, graded_wall) = largest_extents(&mesh);
+                    assert!(
+                        graded_face <= face + 1e-9 && graded_wall <= wall + 1e-9,
+                        "{}: {} by {} against {} by {}",
+                        fixture.name,
+                        graded_face,
+                        graded_wall,
+                        face,
+                        wall
+                    );
+                    assert!(mesh.panels.len() >= even.panels.len(), "{}", fixture.name);
+                    if grading > 0 {
+                        assert!(
+                            finest(&mesh) < finest(&even),
+                            "{} at grading {grading}",
+                            fixture.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn refinement_bounds_every_panel_and_keeps_the_area() {
     let stackup = stackup();
     let fixtures = fixtures();
@@ -498,6 +563,215 @@ fn panels_follow_the_documented_order() {
         assert_eq!(wall.vertices[1][2], bottom);
         assert_eq!(wall.vertices[2][2], top);
         assert_eq!(wall.vertices[3][2], top);
+    }
+}
+
+/// The lowest and highest coordinate of `panel` on each axis, in
+/// micrometres.
+fn bounds(panel: &Panel) -> [[f64; 2]; 3] {
+    std::array::from_fn(|axis| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for vertex in &panel.vertices {
+            lo = lo.min(um_of(vertex[axis]));
+            hi = hi.max(um_of(vertex[axis]));
+        }
+        [lo, hi]
+    })
+}
+
+/// The one panel of `mesh` on `surface` that spans exactly `box`, in
+/// micrometres on each axis, or `None` if none does or more than one
+/// nearly does.
+fn panel_at(mesh: &PanelMesh, surface: Surface, span: [[f64; 2]; 3]) -> Option<&Panel> {
+    let mut found = None;
+    for panel in &mesh.panels {
+        if panel.surface == surface
+            && bounds(panel)
+                .iter()
+                .zip(&span)
+                .all(|(a, b)| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9)
+        {
+            assert!(found.is_none(), "two panels at {span:?}");
+            found = Some(panel);
+        }
+    }
+    found
+}
+
+#[test]
+fn cells_are_graded_towards_every_edge_of_a_slotted_plate() {
+    // The slotted plate on 2 µm cells graded three times. The outer slabs
+    // are one band of 10 µm, four columns of five rows; the middle slab
+    // holds the two 4 µm ribs beside the slot, three columns of two rows.
+    // A cell against an edge of the outline or of the slot is an eighth of
+    // the even cell there: a quarter of the 2 µm cell, and 0.21875 µm of
+    // the 7 µm slab's four columns. The sides of the ribs at x = 7 and
+    // x = 13 are seams, where the metal runs on into the outer slabs, and
+    // their columns stay even. The sides of the outer slabs there carry
+    // the slot's walls over two of their ten micrometres, which grades
+    // them along their whole height.
+    let mesh = ok(
+        &fixture_geometry(
+            stackup(),
+            &fixtures()[3],
+            SurfaceConvention::FiniteThickness,
+        ),
+        &graded_cells(2.0, 3),
+    );
+    let (eighth, narrow) = (2.0 / 8.0, 7.0 / 4.0 / 8.0);
+    for (what, x, y) in [
+        (
+            "the lower rib against the slot",
+            [9.0, 11.0],
+            [4.0 - eighth, 4.0],
+        ),
+        (
+            "the upper rib against the slot",
+            [9.0, 11.0],
+            [6.0, 6.0 + eighth],
+        ),
+        (
+            "the lower rib against the outline",
+            [9.0, 11.0],
+            [0.0, eighth],
+        ),
+        (
+            "the upper rib against the outline",
+            [9.0, 11.0],
+            [10.0 - eighth, 10.0],
+        ),
+        ("against the outline at x = 0", [0.0, narrow], [4.0, 6.0]),
+        (
+            "against the outline at x = 20",
+            [20.0 - narrow, 20.0],
+            [4.0, 6.0],
+        ),
+        (
+            "against the slot's wall at x = 7",
+            [7.0 - narrow, 7.0],
+            [4.0, 6.0],
+        ),
+        (
+            "against the slot's wall at x = 13",
+            [13.0, 13.0 + narrow],
+            [4.0, 6.0],
+        ),
+        ("an even column mid-slab", [1.75, 3.5], [4.0, 6.0]),
+        (
+            "the lower rib against its seam",
+            [7.0, 9.0],
+            [4.0 - eighth, 4.0],
+        ),
+        (
+            "the upper rib against its seam",
+            [11.0, 13.0],
+            [6.0, 6.0 + eighth],
+        ),
+    ] {
+        for (z, surface) in [([0.8, 0.8], Surface::Top), ([0.5, 0.5], Surface::Bottom)] {
+            assert!(
+                panel_at(&mesh, surface, [[x[0], x[1]], [y[0], y[1]], z]).is_some(),
+                "{what} on {surface:?}"
+            );
+        }
+    }
+    // The walls of the slot are graded along their length, from their
+    // corners, and in height, from the rims of the faces: nine panels
+    // along each long edge and six along each short one, the middle cut
+    // of a single cell made once from both ends, each in six rows, where
+    // the even mesh has three and one panels of one row.
+    let slot_walls: Vec<&Panel> = mesh
+        .panels
+        .iter()
+        .filter(|p| {
+            p.surface == Surface::Sidewall
+                && bounds(p)[1][0] >= 4.0 - 1e-9
+                && bounds(p)[1][1] <= 6.0 + 1e-9
+                && bounds(p)[0][0] >= 7.0 - 1e-9
+                && bounds(p)[0][1] <= 13.0 + 1e-9
+        })
+        .collect();
+    assert_eq!(slot_walls.len(), (2 * 9 + 2 * 6) * 6);
+    // The wall of the slot's bottom edge runs from its corner at x = 7:
+    // a quarter of a micron, two micrometres in the middle, and a quarter
+    // again at the far corner; in height its rows are 0.0375 µm against
+    // either face and 0.075 µm in the two between.
+    for (x, z) in [
+        ([7.0, 7.25], [0.5, 0.5375]),
+        ([9.0, 11.0], [0.575, 0.65]),
+        ([12.75, 13.0], [0.7625, 0.8]),
+    ] {
+        assert!(
+            panel_at(
+                &mesh,
+                Surface::Sidewall,
+                [[x[0], x[1]], [4.0, 4.0], [z[0], z[1]]]
+            )
+            .is_some(),
+            "{x:?} {z:?}"
+        );
+    }
+}
+
+#[test]
+fn nothing_is_graded_towards_a_vertex_the_ring_runs_straight_through() {
+    // A 10 by 4 µm plate whose bottom edge carries a vertex at x = 5, on
+    // 2.5 µm cells graded twice. The vertex splits the bottom wall into two
+    // walls and the face into two slabs, but the metal runs straight
+    // through it: no cell is graded towards x = 5, on the wall or on the
+    // face, and the cells against it stay even, 2.5 µm. Every corner of
+    // the ring is graded towards: the bottom wall's first panel is 0.625
+    // µm long from x = 0 and its last the same up to x = 10, and the top
+    // wall, one edge of ten micrometres, is graded from both its corners.
+    let outline = polygon(&[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 4.0), (0.0, 4.0)]);
+    let mesh = ok(
+        &layout(
+            stackup(),
+            SurfaceConvention::FiniteThickness,
+            vec![shape("M1", "a", outline)],
+        ),
+        &graded_cells(2.5, 2),
+    );
+    // Two faces of eight columns by six rows, and 28 wall panels of the
+    // 0.3 µm thickness in four rows.
+    assert_eq!(mesh.panels.len(), 2 * 48 + 28 * 4);
+    let rows = [[0.5, 0.575], [0.575, 0.65], [0.65, 0.725], [0.725, 0.8]];
+    for (x, z) in [
+        ([0.0, 0.625], rows[0]),
+        ([0.625, 1.25], rows[1]),
+        ([1.25, 2.5], rows[2]),
+        ([2.5, 5.0], rows[3]),
+        ([5.0, 7.5], rows[0]),
+        ([7.5, 8.75], rows[1]),
+        ([8.75, 9.375], rows[2]),
+        ([9.375, 10.0], rows[3]),
+    ] {
+        for y in [0.0, 4.0] {
+            assert!(
+                panel_at(
+                    &mesh,
+                    Surface::Sidewall,
+                    [[x[0], x[1]], [y, y], [z[0], z[1]]]
+                )
+                .is_some(),
+                "the wall at y = {y}, x {x:?}, z {z:?}"
+            );
+        }
+    }
+    for (x, y) in [
+        ([2.5, 5.0], [0.0, 0.5]),
+        ([5.0, 7.5], [3.5, 4.0]),
+        ([0.0, 0.625], [0.0, 0.5]),
+        ([0.0, 0.625], [3.0, 3.5]),
+        ([9.375, 10.0], [3.5, 4.0]),
+        ([1.25, 2.5], [2.0, 3.0]),
+    ] {
+        for (z, surface) in [([0.8, 0.8], Surface::Top), ([0.5, 0.5], Surface::Bottom)] {
+            assert!(
+                panel_at(&mesh, surface, [[x[0], x[1]], [y[0], y[1]], z]).is_some(),
+                "{surface:?} at {x:?} {y:?}"
+            );
+        }
     }
 }
 
@@ -1211,6 +1485,27 @@ fn the_panel_limit_bounds_the_whole_mesh() {
         refused(&plate(), &cells(f64::MIN_POSITIVE)),
         Error::MeshTooLarge(usize::MAX)
     );
+
+    // Graded, the halved cells count before any is cut: the plate on
+    // 1 nm cells graded ten times bounds 10 020 by 5 020 sheets.
+    assert_eq!(
+        refused(&plate(), &graded_cells(0.001, 10)),
+        Error::MeshTooLarge(50_300_400)
+    );
+    // A grading too deep for `f64` to cut saturates rather than
+    // overflows. Alone, a sheet of 1 127 by 1 126 cells fits the limit
+    // and is then cut, until its first row off the bottom edge turns out
+    // to have no height: refused for the arithmetic, never a panel of no
+    // area. Under a finite thickness its walls alone cross the limit.
+    assert_eq!(
+        refused(&plate(), &graded_cells(2.0, u32::MAX)),
+        Error::GeometryOverflow { shape: 0 }
+    );
+    thick.surface = SurfaceConvention::FiniteThickness;
+    assert_eq!(
+        refused(&thick, &graded_cells(2.0, u32::MAX)),
+        Error::MeshTooLarge(2 * 1127 * 1126 + (2 * 1127 + 2 * 1126) * 1127)
+    );
 }
 
 #[test]
@@ -1306,9 +1601,10 @@ fn bare<'a>(
     )
 }
 
-/// Meshes one region at every refinement under both conventions and
-/// checks every surface against the shoelace area and the perimeter times
-/// the 0.3 µm thickness of M1, every panel being sound.
+/// Meshes one region at every refinement and grading under both
+/// conventions and checks every surface against the shoelace area and
+/// the perimeter times the 0.3 µm thickness of M1, every panel being
+/// sound.
 fn check_exact(outline: &[Point], holes: &[Vec<Point>], refinements: &[f64], what: &str) {
     let stackup = stackup();
     let (twice_outline, mut perimeter) = exact_area_and_perimeter(outline);
@@ -1321,37 +1617,39 @@ fn check_exact(outline: &[Point], holes: &[Vec<Point>], refinements: &[f64], wha
     let footprint = twice as f64 / 2.0 * DBU_UM * DBU_UM * 1e-12;
     for surface in CONVENTIONS {
         for max_edge in refinements {
-            let mesh = ok(
-                &bare(stackup, surface, outline.to_vec(), holes.to_vec()),
-                &cells(*max_edge),
-            );
-            let face = match surface {
-                SurfaceConvention::ThinSheet => Surface::Midplane,
-                SurfaceConvention::FiniteThickness => Surface::Top,
-            };
-            let face_area = area_of(&mesh.panels, face);
-            let error = (face_area - footprint).abs() / footprint;
-            assert!(
-                error < AREA_RTOL,
-                "{what}: {face_area:e} against {footprint:e}"
-            );
-            if face == Surface::Top {
-                let bottom = area_of(&mesh.panels, Surface::Bottom);
-                assert!(
-                    (bottom - footprint).abs() <= AREA_RTOL * footprint,
-                    "{what}"
+            for grading in GRADINGS {
+                let mesh = ok(
+                    &bare(stackup, surface, outline.to_vec(), holes.to_vec()),
+                    &graded_cells(*max_edge, grading),
                 );
-                let walls = m2(perimeter * 0.3);
-                let wall_area = area_of(&mesh.panels, Surface::Sidewall);
+                let face = match surface {
+                    SurfaceConvention::ThinSheet => Surface::Midplane,
+                    SurfaceConvention::FiniteThickness => Surface::Top,
+                };
+                let face_area = area_of(&mesh.panels, face);
+                let error = (face_area - footprint).abs() / footprint;
                 assert!(
-                    (wall_area - walls).abs() <= AREA_RTOL * walls,
-                    "{what}: walls {wall_area:e} against {walls:e}"
+                    error < AREA_RTOL,
+                    "{what}, grading {grading}: {face_area:e} against {footprint:e}"
                 );
-            }
-            for panel in &mesh.panels {
-                assert!(panel.area > 0.0 && panel.area.is_finite(), "{what}");
-                let unit = panel.normal.iter().map(|n| n * n).sum::<f64>();
-                assert!((unit - 1.0).abs() <= 1e-12, "{what}");
+                if face == Surface::Top {
+                    let bottom = area_of(&mesh.panels, Surface::Bottom);
+                    assert!(
+                        (bottom - footprint).abs() <= AREA_RTOL * footprint,
+                        "{what}, grading {grading}"
+                    );
+                    let walls = m2(perimeter * 0.3);
+                    let wall_area = area_of(&mesh.panels, Surface::Sidewall);
+                    assert!(
+                        (wall_area - walls).abs() <= AREA_RTOL * walls,
+                        "{what}, grading {grading}: walls {wall_area:e} against {walls:e}"
+                    );
+                }
+                for panel in &mesh.panels {
+                    assert!(panel.area > 0.0 && panel.area.is_finite(), "{what}");
+                    let unit = panel.normal.iter().map(|n| n * n).sum::<f64>();
+                    assert!((unit - 1.0).abs() <= 1e-12, "{what}");
+                }
             }
         }
     }
@@ -1845,6 +2143,63 @@ fn the_square_plate_and_the_cube_converge_from_below() {
     assert!(relative_error(cube[3], READ_CUBE) < 0.005);
 }
 
+/// A unit square plate or a unit cube of side `a` µm, `n` even panels an
+/// edge, the cells at every edge graded `grading` times.
+fn graded_body(surface: SurfaceConvention, a: f64, n: usize, grading: u32) -> PanelMesh {
+    let geometry = layout(
+        stackup(),
+        surface,
+        vec![shape("M1", "body", rect(0.0, 0.0, a, a))],
+    );
+    ok(&geometry, &graded_cells(a / n as f64, grading))
+}
+
+#[test]
+fn grading_converges_from_below_on_the_square_plate_and_the_cube() {
+    // The square plate on its 8 even panels an edge and the cube on 6,
+    // the cells at every edge then halved level on level. Each level
+    // refines the mesh of the level before, so the capacitance does not
+    // fall, and it stays under the reference. The graded square of 256
+    // panels is 0.18% under Read's value, where the even square of 256 is
+    // 1.3% under it.
+    let unit = |a: f64| 4.0 * PI * EPSILON_0 * m(a);
+    let mut square = Vec::new();
+    for grading in 0..=4 {
+        let panels = graded_body(SurfaceConvention::ThinSheet, 2.0, 8, grading);
+        let maxwell = solved(&panels, &OPEN);
+        check_maxwell(&panels, &maxwell, "graded square plate");
+        square.push((panels.panels.len(), maxwell.matrix[0][0] / unit(2.0)));
+    }
+    eprintln!(
+        "square plate, 8 even panels an edge graded 0 to 4 (panels, over 4 pi eps a) \
+         {square:.7?}, Read {READ_SQUARE}"
+    );
+    assert!(square.windows(2).all(|pair| pair[1].1 > pair[0].1));
+    assert!(square.iter().all(|&(_, c)| c < READ_SQUARE));
+    assert_eq!(square[4].0, 16 * 16);
+    assert!(relative_error(square[4].1, READ_SQUARE) < 0.002);
+
+    let mut cube = Vec::new();
+    for grading in 0..=3 {
+        let panels = graded_body(SurfaceConvention::FiniteThickness, 0.3, 6, grading);
+        let maxwell = solved(&panels, &OPEN);
+        check_maxwell(&panels, &maxwell, "graded cube");
+        cube.push((panels.panels.len(), maxwell.matrix[0][0] / unit(0.3)));
+    }
+    eprintln!(
+        "cube, 6 even panels an edge graded 0 to 3 (panels, over 4 pi eps a) {cube:.7?}, \
+         Read {READ_CUBE}"
+    );
+    // The panels that meet at an edge are integrated by a rule within
+    // 2.3e-6 of the exact integral, so the capacitance is allowed that
+    // much of a fall from one level to the next; none was measured
+    // beyond 3e-7.
+    assert!(cube.windows(2).all(|pair| pair[1].1 > pair[0].1 - 3e-7));
+    assert!(cube.iter().all(|&(_, c)| c < READ_CUBE));
+    assert_eq!(cube[3].0, 6 * 12 * 12);
+    assert!(relative_error(cube[3].1, READ_CUBE) < 0.0005);
+}
+
 /// Three conductors over three layers, one of them drawn on two. M2
 /// and M3 touch in height, so their shapes keep apart in the drawing;
 /// both lie over the M1 shape.
@@ -2062,6 +2417,21 @@ fn plate_stackup(gap_um: f64) -> Stackup {
     Stackup::from_toml(&toml).unwrap()
 }
 
+/// A stackup of one thin layer whose sheet, under
+/// [`SurfaceConvention::ThinSheet`], lies `height_um` micrometres up: on
+/// the top of a dielectric of that thickness.
+fn sheet_stackup(height_um: f64) -> Stackup {
+    // A power of two, so that the mid-height is `height_um` to the bit.
+    let thickness = 0.0625;
+    Stackup::from_toml(&format!(
+        "dielectrics = []\nvias = []\n\n[[conductors]]\nname = \"SHEET\"\ngds_layer = 1\n\
+         gds_datatype = 0\nz_bottom_um = {}\nthickness_um = {thickness}\n\
+         sheet_resistance_ohm_per_sq = 0.1\netch_bias_um = 0.0\n",
+        height_um - thickness / 2.0
+    ))
+    .unwrap()
+}
+
 #[test]
 fn parallel_plates_meet_the_palmer_reference_under_edge_refinement() {
     // The `parallel-plates` case of `pex::benchmarks`: two aligned thin
@@ -2113,6 +2483,22 @@ fn parallel_plates_meet_the_palmer_reference_under_edge_refinement() {
         .map(|&edge| femtofarads(&ok(&geometry, &cells(edge)), "even plates"))
         .collect();
 
+    // The same 6 µm cells from the mesher, graded 0, 2, 4 and 6 times
+    // towards the edges of each plate: the cuts of the hand-graded sheets
+    // below, and their capacitance within 1.2e-8.
+    let mut meshed_cells = Vec::new();
+    for levels in [0, 2, 4, 6] {
+        let panels = ok(&geometry, &graded_cells(6.0, levels));
+        meshed_cells.push((
+            panels.panels.len(),
+            femtofarads(&panels, "graded plates from the mesher"),
+        ));
+    }
+    eprintln!(
+        "parallel plates from the mesher, 6 µm cells graded 0, 2, 4, 6 times (panels, fF) \
+         {meshed_cells:.4?}"
+    );
+
     // The 6 µm cells again, those along the edges halved 0, 2, 4 and 6
     // times towards the edge, down to 0.09 µm against the 0.25 µm gap.
     let mut edge_cells = Vec::new();
@@ -2132,23 +2518,38 @@ fn parallel_plates_meet_the_palmer_reference_under_edge_refinement() {
 
     // The hand-cut sheets at no refinement are the mesher's.
     assert!(relative_error(edge_cells[0].1, even_cells[0]) < KERNEL_RTOL);
+    // So is every hand-graded mesh the mesher's at the same grading, cut
+    // for cut: the same panels, their vertices rounded in database units
+    // rather than micrometres, which moves the capacitance by 1.2e-8.
+    for (hand, meshed) in edge_cells.iter().zip(&meshed_cells) {
+        assert_eq!(meshed.0, hand.0);
+        assert!(relative_error(meshed.1, hand.1) < 1e-7);
+    }
     // Every mesh refines the one before it, so the capacitance rises. It
     // already holds more than the uniform field between the plates, and
     // never more than the reference allows.
     assert!(even_cells.windows(2).all(|pair| pair[1] > pair[0]));
     assert!(edge_cells.windows(2).all(|pair| pair[1].1 > pair[0].1));
-    for &value in even_cells.iter().chain(edge_cells.iter().map(|(_, c)| c)) {
+    for &value in even_cells
+        .iter()
+        .chain(edge_cells.iter().map(|(_, c)| c))
+        .chain(meshed_cells.iter().map(|(_, c)| c))
+    {
         assert!(value > area.value, "{value}");
         assert!(value < finite.value, "{value}");
     }
     // Even cells miss the charge that crowds within a gap of the edges:
-    // 1.43% under the reference at 1.5 µm. Cells graded to the edge are
-    // inside its 1% band.
+    // 1.43% under the reference at 1.5 µm, outside its 1% band. Cells
+    // graded to the edge are inside it at level 6, 0.78% under: cut by
+    // hand or by the mesher alike.
     assert!(relative_error(even_cells[2], finite.value) < 0.015);
-    let last = edge_cells[3].1;
-    let measured = finite.compare(&case.id, last).unwrap();
-    assert!(measured.passed, "{measured:?}");
-    assert!(relative_error(last, finite.value) < 0.008);
+    assert!(!finite.compare(&case.id, even_cells[2]).unwrap().passed);
+    for last in [edge_cells[3].1, meshed_cells[3].1] {
+        let measured = finite.compare(&case.id, last).unwrap();
+        assert!(measured.passed, "{measured:?}");
+        assert!(relative_error(last, finite.value) < 0.008);
+    }
+    assert!(!finite.compare(&case.id, meshed_cells[2].1).unwrap().passed);
 }
 
 #[test]
@@ -2240,22 +2641,68 @@ fn coupled_strips_meet_the_homogeneous_limit_of_the_reference() {
     assert!(own_errors[4] < 0.005 && mutual_errors[4] < 0.02);
     assert!(relative_error(ground_last, own.value - mutual.value) < 0.01);
 
-    // The mesher's own even cells, half a width square, give what the
-    // hand-cut cells of the same width give.
-    let meshed = |length: f64| {
+    // The mesher's own cells, half a width square, graded 0 to 4 times
+    // towards every edge, the ends of the strips included. Across the
+    // strips the cells are the hand-cut ones; along them, where the
+    // difference of the two lengths removes the ends, the cells are
+    // finer and graded too. Each level gives what the hand-cut level
+    // gives, within 1e-3.
+    let meshed = |length: f64, levels: u32| {
         let strip = |y: f64, name: &str| shape("M1", name, rect(0.0, y, length, y + width));
-        let geometry = layout(
-            stackup(),
-            SurfaceConvention::ThinSheet,
-            vec![strip(0.0, "left"), strip(width + gap, "right")],
-        );
-        ok(&geometry, &cells(width / 2.0))
+        ok(
+            &layout(
+                stackup(),
+                SurfaceConvention::ThinSheet,
+                vec![strip(0.0, "left"), strip(width + gap, "right")],
+            ),
+            &graded_cells(width / 2.0, levels),
+        )
     };
-    // The M1 sheet lies at 0.65 µm.
-    let from_mesher = per_length(&meshed, 0.65, "meshed strips");
-    eprintln!("coupled strips from the mesher, pF/m: {from_mesher:.4?}");
-    assert!(relative_error(from_mesher.0, rows[0].0) < 1e-3);
-    assert!(relative_error(from_mesher.1, rows[0].1) < 1e-3);
+    let mut from_mesher = Vec::new();
+    for levels in 0..=4 {
+        let panels = (
+            meshed(8.0 * width, levels).panels.len(),
+            meshed(16.0 * width, levels).panels.len(),
+        );
+        // The M1 sheet lies at 0.65 µm.
+        let row = per_length(
+            &|length| meshed(length, levels),
+            0.65,
+            "graded strips from the mesher",
+        );
+        from_mesher.push((panels.0, panels.1, row));
+    }
+    eprintln!(
+        "coupled strips from the mesher, half a width cells graded 0 to 4 times (panels of 8 \
+         and 16 widths, self, mutual, ground) {from_mesher:.4?}"
+    );
+    for (levels, (hand, (_, _, meshed))) in rows.iter().zip(&from_mesher).enumerate() {
+        assert!(
+            relative_error(meshed.0, hand.0) < 1e-3,
+            "level {levels}: self {} against {}",
+            meshed.0,
+            hand.0
+        );
+        assert!(
+            relative_error(meshed.1, hand.1) < 1e-3,
+            "level {levels}: mutual {} against {}",
+            meshed.1,
+            hand.1
+        );
+    }
+    // The mesher at no grading misses both bands; at level 4 it is
+    // inside them, without a panel cut by hand.
+    for (reference, first, last) in [
+        (own, (from_mesher[0].2).0, (from_mesher[4].2).0),
+        (mutual, (from_mesher[0].2).1, (from_mesher[4].2).1),
+    ] {
+        assert!(
+            !reference.compare(&case.id, first).unwrap().passed,
+            "{reference:?}"
+        );
+        let measured = reference.compare(&case.id, last).unwrap();
+        assert!(measured.passed, "{measured:?}");
+    }
 }
 
 /// Two 2 by 2 µm sheets of four panels each, one over the other.
@@ -2970,6 +3417,59 @@ fn stratified_coupled_strips() {
         assert!(
             expected.compare(&case.id, last).unwrap().passed,
             "{name} {last}, expected {expected:?}"
+        );
+    }
+
+    // The same strips from the mesher, on a layer whose sheet lies on
+    // the dielectric: the base mesh of one cell a strip, graded 0, 2, 4
+    // and 6 times towards every edge, the ends included. Each level comes
+    // closer to the model, the first is outside both bands and the last
+    // inside them, with 288 panels a solve where the hand-cut level 6
+    // has 476 and 924.
+    let layers = sheet_stackup(w);
+    let mut meshed = Vec::new();
+    for levels in [0, 2, 4, 6] {
+        let strips = |n: usize| {
+            let strip =
+                |y: f64, name: &str| shape("SHEET", name, rect(0.0, y, w * n as f64, y + w));
+            ok(
+                &layout(
+                    &layers,
+                    SurfaceConvention::ThinSheet,
+                    vec![strip(0.0, "left"), strip(w + gap, "right")],
+                ),
+                &graded_cells(f64::INFINITY, levels),
+            )
+        };
+        let (short, long) = (strips(8), strips(16));
+        let panels = (short.panels.len(), long.panels.len());
+        let short = layered_solve(&short, &stack, 1., Backside::Ground).matrix;
+        let long = layered_solve(&long, &stack, 1., Backside::Ground).matrix;
+        let row = [
+            (long[0][0] - short[0][0]) * 1e12 / m(8. * w),
+            (short[0][1] - long[0][1]) * 1e12 / m(8. * w),
+        ];
+        eprintln!(
+            "stratified strips from the mesher, level {levels}, {panels:?} panels, (self, mutual) \
+             {row:.5?} pF/m"
+        );
+        meshed.push(row);
+    }
+    for (i, name) in ["self_per_length", "mutual_per_length"]
+        .into_iter()
+        .enumerate()
+    {
+        let expected = case.expected.iter().find(|r| r.quantity == name).unwrap();
+        let fit = model.iter().find(|r| r.quantity == name).unwrap().actual;
+        let distance = |row: &[f64; 2]| relative_error(row[i], fit);
+        assert!(meshed
+            .windows(2)
+            .all(|pair| distance(&pair[1]) < distance(&pair[0])));
+        assert!(!expected.compare(&case.id, meshed[0][i]).unwrap().passed);
+        assert!(
+            expected.compare(&case.id, meshed[3][i]).unwrap().passed,
+            "{name} {}, expected {expected:?}",
+            meshed[3][i]
         );
     }
 }

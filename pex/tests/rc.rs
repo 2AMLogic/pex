@@ -102,7 +102,14 @@ fn solved(shapes: Vec<Shape>, edge: f64, surface: SurfaceConvention) -> (PanelMe
         surface,
         shapes,
     };
-    let panels = cut_panels(&geometry, &PanelMeshControl { max_edge_um: edge }).unwrap();
+    let panels = cut_panels(
+        &geometry,
+        &PanelMeshControl {
+            max_edge_um: edge,
+            edge_grading: 0,
+        },
+    )
+    .unwrap();
     let medium = Medium {
         epsilon_r: EPSILON_R,
         boundary: Boundary::GroundPlane { z_um: 0.0 },

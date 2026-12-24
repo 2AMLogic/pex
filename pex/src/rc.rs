@@ -217,7 +217,8 @@
 //!         holes: Vec::new(),
 //!     }],
 //! };
-//! let panels = mesh(&geometry, &PanelMeshControl { max_edge_um: 2.5 }).unwrap();
+//! let panels =
+//!     mesh(&geometry, &PanelMeshControl { max_edge_um: 2.5, edge_grading: 0 }).unwrap();
 //! let medium = Medium {
 //!     epsilon_r: 3.9,
 //!     boundary: Boundary::GroundPlane { z_um: 0.0 },

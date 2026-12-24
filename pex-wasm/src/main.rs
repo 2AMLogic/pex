@@ -981,6 +981,7 @@ fn run_capacitance(req: CapacitanceRequest) -> Result<CapacitanceResponse, Strin
     };
     let mesh_control = CapMeshControl {
         max_edge_um: req.max_edge_um.unwrap_or(f64::INFINITY),
+        edge_grading: 0,
     };
     let panel_mesh =
         mesh_panels(&geometry, &mesh_control).map_err(|err| format!("panel mesh: {err}"))?;
