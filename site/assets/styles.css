@@ -146,6 +146,7 @@ textarea,
   font-size: 0.95rem;
   color: #ffffff;
   text-decoration: none;
+  white-space: nowrap;
 }
 .instrument-id:hover {
   color: var(--neon-orange);
@@ -181,6 +182,7 @@ textarea,
   color: var(--fog-400);
   border: 1px solid var(--night-700);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .mode-tab:hover {
@@ -212,6 +214,7 @@ textarea,
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -362,7 +365,8 @@ textarea,
 .ro-item {
   display: inline-flex;
   align-items: baseline;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 3px 5px;
   min-width: 0;
 }
 
@@ -419,6 +423,7 @@ textarea,
   background-color: var(--night-800);
   border: 1px solid var(--night-700);
   min-width: 0;
+  max-width: 100%;
 }
 
 .panel-header {
@@ -496,6 +501,15 @@ textarea,
 
 .matrix-body {
   padding: 8px 10px;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+#matrix-table-wrap {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
 }
 
@@ -728,5 +742,29 @@ textarea,
 @media (max-width: 1120px) {
   .workbench-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar-inner {
+    padding: 6px 10px;
+    gap: 6px 8px;
+  }
+  .instrument-tag {
+    display: none !important;
+  }
+  .mode-tabs {
+    width: 100%;
+    gap: 4px;
+  }
+  .mode-tab {
+    font-size: 10.5px;
+    padding: 4px 7px;
+  }
+  .page-shell {
+    padding: 6px 10px;
+  }
+  .ro-sub {
+    white-space: normal;
   }
 }
