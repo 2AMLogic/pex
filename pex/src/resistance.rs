@@ -1272,7 +1272,9 @@ fn check_terminals<'a>(terminals: impl Iterator<Item = &'a Terminal> + Clone) ->
 
 mod cut_cells;
 mod stitch;
-pub use stitch::{extract_multilayer, ViaCut};
+pub use stitch::{
+    extract_multilayer, solve_multilayer_field, MultilayerField, MultilayerFieldSample, ViaCut,
+};
 
 struct Converged {
     x: Vec<f64>,

@@ -776,102 +776,199 @@
       );
     });
 
-    // Interior potential & current-density vector field (single-layer)
+    // Precompute via cut boxes and callout rect so vector arrows & J_max never collide with them
+    let viaBoxRect = null;
+    const cutScreenBoxes = (geom.cuts || []).map((cut) => {
+      const hw = Math.max(cut.half_width_units * scale, 4.5);
+      return { sx: tx(cut.centre[0]), sy: ty(cut.centre[1]), hw };
+    });
+    if (geom.cuts && geom.cuts.length > 0) {
+      const c0 = geom.cuts[0];
+      const meanX = cutScreenBoxes.reduce((acc, c) => acc + c.sx, 0) / cutScreenBoxes.length;
+      const maxCutY = cutScreenBoxes.reduce((acc, c) => Math.max(acc, c.sy), 0);
+      const viaText = `${geom.cuts.length}x VIA (${c0.lower}<->${c0.upper}, ${c0.resistance_per_cut_ohm} Ohm)`;
+      const viaW = viaText.length * 6.1 + 12;
+      const viaBoxY = Math.min(H - 46, maxCutY + 14);
+      viaBoxRect = {
+        x: meanX - 0.5 * viaW,
+        y: viaBoxY,
+        w: viaW,
+        h: 16,
+        meanX,
+        text: viaText
+      };
+    }
+
+    // Interior potential & current-density vector field (single-layer and multilayer)
     if (resp.field && resp.field.samples && resp.field.samples.length > 0) {
       const fieldG = svgEl("g");
-      const peakJ = Math.max(resp.field.peak_current_density_a_per_unit, 1e-18);
       const samples = resp.field.samples;
-      const vecStride = Math.max(1, Math.floor(samples.length / 220));
-      const arrowLen = Math.max(6, Math.min(13, (W - padL - padR) / 36));
+      const isMulti = resp.extraction_kind === "multilayer";
+      let refPeakJ = Math.max(resp.field.peak_current_density_a_per_unit, 1e-18);
+      if (isMulti) {
+        // Use 92nd-percentile sheet |J| for vector scaling so local via-pinch spikes don't dwarf strap arrows
+        const sortedJ = samples
+          .map((s) => s.j_mag)
+          .filter((v) => v > 0)
+          .sort((a, b) => a - b);
+        if (sortedJ.length > 8) {
+          refPeakJ = Math.max(sortedJ[Math.floor(sortedJ.length * 0.92)], 1e-18);
+        }
+      }
 
-      samples.forEach((s, idx) => {
+      // Spatially uniform 2-D screen-space grid binning for clean, non-overlapping vector arrows
+      const binSize = isMulti ? 22 : 20;
+      const bins = new Map();
+      samples.forEach((s) => {
         const sx = tx(s.x);
         const sy = ty(s.y);
-        const normJ = Math.min(1, s.j_mag / peakJ);
-        const pot = Math.max(0, Math.min(1, s.potential_v));
-        const dotColor = pot > 0.5 ? "#3ee0e8" : "#ffa028";
-        fieldG.appendChild(
-          svgEl("circle", {
-            cx: sx.toFixed(1),
-            cy: sy.toFixed(1),
-            r: (1.05 + 1.1 * normJ).toFixed(2),
-            fill: dotColor,
-            "fill-opacity": (0.22 + 0.55 * normJ).toFixed(2)
-          })
-        );
-        if (idx % vecStride === 0 && s.j_mag > 0.04 * peakJ) {
-          const ux = s.jx / s.j_mag;
-          const uy = -s.jy / s.j_mag;
-          const len = arrowLen * (0.38 + 0.62 * normJ);
-          const x2 = sx + ux * len;
-          const y2 = sy + uy * len;
-          const stroke = normJ > 0.62 ? "#ffa028" : "#3ee0e8";
-          fieldG.appendChild(
-            svgEl("line", {
-              x1: (sx - ux * 0.25 * len).toFixed(1),
-              y1: (sy - uy * 0.25 * len).toFixed(1),
-              x2: x2.toFixed(1),
-              y2: y2.toFixed(1),
-              stroke,
-              "stroke-width": (0.9 + 0.9 * normJ).toFixed(2),
-              "stroke-opacity": (0.45 + 0.5 * normJ).toFixed(2)
-            })
-          );
+        if (s.j_mag <= 0.035 * refPeakJ) return;
+        for (const cb of cutScreenBoxes) {
+          if (Math.abs(sx - cb.sx) < cb.hw + 6 && Math.abs(sy - cb.sy) < cb.hw + 6) {
+            return;
+          }
+        }
+        if (
+          viaBoxRect &&
+          sx >= viaBoxRect.x - 4 &&
+          sx <= viaBoxRect.x + viaBoxRect.w + 4 &&
+          sy >= viaBoxRect.y - 4 &&
+          sy <= viaBoxRect.y + viaBoxRect.h + 4
+        ) {
+          return;
+        }
+        const gx = Math.floor(sx / binSize);
+        const gy = Math.floor(sy / binSize);
+        const key = `${gx}:${gy}`;
+        const cxBin = (gx + 0.5) * binSize;
+        const cyBin = (gy + 0.5) * binSize;
+        const dist2 = (sx - cxBin) * (sx - cxBin) + (sy - cyBin) * (sy - cyBin);
+        const prev = bins.get(key);
+        if (
+          !prev ||
+          (isMulti && s.j_mag > prev.s.j_mag * 1.12) ||
+          (!isMulti && dist2 < prev.dist2)
+        ) {
+          bins.set(key, { s, sx, sy, dist2 });
         }
       });
 
-      // Mark peak current density hotspot
-      const px = tx(resp.field.peak_location[0]);
-      const py = ty(resp.field.peak_location[1]);
-      fieldG.appendChild(
-        svgEl("circle", {
-          cx: px.toFixed(1),
-          cy: py.toFixed(1),
-          r: 6,
-          fill: "none",
-          stroke: "#ffa028",
-          "stroke-width": 1.5
-        })
-      );
-      const tagText = `J_max (${fmtNum(resp.field.peak_current_density_a_per_unit, 3)} A/u)`;
-      const tagW = tagText.length * 6.2 + 10;
-      const tagX = px + 10 + tagW > W - 14 ? px - tagW - 10 : px + 10;
-      const tagY = py - 20 < 30 ? py + 8 : py - 21;
-      fieldG.appendChild(
-        svgEl("rect", {
-          x: tagX.toFixed(1),
-          y: tagY.toFixed(1),
-          width: tagW.toFixed(1),
-          height: 16,
-          fill: "#10141b",
-          stroke: "#ffa028",
-          "stroke-width": 1
-        })
-      );
-      fieldG.appendChild(
-        svgEl(
-          "text",
-          {
-            x: (tagX + 5).toFixed(1),
-            y: (tagY + 11.2).toFixed(1),
-            fill: "#ffa028",
-            "font-family": MONO_FONT,
-            "font-size": 9.8,
-            "font-weight": 700
-          },
-          tagText
-        )
-      );
+      // Subtle potential dots only on non-multilayer background mesh (kept tiny so arrows never look backward)
+      if (!isMulti) {
+        samples.forEach((s) => {
+          const sx = tx(s.x);
+          const sy = ty(s.y);
+          const pot = Math.max(0, Math.min(1, s.potential_v));
+          const dotColor = pot > 0.5 ? "#3ee0e8" : "#ffa028";
+          fieldG.appendChild(
+            svgEl("circle", {
+              cx: sx.toFixed(1),
+              cy: sy.toFixed(1),
+              r: "0.75",
+              fill: dotColor,
+              "fill-opacity": "0.18"
+            })
+          );
+        });
+      }
+
+      // Crisp centered current-density vector arrows with explicit directional arrowheads
+      const maxArrowLen = isMulti ? 13.5 : 12.5;
+      for (const { s, sx, sy } of bins.values()) {
+        const normJ = Math.min(1, s.j_mag / refPeakJ);
+        const ux = s.jx / s.j_mag;
+        const uy = -s.jy / s.j_mag;
+        const len = maxArrowLen * (0.52 + 0.48 * normJ);
+        const tailX = sx - ux * 0.46 * len;
+        const tailY = sy - uy * 0.46 * len;
+        const tipX = sx + ux * 0.54 * len;
+        const tipY = sy + uy * 0.54 * len;
+        const headL = Math.max(3.4, Math.min(5.0, 0.42 * len));
+        const headW = 0.56 * headL;
+        const shaftEndX = tipX - ux * (headL * 0.72);
+        const shaftEndY = tipY - uy * (headL * 0.72);
+
+        let color = normJ > 0.62 ? "#ffa028" : "#3ee0e8";
+        if (isMulti && typeof s.layer === "number") {
+          color = layerPalette(geom.layers[s.layer] && geom.layers[s.layer].name, s.layer).stroke;
+        }
+        const opacity = (0.62 + 0.36 * normJ).toFixed(2);
+        fieldG.appendChild(
+          svgEl("line", {
+            x1: tailX.toFixed(1),
+            y1: tailY.toFixed(1),
+            x2: shaftEndX.toFixed(1),
+            y2: shaftEndY.toFixed(1),
+            stroke: color,
+            "stroke-width": (1.05 + 0.75 * normJ).toFixed(2),
+            "stroke-linecap": "round",
+            "stroke-opacity": opacity
+          })
+        );
+        const w1x = tipX - ux * headL - uy * headW;
+        const w1y = tipY - uy * headL + ux * headW;
+        const w2x = tipX - ux * headL + uy * headW;
+        const w2y = tipY - uy * headL - ux * headW;
+        fieldG.appendChild(
+          svgEl("polygon", {
+            points: `${tipX.toFixed(1)},${tipY.toFixed(1)} ${w1x.toFixed(1)},${w1y.toFixed(1)} ${w2x.toFixed(1)},${w2y.toFixed(1)}`,
+            fill: color,
+            "fill-opacity": opacity
+          })
+        );
+      }
+
+      // Mark peak current density hotspot on single-layer presets
+      if (!isMulti) {
+        const px = tx(resp.field.peak_location[0]);
+        const py = ty(resp.field.peak_location[1]);
+        fieldG.appendChild(
+          svgEl("circle", {
+            cx: px.toFixed(1),
+            cy: py.toFixed(1),
+            r: 6,
+            fill: "none",
+            stroke: "#ffa028",
+            "stroke-width": 1.5
+          })
+        );
+        const tagText = `J_max (${fmtNum(resp.field.peak_current_density_a_per_unit, 3)} A/u)`;
+        const tagW = tagText.length * 6.2 + 10;
+        const tagX = px + 10 + tagW > W - 14 ? px - tagW - 10 : px + 10;
+        const tagY = py - 20 < 30 ? py + 8 : py - 21;
+        fieldG.appendChild(
+          svgEl("rect", {
+            x: tagX.toFixed(1),
+            y: tagY.toFixed(1),
+            width: tagW.toFixed(1),
+            height: 16,
+            fill: "#10141b",
+            stroke: "#ffa028",
+            "stroke-width": 1
+          })
+        );
+        fieldG.appendChild(
+          svgEl(
+            "text",
+            {
+              x: (tagX + 5).toFixed(1),
+              y: (tagY + 11.2).toFixed(1),
+              fill: "#ffa028",
+              "font-family": MONO_FONT,
+              "font-size": 9.8,
+              "font-weight": 700
+            },
+            tagText
+          )
+        );
+      }
       svg.appendChild(fieldG);
     }
 
     // Explicit via cuts
-    if (geom.cuts && geom.cuts.length > 0) {
+    if (geom.cuts && geom.cuts.length > 0 && viaBoxRect) {
       const cutG = svgEl("g");
-      geom.cuts.forEach((cut) => {
-        const hw = Math.max(cut.half_width_units * scale, 4.5);
-        const sx = tx(cut.centre[0]);
-        const sy = ty(cut.centre[1]);
+      cutScreenBoxes.forEach(({ sx, sy, hw }) => {
         cutG.appendChild(
           svgEl("rect", {
             x: (sx - hw).toFixed(1),
@@ -904,19 +1001,12 @@
           })
         );
       });
-      const c0 = geom.cuts[0];
-      const meanX =
-        geom.cuts.reduce((acc, c) => acc + tx(c.centre[0]), 0) / geom.cuts.length;
-      const maxCutY = geom.cuts.reduce((acc, c) => Math.max(acc, ty(c.centre[1])), 0);
-      const viaText = `${geom.cuts.length}x VIA (${c0.lower}<->${c0.upper}, ${c0.resistance_per_cut_ohm} Ohm)`;
-      const viaW = viaText.length * 6.1 + 12;
-      const viaBoxY = Math.min(H - 46, maxCutY + 14);
       cutG.appendChild(
         svgEl("rect", {
-          x: (meanX - 0.5 * viaW).toFixed(1),
-          y: viaBoxY.toFixed(1),
-          width: viaW.toFixed(1),
-          height: 16,
+          x: viaBoxRect.x.toFixed(1),
+          y: viaBoxRect.y.toFixed(1),
+          width: viaBoxRect.w.toFixed(1),
+          height: viaBoxRect.h,
           fill: "#10141b",
           stroke: "#ffa028",
           "stroke-width": 1
@@ -926,15 +1016,15 @@
         svgEl(
           "text",
           {
-            x: meanX.toFixed(1),
-            y: (viaBoxY + 11.2).toFixed(1),
+            x: viaBoxRect.meanX.toFixed(1),
+            y: (viaBoxRect.y + 11.2).toFixed(1),
             fill: "#ffa028",
             "text-anchor": "middle",
             "font-family": MONO_FONT,
             "font-size": 9.6,
             "font-weight": 700
           },
-          viaText
+          viaBoxRect.text
         )
       );
       svg.appendChild(cutG);
@@ -1250,18 +1340,113 @@
     }
     svg.appendChild(panelG);
 
-    // Conductor centroids & labels
-    const condCentroids = {};
-    geom.shapes.forEach((sh, idx) => {
-      let sx = 0;
-      let sy = 0;
-      for (const pt of sh.outline_um) {
-        sx += pt[0];
-        sy += pt[1];
+    // Helper: 2-D ray-casting point-in-ring test in layout um coordinates
+    function pointInRing(pt, ring) {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = ring[i][0], yi = ring[i][1];
+        const xj = ring[j][0], yj = ring[j][1];
+        const intersect =
+          yi > pt[1] !== yj > pt[1] &&
+          pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi;
+        if (intersect) inside = !inside;
       }
-      const mx = tx(sx / sh.outline_um.length);
-      const my = ty(sy / sh.outline_um.length);
-      condCentroids[sh.conductor] = [mx, my + (idx % 2 === 1 && geom.shapes.length === 2 && Math.abs(sx) < 1e-6 ? 14 : 0)];
+      return inside;
+    }
+
+    function pointOnSolidShape(pt, sh) {
+      if (!sh || !pointInRing(pt, sh.outline_um)) return false;
+      for (const hole of sh.holes_um || []) {
+        if (pointInRing(pt, hole)) return false;
+      }
+      return true;
+    }
+
+    // Anchor each conductor label onto solid metal panels of that conductor
+    // (never inside an interior cutout hole, and separated from sibling anchors)
+    const condCentroids = {};
+    const placedScreenAnchors = [];
+    resp.conductors.forEach((cond) => {
+      const sh = geom.shapes.find((s) => s.conductor === cond);
+      const cPanels = facePanels.filter(
+        (p) => p.conductor === cond && p.surface !== "bottom"
+      );
+      const usePanels = cPanels.length > 0 ? cPanels : facePanels.filter((p) => p.conductor === cond);
+
+      const candidatesUm = [];
+      let shMidX = midX;
+      let shMidY = midY;
+      if (sh && sh.outline_um.length > 0) {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const pt of sh.outline_um) {
+          x0 = Math.min(x0, pt[0]);
+          y0 = Math.min(y0, pt[1]);
+          x1 = Math.max(x1, pt[0]);
+          y1 = Math.max(y1, pt[1]);
+        }
+        shMidX = 0.5 * (x0 + x1);
+        shMidY = 0.5 * (y0 + y1);
+        if (pointOnSolidShape([shMidX, shMidY], sh)) {
+          candidatesUm.push({ pt: [shMidX, shMidY], bonus: 40 });
+        }
+        // If shape has holes (e.g. slotted ring), add centers of top/bottom/side solid strips
+        for (const hole of sh.holes_um || []) {
+          let hx0 = Infinity, hy0 = Infinity, hx1 = -Infinity, hy1 = -Infinity;
+          for (const hp of hole) {
+            hx0 = Math.min(hx0, hp[0]);
+            hy0 = Math.min(hy0, hp[1]);
+            hx1 = Math.max(hx1, hp[0]);
+            hy1 = Math.max(hy1, hp[1]);
+          }
+          const topStrip = [shMidX, 0.5 * (hy1 + y1)];
+          const botStrip = [shMidX, 0.5 * (y0 + hy0)];
+          const leftStrip = [0.5 * (x0 + hx0), shMidY];
+          const rightStrip = [0.5 * (hx1 + x1), shMidY];
+          if (y1 - hy1 > 0.4 && pointOnSolidShape(topStrip, sh)) {
+            candidatesUm.push({ pt: topStrip, bonus: 34 });
+          }
+          if (hy0 - y0 > 0.4 && pointOnSolidShape(botStrip, sh)) {
+            candidatesUm.push({ pt: botStrip, bonus: 30 });
+          }
+          if (hx0 - x0 > 0.4 && pointOnSolidShape(leftStrip, sh)) {
+            candidatesUm.push({ pt: leftStrip, bonus: 14 });
+          }
+          if (x1 - hx1 > 0.4 && pointOnSolidShape(rightStrip, sh)) {
+            candidatesUm.push({ pt: rightStrip, bonus: 14 });
+          }
+        }
+      }
+
+      for (const p of usePanels) {
+        let px = 0, py = 0;
+        for (const v of p.vertices_um) {
+          px += v[0];
+          py += v[1];
+        }
+        const n = Math.max(1, p.vertices_um.length);
+        candidatesUm.push({ pt: [px / n, py / n], bonus: 10 });
+      }
+
+      let bestScreen = [tx(shMidX), ty(shMidY)];
+      let bestScore = -Infinity;
+      for (const cand of candidatesUm) {
+        const sx = tx(cand.pt[0]);
+        const sy = ty(cand.pt[1]);
+        let minDist = 140;
+        for (const prev of placedScreenAnchors) {
+          const d = Math.hypot(sx - prev[0], (sy - prev[1]) * 1.4);
+          if (d < minDist) minDist = d;
+        }
+        const symPenalty = Math.abs(cand.pt[0] - shMidX) * scale * 0.28;
+        const collisionPenalty = minDist < 28 ? -240 + minDist * 4 : Math.min(80, minDist * 0.55);
+        const score = cand.bonus + collisionPenalty - symPenalty;
+        if (score > bestScore) {
+          bestScore = score;
+          bestScreen = [sx, sy];
+        }
+      }
+      condCentroids[cond] = bestScreen;
+      placedScreenAnchors.push(bestScreen);
     });
 
     // Coupling callout lines between top pairs
@@ -1296,19 +1481,17 @@
       const text = `${cond} (${condLayerMap[cond] || "C" + idx})`;
       const bw = text.length * 6.3 + 12;
       const bx = Math.max(8, Math.min(splitX - bw - 8, pt[0] - 0.5 * bw));
-      const by = pt[1] - 9 + (geom.shapes.length === 2 && Math.hypot(
-        (condCentroids[resp.conductors[0]] || [0,0])[0] - (condCentroids[resp.conductors[1]] || [0,0])[0],
-        (condCentroids[resp.conductors[0]] || [0,0])[1] - (condCentroids[resp.conductors[1]] || [0,0])[1]
-      ) < 22 ? (idx === 0 ? -24 : 24) : 0);
+      const by = Math.max(26, Math.min(H - 24, pt[1] - 9));
       labelG.appendChild(
         svgEl("rect", {
           x: bx.toFixed(1),
           y: by.toFixed(1),
           width: bw.toFixed(1),
           height: 17,
-          fill: "#10141b",
+          fill: "#0b0e13",
+          "fill-opacity": "0.94",
           stroke: pal.stroke,
-          "stroke-width": 1
+          "stroke-width": 1.1
         })
       );
       labelG.appendChild(
@@ -1321,7 +1504,11 @@
             "text-anchor": "middle",
             "font-family": MONO_FONT,
             "font-size": 9.8,
-            "font-weight": 600
+            "font-weight": 600,
+            "paint-order": "stroke",
+            stroke: "#0b0e13",
+            "stroke-width": 3,
+            "stroke-linejoin": "round"
           },
           text
         )
@@ -1332,6 +1519,9 @@
     // Right pane: Z-Stackup cross-section
     const sx0 = splitX + 16;
     const sw = W - sx0 - 16;
+    const boxX = sx0 + 36;
+    const boxW = sw - 42;
+    const boxRight = boxX + boxW;
     svg.appendChild(
       svgEl(
         "text",
@@ -1354,12 +1544,13 @@
     const zToY = (z) => zBotY - ((z - zMin) / (zMax - zMin)) * (zBotY - zTopY);
 
     const stackG = svgEl("g");
+    const zTickCandidates = [];
     if (geom.dielectrics.length === 0) {
       stackG.appendChild(
         svgEl("rect", {
-          x: sx0 + 36,
+          x: boxX,
           y: zTopY,
-          width: sw - 42,
+          width: boxW,
           height: zBotY - zTopY,
           fill: "#10141b",
           stroke: "#232a36"
@@ -1369,15 +1560,24 @@
         svgEl(
           "text",
           {
-            x: sx0 + 44,
-            y: zTopY + 18,
+            x: boxX + 8,
+            y: zTopY + 15,
             fill: "#8d97a5",
             "font-family": MONO_FONT,
-            "font-size": 9.5
+            "font-size": 9.2
           },
-          "Homogeneous dielectric"
+          "Homogeneous medium"
         )
       );
+      if (typeof geom.ground_z_um === "number") {
+        zTickCandidates.push(geom.ground_z_um);
+      } else {
+        zTickCandidates.push(zMin);
+      }
+      geom.conductor_layers.forEach((cl) => {
+        zTickCandidates.push(cl.z_bottom_um, cl.z_top_um);
+      });
+      zTickCandidates.push(Number(zMax.toFixed(1)));
     } else {
       geom.dielectrics.forEach((d) => {
         const y1 = zToY(d.z_top_um);
@@ -1385,57 +1585,110 @@
         const lossy = d.conductivity_s_per_m > 0;
         stackG.appendChild(
           svgEl("rect", {
-            x: sx0 + 36,
+            x: boxX,
             y: y1.toFixed(1),
-            width: sw - 42,
+            width: boxW,
             height: Math.max(2, y2 - y1).toFixed(1),
             fill: lossy ? "rgba(255, 160, 40, 0.11)" : "rgba(62, 224, 232, 0.07)",
             stroke: "#232a36"
           })
         );
-        const label = lossy
-          ? `er=${d.epsilon_r} sigma=${fmtNum(d.conductivity_s_per_m, 3)} S/m`
-          : `er=${d.epsilon_r}`;
-        if (y2 - y1 >= 15) {
+        // Left-aligned dielectric labels inside left column of stackup box
+        const slabH = y2 - y1;
+        if (lossy && slabH >= 32) {
+          const ym = 0.5 * (y1 + y2);
           stackG.appendChild(
             svgEl(
               "text",
               {
-                x: sx0 + 42,
+                x: boxX + 6,
+                y: (ym - 3).toFixed(1),
+                fill: "#ffa028",
+                "font-family": MONO_FONT,
+                "font-size": 9.1
+              },
+              `er=${d.epsilon_r}`
+            )
+          );
+          stackG.appendChild(
+            svgEl(
+              "text",
+              {
+                x: boxX + 6,
+                y: (ym + 9).toFixed(1),
+                fill: "#ffa028",
+                "font-family": MONO_FONT,
+                "font-size": 8.9
+              },
+              `sigma=${fmtNum(d.conductivity_s_per_m, 3)} S/m`
+            )
+          );
+        } else if (slabH >= 14) {
+          const label = lossy
+            ? `er=${d.epsilon_r} (${fmtNum(d.conductivity_s_per_m, 3)} S/m)`
+            : `er=${d.epsilon_r}`;
+          stackG.appendChild(
+            svgEl(
+              "text",
+              {
+                x: boxX + 6,
                 y: (0.5 * (y1 + y2) + 3).toFixed(1),
                 fill: lossy ? "#ffa028" : "#8d97a5",
                 "font-family": MONO_FONT,
-                "font-size": 9.2
+                "font-size": 9.1
               },
               label
             )
           );
         }
-        stackG.appendChild(
-          svgEl(
-            "text",
-            {
-              x: sx0 + 32,
-              y: (y1 + 3).toFixed(1),
-              fill: "#8d97a5",
-              "text-anchor": "end",
-              "font-family": MONO_FONT,
-              "font-size": 8.8
-            },
-            `${d.z_top_um.toFixed(1)}`
-          )
-        );
+        zTickCandidates.push(d.z_bottom_um, d.z_top_um);
       });
     }
+
+    // Left Z-axis elevation ticks (deduplicated & collision-filtered, rendered for all media)
+    const uniqueZ = Array.from(new Set(zTickCandidates.map((z) => Number(z.toFixed(2))))).sort(
+      (a, b) => a - b
+    );
+    const placedTickYs = [];
+    uniqueZ.forEach((zv) => {
+      const tyTick = zToY(zv);
+      if (tyTick < zTopY - 2 || tyTick > zBotY + 2) return;
+      if (placedTickYs.some((py) => Math.abs(py - tyTick) < 11)) return;
+      placedTickYs.push(tyTick);
+      stackG.appendChild(
+        svgEl("line", {
+          x1: boxX - 3,
+          y1: tyTick.toFixed(1),
+          x2: boxX,
+          y2: tyTick.toFixed(1),
+          stroke: "#8d97a5",
+          "stroke-width": 1
+        })
+      );
+      stackG.appendChild(
+        svgEl(
+          "text",
+          {
+            x: boxX - 5,
+            y: (tyTick + 3).toFixed(1),
+            fill: "#8d97a5",
+            "text-anchor": "end",
+            "font-family": MONO_FONT,
+            "font-size": 8.8
+          },
+          zv.toFixed(1)
+        )
+      );
+    });
 
     // Ground plane bar if grounded
     if (typeof geom.ground_z_um === "number") {
       const gy = zToY(geom.ground_z_um);
       stackG.appendChild(
         svgEl("line", {
-          x1: sx0 + 32,
+          x1: boxX - 4,
           y1: gy.toFixed(1),
-          x2: sx0 + sw - 4,
+          x2: boxRight + 2,
           y2: gy.toFixed(1),
           stroke: "#3ee0e8",
           "stroke-width": 2.2
@@ -1445,7 +1698,7 @@
         svgEl(
           "text",
           {
-            x: sx0 + 38,
+            x: boxX + 2,
             y: (gy + 14).toFixed(1),
             fill: "#3ee0e8",
             "font-family": MONO_FONT,
@@ -1457,18 +1710,26 @@
       );
     }
 
-    // Conductor elevation bars in cross-section
+    // Conductor elevation bars & pill-haloed labels in right lane of stackup box
+    const nCondLayers = geom.conductor_layers.length;
     geom.conductor_layers.forEach((cl, idx) => {
       const pal = layerPalette(cl.name, idx);
       const yTop = zToY(cl.z_top_um);
       const yBot = zToY(cl.z_bottom_um);
-      const barH = Math.max(4, yBot - yTop);
-      const bx = sx0 + 52 + idx * 58;
+      const barH = Math.max(5, yBot - yTop);
+      const barW = nCondLayers <= 1 ? 54 : 44;
+      const rightLaneStart = boxX + 56;
+      const rightLaneW = Math.max(barW, boxRight - 8 - rightLaneStart);
+      const bx =
+        nCondLayers <= 1
+          ? boxRight - barW - 16
+          : rightLaneStart +
+            (idx / Math.max(1, nCondLayers - 1)) * Math.max(0, rightLaneW - barW);
       stackG.appendChild(
         svgEl("rect", {
-          x: bx,
+          x: bx.toFixed(1),
           y: yTop.toFixed(1),
-          width: 46,
+          width: barW,
           height: barH.toFixed(1),
           fill: pal.stroke,
           "fill-opacity": 0.85,
@@ -1476,19 +1737,38 @@
           "stroke-width": 0.8
         })
       );
+      const clText = `${cl.name} (${cl.z_bottom_um.toFixed(1)}-${cl.z_top_um.toFixed(1)})`;
+      const pillW = clText.length * 5.9 + 8;
+      const cxLabel = Math.min(
+        boxRight - 3 - 0.5 * pillW,
+        Math.max(boxX + 46 + 0.5 * pillW, bx + 0.5 * barW)
+      );
+      const pillY = Math.max(zTopY + 2, yTop - 16);
+      stackG.appendChild(
+        svgEl("rect", {
+          x: (cxLabel - 0.5 * pillW).toFixed(1),
+          y: pillY.toFixed(1),
+          width: pillW.toFixed(1),
+          height: 13.5,
+          fill: "#0b0e13",
+          "fill-opacity": "0.92",
+          stroke: "#232a36",
+          "stroke-width": 0.8
+        })
+      );
       stackG.appendChild(
         svgEl(
           "text",
           {
-            x: bx + 23,
-            y: (yTop - 4).toFixed(1),
+            x: cxLabel.toFixed(1),
+            y: (pillY + 9.8).toFixed(1),
             fill: pal.stroke,
             "text-anchor": "middle",
             "font-family": MONO_FONT,
-            "font-size": 9.5,
+            "font-size": 9.1,
             "font-weight": 700
           },
-          `${cl.name} (${cl.z_bottom_um.toFixed(1)}-${cl.z_top_um.toFixed(1)})`
+          clText
         )
       );
     });

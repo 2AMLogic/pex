@@ -2,11 +2,31 @@
 
 use super::cut_cells::{Landing, Node};
 use super::{
-    check_coordinate, check_mesh_control, check_terminals, layer_mesh, reduce, Conductor, Contact,
-    Error, Link, Mesh, MeshControl, NodalSystem, Point, Solver, TerminalNetwork, EAST, MAX_CELLS,
-    NORTH,
+    check_coordinate, check_mesh_control, check_terminals, layer_mesh, reduce, solve_interior,
+    Conductor, Contact, Error, Link, Mesh, MeshControl, NodalSystem, Point, Solver,
+    TerminalNetwork, EAST, MAX_CELLS, NORTH,
 };
 use crate::stackup::ViaLayer;
+
+/// Solved potential and sheet current density at one cell of a multilayer extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultilayerFieldSample {
+    /// Zero-based layer index in the `layers` slice passed to [`solve_multilayer_field`].
+    pub layer: usize,
+    /// Cell centroid in layout coordinate units.
+    pub centre: (f64, f64),
+    /// Nodal potential in volts.
+    pub potential: f64,
+    /// Sheet current density `[jx, jy]` in amperes per coordinate unit of width.
+    pub current_density: [f64; 2],
+}
+
+/// Solved multilayer interior field and terminal currents under prescribed terminal voltages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultilayerField {
+    pub samples: Vec<MultilayerFieldSample>,
+    pub terminal_current: Vec<f64>,
+}
 
 /// One square cut centred at an integer layout coordinate. `layer` supplies
 /// the two conductor names, the physical width and the resistance of this cut.
@@ -41,6 +61,108 @@ pub fn extract_multilayer(
     mesh: &MeshControl,
     solver: &Solver,
 ) -> Result<TerminalNetwork, Error> {
+    let assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    reduce(
+        &assembled.circuit,
+        assembled.names,
+        assembled.cells,
+        1.0,
+        solver,
+    )
+}
+
+/// Solves the coupled multilayer potentials and per-layer sheet current densities
+/// under prescribed `terminal_voltages` (one voltage per external terminal, in
+/// layer-then-terminal input order).
+pub fn solve_multilayer_field(
+    layers: &[(&str, &Conductor)],
+    cuts: &[ViaCut<'_>],
+    dbu_um: f64,
+    mesh: &MeshControl,
+    solver: &Solver,
+    terminal_voltages: &[f64],
+) -> Result<MultilayerField, Error> {
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    let ports = assembled.ports;
+    assert_eq!(
+        terminal_voltages.len(),
+        ports,
+        "one voltage per external terminal"
+    );
+    let mut b = vec![0.0; assembled.circuit.diag.len()];
+    for c in &assembled.circuit.contacts {
+        b[c.cell] += c.g * terminal_voltages[c.terminal];
+    }
+    let solved = solve_interior(&assembled.circuit, solver, &b, "multilayer_field")?;
+
+    let mut terminal_current = vec![0.0; ports];
+    for c in &assembled.circuit.contacts {
+        terminal_current[c.terminal] +=
+            c.g * (terminal_voltages[c.terminal] - solved.x[c.cell]);
+    }
+    for &Link { a, b: tb, g } in &assembled.circuit.terminal_links {
+        let i_ab = g * (terminal_voltages[a] - terminal_voltages[tb]);
+        terminal_current[a] += i_ab;
+        terminal_current[tb] -= i_ab;
+    }
+
+    let total_unknowns: usize = assembled.layers.iter().map(|l| l.mesh.centres.len()).sum();
+    let mut samples = Vec::with_capacity(total_unknowns);
+    for (layer_idx, entry) in assembled.layers.iter().enumerate() {
+        let n_cells = entry.mesh.centres.len();
+        let mut cell_potential = Vec::with_capacity(n_cells);
+        for k in 0..n_cells {
+            let root = assembled.nodes.root(entry.cell_base + k);
+            let pot = if root < ports {
+                terminal_voltages[root]
+            } else if let Some(u) = assembled.interior_ids[root - ports] {
+                solved.x[u]
+            } else {
+                0.0
+            };
+            cell_potential.push(pot);
+        }
+        let layer_v = &terminal_voltages[entry.port_base..entry.port_base + entry.port_count];
+        let j_vec = entry.mesh.current_density(&cell_potential, layer_v);
+        for k in 0..n_cells {
+            samples.push(MultilayerFieldSample {
+                layer: layer_idx,
+                centre: entry.mesh.centres[k],
+                potential: cell_potential[k],
+                current_density: j_vec[k],
+            });
+        }
+    }
+
+    Ok(MultilayerField {
+        samples,
+        terminal_current,
+    })
+}
+
+struct AssembledLayer {
+    mesh: Mesh,
+    cell_base: usize,
+    port_base: usize,
+    port_count: usize,
+}
+
+struct AssembledMultilayer {
+    names: Vec<String>,
+    ports: usize,
+    cells: usize,
+    nodes: NodeGroups,
+    interior_ids: Vec<Option<usize>>,
+    circuit: Circuit,
+    layers: Vec<AssembledLayer>,
+}
+
+fn assemble_multilayer(
+    layers: &[(&str, &Conductor)],
+    cuts: &[ViaCut<'_>],
+    dbu_um: f64,
+    mesh: &MeshControl,
+) -> Result<AssembledMultilayer, Error> {
     if !dbu_um.is_finite() || dbu_um <= 0.0 {
         return Err(Error::InvalidCoordinateScale(dbu_um));
     }
@@ -73,6 +195,7 @@ pub fn extract_multilayer(
     let mut touched = vec![false; footprints.len()];
     let mut cells = 0;
     let mut port_base = 0;
+    let mut assembled_layers = Vec::with_capacity(layers.len());
     for &(name, conductor) in layers {
         let mut landings: Vec<_> = footprints
             .iter()
@@ -103,7 +226,14 @@ pub fn extract_multilayer(
             }
         }
         append_sheet(&layer, cell_base, port_base, &mut links);
-        port_base += conductor.terminals.len();
+        let port_count = conductor.terminals.len();
+        assembled_layers.push(AssembledLayer {
+            mesh: layer,
+            cell_base,
+            port_base,
+            port_count,
+        });
+        port_base += port_count;
     }
     if let Some(end) = touched.iter().position(|hit| !hit) {
         return Err(Error::MissingLanding {
@@ -111,8 +241,16 @@ pub fn extract_multilayer(
             layer: footprints[end].0.clone(),
         });
     }
-    let circuit = Circuit::assemble(&mut nodes, ports, links);
-    reduce(&circuit, names, cells, 1.0, solver)
+    let (circuit, interior_ids) = Circuit::assemble(&mut nodes, ports, links);
+    Ok(AssembledMultilayer {
+        names,
+        ports,
+        cells,
+        nodes,
+        interior_ids,
+        circuit,
+        layers: assembled_layers,
+    })
 }
 
 /// Emit each finite-volume branch once, in siemens.
@@ -175,7 +313,11 @@ struct Circuit {
 }
 
 impl Circuit {
-    fn assemble(nodes: &mut NodeGroups, ports: usize, links: Vec<Link>) -> Self {
+    fn assemble(
+        nodes: &mut NodeGroups,
+        ports: usize,
+        links: Vec<Link>,
+    ) -> (Self, Vec<Option<usize>>) {
         let mut circuit = Self::default();
         let mut interior_ids = vec![None; nodes.0.len() - ports];
         for Link { a, b, g } in links {
@@ -210,7 +352,7 @@ impl Circuit {
                 });
             }
         }
-        circuit
+        (circuit, interior_ids)
     }
 }
 

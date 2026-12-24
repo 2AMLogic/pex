@@ -15,8 +15,9 @@ use pex::capacitance::{
     StratifiedMedium, Surface, SurfaceConvention,
 };
 use pex::resistance::{
-    extract, extract_multilayer, Conductor, Diagnostics, MeshControl as ResMeshControl, Point,
-    RefineRegion, Solver as ResSolver, Terminal, TerminalNetwork, ViaCut,
+    extract, extract_multilayer, solve_multilayer_field, Conductor, Diagnostics,
+    MeshControl as ResMeshControl, Point, RefineRegion, Solver as ResSolver, Terminal,
+    TerminalNetwork, ViaCut,
 };
 use pex::spice::{
     node_names, write_rc_subckt, write_report, write_subckt, Multilayer, Network as SpiceNetwork,
@@ -250,6 +251,8 @@ struct FieldOut {
 
 #[derive(Debug, Serialize)]
 struct FieldSampleOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer: Option<usize>,
     x: f64,
     y: f64,
     potential_v: f64,
@@ -655,11 +658,19 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
         let network: TerminalNetwork =
             extract_multilayer(&named_layers, &via_cuts, req.dbu_um, &mesh, &solver)
                 .map_err(|err| format!("multilayer resistance: {err}"))?;
+        let field = compute_multilayer_field(
+            &network,
+            &named_layers,
+            &via_cuts,
+            req.dbu_um,
+            &mesh,
+            &solver,
+        );
         let multilayer = Multilayer::new(&network, &named_layers, &via_cuts, req.dbu_um);
         resistance_response(
             &multilayer,
             "multilayer",
-            None,
+            field,
             req.subckt_name,
             req.dbu_um,
             geometry,
@@ -789,13 +800,86 @@ fn verify_conductance_matrix(g: &[Vec<f64>]) -> ResistanceInvariantsOut {
     }
 }
 
-/// Computes open-circuit floating potentials for terminals `2..n` when
-/// terminal 0 is driven at 1 V and terminal 1 is grounded at 0 V, then evaluates
-/// the interior potential and sheet current density field.
-///
-/// A reciprocal network with every other terminal floating holds terminal `k`
-/// at `1/2 + (R_k1 - R_k0) / (2 R_01)` for those effective resistances `R`,
-/// which is 1 V at terminal 0 and 0 V at terminal 1.
+fn is_sense_terminal_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sense")
+        || lower.contains("kelvin")
+        || lower.contains("tap")
+        || lower.contains("probe")
+}
+
+/// Picks the primary `(drive_idx, sink_idx)` current-carrying port pair while
+/// leaving any high-impedance Kelvin/sense/tap ports (`I = 0`) unselected so
+/// they float at their open-circuit KCL potential.
+fn select_drive_sink_terminals(terminals: &[String]) -> (usize, usize) {
+    let n = terminals.len();
+    if n < 2 {
+        return (0, 0);
+    }
+    let main_ports: Vec<usize> = (0..n)
+        .filter(|&i| !is_sense_terminal_name(&terminals[i]))
+        .collect();
+    if main_ports.len() >= 2 {
+        let drive = main_ports
+            .iter()
+            .copied()
+            .find(|&i| {
+                let l = terminals[i].to_ascii_lowercase();
+                l.contains("in") || l.contains("src") || l.contains("pos")
+            })
+            .unwrap_or(main_ports[0]);
+        let sink = main_ports
+            .iter()
+            .copied()
+            .filter(|&i| i != drive)
+            .find(|&i| {
+                let l = terminals[i].to_ascii_lowercase();
+                l.contains("out") || l.contains("gnd") || l.contains("sink") || l.contains("ret")
+            })
+            .unwrap_or_else(|| main_ports.iter().copied().find(|&i| i != drive).unwrap_or(1));
+        (drive, sink)
+    } else if main_ports.len() == 1 {
+        let drive = main_ports[0];
+        let sink = if drive == 0 { 1 } else { 0 };
+        (drive, sink)
+    } else {
+        (0, 1)
+    }
+}
+
+fn open_circuit_terminal_voltages(
+    terminals: &[String],
+    eff_r: impl Fn(usize, usize) -> f64,
+) -> Option<Vec<f64>> {
+    let n = terminals.len();
+    if n < 2 {
+        return None;
+    }
+    let (drive, sink) = select_drive_sink_terminals(terminals);
+    let r_ds = eff_r(drive, sink);
+    if !r_ds.is_finite() || r_ds <= 0.0 {
+        return None;
+    }
+    Some(
+        (0..n)
+            .map(|k| {
+                if k == drive {
+                    1.0
+                } else if k == sink {
+                    0.0
+                } else {
+                    let v = 0.5 + (eff_r(k, sink) - eff_r(k, drive)) / (2.0 * r_ds);
+                    v.clamp(0.0, 1.0)
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Computes open-circuit floating potentials for all non-driven sense/tap
+/// terminals when the primary input terminal is driven at +1 V and the primary
+/// return terminal is grounded at 0 V, then evaluates the interior potential
+/// and sheet current density field.
 fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Option<FieldOut> {
     let n = extraction.terminal_count();
     let total_unknowns = extraction.diagnostics.unknowns;
@@ -803,16 +887,9 @@ fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Optio
         return None;
     }
 
-    let r01 = extraction.effective_resistance_at(0, 1);
-    let voltages: Vec<f64> = (0..n)
-        .map(|k| {
-            let v = 0.5
-                + (extraction.effective_resistance_at(k, 1)
-                    - extraction.effective_resistance_at(k, 0))
-                    / (2.0 * r01);
-            v.clamp(0.0, 1.0)
-        })
-        .collect();
+    let voltages = open_circuit_terminal_voltages(&extraction.terminals, |a, b| {
+        extraction.effective_resistance_at(a, b)
+    })?;
 
     let field = extraction.field(&voltages).ok()?;
     let (peak_idx, peak_j) = field.peak_current_density();
@@ -825,6 +902,7 @@ fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Optio
         let j = field.current_density[idx];
         let j_mag = j[0].hypot(j[1]);
         samples.push(FieldSampleOut {
+            layer: None,
             x,
             y,
             potential_v: field.potential[idx],
@@ -836,6 +914,7 @@ fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Optio
     if total_unknowns > 0 && !peak_idx.is_multiple_of(stride) {
         let j = field.current_density[peak_idx];
         samples.push(FieldSampleOut {
+            layer: None,
             x: peak_x,
             y: peak_y,
             potential_v: field.potential[peak_idx],
@@ -851,6 +930,76 @@ fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Optio
         peak_current_density_a_per_unit: peak_j,
         peak_location: [peak_x, peak_y],
         total_unknowns,
+        samples,
+    })
+}
+
+fn compute_multilayer_field(
+    network: &TerminalNetwork,
+    layers: &[(&str, &Conductor)],
+    cuts: &[ViaCut<'_>],
+    dbu_um: f64,
+    mesh: &ResMeshControl,
+    solver: &ResSolver,
+) -> Option<FieldOut> {
+    let n = network.terminal_count();
+    let total_unknowns = network.diagnostics.unknowns;
+    if n < 2 || total_unknowns == 0 || total_unknowns > 8_000 {
+        return None;
+    }
+    let voltages = open_circuit_terminal_voltages(&network.terminals, |a, b| {
+        network.effective_resistance_at(a, b)
+    })?;
+    let solved = solve_multilayer_field(layers, cuts, dbu_um, mesh, solver, &voltages).ok()?;
+    if solved.samples.is_empty() {
+        return None;
+    }
+
+    let mut peak_idx = 0usize;
+    let mut peak_j = 0.0f64;
+    for (idx, s) in solved.samples.iter().enumerate() {
+        let mag = s.current_density[0].hypot(s.current_density[1]);
+        if mag > peak_j {
+            peak_j = mag;
+            peak_idx = idx;
+        }
+    }
+    let peak_loc = solved.samples[peak_idx].centre;
+    let count = solved.samples.len();
+    let stride = (count / MAX_FIELD_SAMPLES).max(1);
+    let mut samples = Vec::with_capacity(count / stride + 2);
+    for idx in (0..count).step_by(stride) {
+        let s = &solved.samples[idx];
+        let j_mag = s.current_density[0].hypot(s.current_density[1]);
+        samples.push(FieldSampleOut {
+            layer: Some(s.layer),
+            x: s.centre.0,
+            y: s.centre.1,
+            potential_v: s.potential,
+            jx: s.current_density[0],
+            jy: s.current_density[1],
+            j_mag,
+        });
+    }
+    if !peak_idx.is_multiple_of(stride) {
+        let s = &solved.samples[peak_idx];
+        samples.push(FieldSampleOut {
+            layer: Some(s.layer),
+            x: s.centre.0,
+            y: s.centre.1,
+            potential_v: s.potential,
+            jx: s.current_density[0],
+            jy: s.current_density[1],
+            j_mag: peak_j,
+        });
+    }
+
+    Some(FieldOut {
+        excited_voltages_v: voltages,
+        terminal_currents_a: solved.terminal_current,
+        peak_current_density_a_per_unit: peak_j,
+        peak_location: [peak_loc.0, peak_loc.1],
+        total_unknowns: count,
         samples,
     })
 }
@@ -1682,7 +1831,7 @@ mod tests {
                 "m1_via_m2_kelvin",
                 PRESET_MULTILAYER_KELVIN,
                 "multilayer",
-                false,
+                true,
             ),
             (
                 "oblique_tapered_bend",
@@ -1716,10 +1865,18 @@ mod tests {
 
     #[test]
     fn field_floating_terminals_carry_no_current() {
-        for (name, payload) in [
-            ("slotted_busbar", PRESET_SLOTTED_BUSBAR),
-            ("oblique_tapered_bend", PRESET_OBLIQUE_BEND),
-            ("l_tap_star", PRESET_L_TAPS),
+        let reordered_busbar = PRESET_SLOTTED_BUSBAR.replace(
+            r#"{ "kind": "edge", "name": "vout", "start": [40, 0], "end": [40, 12] },
+            { "kind": "edge", "name": "sense_mid", "start": [18, 12], "end": [22, 12] }"#,
+            r#"{ "kind": "edge", "name": "sense_mid", "start": [18, 12], "end": [22, 12] },
+            { "kind": "edge", "name": "vout", "start": [40, 0], "end": [40, 12] }"#,
+        );
+        for (name, payload, drive_idx, sink_idx) in [
+            ("slotted_busbar", PRESET_SLOTTED_BUSBAR, 0usize, 1usize),
+            ("slotted_busbar_sense_second", reordered_busbar.as_str(), 0, 2),
+            ("m1_via_m2_kelvin", PRESET_MULTILAYER_KELVIN, 0, 2),
+            ("oblique_tapered_bend", PRESET_OBLIQUE_BEND, 0, 1),
+            ("l_tap_star", PRESET_L_TAPS, 0, 1),
         ] {
             let out = execute_json(payload).unwrap_or_else(|e| panic!("{name} failed: {e}"));
             let parsed: Value = serde_json::from_str(&out).unwrap();
@@ -1733,7 +1890,7 @@ mod tests {
             assert_eq!(currents.len(), terminals, "{name}");
 
             assert!(
-                (voltages[0] - 1.0).abs() <= 1e-12 && voltages[1].abs() <= 1e-12,
+                (voltages[drive_idx] - 1.0).abs() <= 1e-12 && voltages[sink_idx].abs() <= 1e-12,
                 "{name}: driven terminals at {voltages:?} V"
             );
             assert!(
@@ -1741,10 +1898,13 @@ mod tests {
                 "{name}: {voltages:?}"
             );
 
-            let port = currents[0].abs().max(currents[1].abs());
+            let port = currents[drive_idx].abs().max(currents[sink_idx].abs());
             assert!(port.is_finite() && port > 0.0, "{name}: {currents:?}");
             let open_circuit = 1e-9 * port;
-            for (terminal, &v) in voltages.iter().enumerate().skip(2) {
+            for (terminal, &v) in voltages.iter().enumerate() {
+                if terminal == drive_idx || terminal == sink_idx {
+                    continue;
+                }
                 assert!(
                     currents[terminal].abs() <= open_circuit,
                     "{name}: floating terminal {terminal} at {v} V carries {} A against a port current of {port} A",
