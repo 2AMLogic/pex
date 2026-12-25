@@ -100,13 +100,13 @@ reader is a third way to fill the same public fields (`stackup.rs:229-241`).
 
 ### R1. Origin and heights
 
-`z = 0` is the bottom face of the first layer that has a `thickness`. With no
-open bottom layer that is the bottom of the stack. With one it is the top
-face of the open layer, which then lies at `z ≤ 0`. If no layer has a
-`thickness`, `z = 0` is the cut-off plane of R2.
+With no open bottom layer, `z = 0` is the bottom of the stack. With one,
+`z = 0` is the top face of the open layer, which then lies at `z ≤ 0`,
+whether or not any layer is over it.
 
-Each layer's `z_bottom_um` is the running sum of the thicknesses below it,
-each converted to micrometres first (R7). The top face of one layer and the
+The open layer's `z_bottom_um` is the `-d` of R2. Every other layer's is the
+running sum of the written thicknesses below it, each converted to
+micrometres first (R7). The top face of one layer and the
 bottom face of the next are then one and the same `f64`, which is what
 `StratifiedMedium::new` compares when it checks that the slabs abut.
 
@@ -230,7 +230,7 @@ A reader refuses every document the file says a reader refuses:
   The keys it has seen are those of the table above, and `key` and `phase`
   inside `material`. It reads all of them but `lateral_extent`,
   `lattice_constant` and `doping`, which it knows by name and does not open;
-- an `entry_face` other than `top` or `bottom`. `pex` has no entry surface
+- a missing `entry_face`, or one other than `top` or `bottom`. `pex` has no entry surface
   and otherwise pays the key no attention. A file with an open bottom layer
   has `top`;
 - anything but JSON;
@@ -376,7 +376,8 @@ the reader's arguments and the solve's, as in #89; none is in the file.
   one place.
 - It returns a `Stackup` and the notes of R6.
 - Its tests cover each refusal of R8, the heights of R1 on the example above,
-  the two losses of R5, the two halves of R6, and that `StratifiedMedium::new`
+  a file whose only layer is the open bottom layer (its slab runs from `-d`
+  to `0`), the two losses of R5, the two halves of R6, and that `StratifiedMedium::new`
   finds the faces it computes abutting.
 - Two rules can be relaxed later in `pex` alone: R5, if `pex` carries a
   dielectric loss into `solve_admittance`, and R6, if `pex` consumes a
