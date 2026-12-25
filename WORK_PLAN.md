@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T05:45:41Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T11:30:22Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -33,6 +33,7 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 
 - **#68**: Apply the stackup's etch bias to conductor outlines
 - **#87**: Extract coupling capacitance in windows so that a layout can exceed the dense panel limit
+- **#91**: Compare the capacitance solver with geode-fem field solutions for thick and crossing wires
 - **#92**: Extract an RC network for finite-thickness wires beside another net
 - **#93**: Build pex-wasm's single-layer and multilayer field samples in one function
 
@@ -46,15 +47,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#86**: Extract a distributed RC network for nets that cross layers through vias
-- **#91**: Compare the capacitance solver with geode-fem field solutions for thick and crossing wires
-- **#95**: Share the dense linear solver between the rc and reduce tests
+_None._
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#101**: refactor: share the dense linear solver between the rc and reduce tests
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -67,15 +66,13 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#68**: Apply the stackup's etch bias to conductor outlines *(curated)*
-- **#86**: Extract a distributed RC network for nets that cross layers through vias *(curated)*
 - **#87**: Extract coupling capacitance in windows so that a layout can exceed the dense panel limit *(curated)*
 - **#91**: Compare the capacitance solver with geode-fem field solutions for thick and crossing wires *(curated)*
 - **#92**: Extract an RC network for finite-thickness wires beside another net *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#99**: Parse ngspice raw files in one place for the four simulator test suites *(hermit)*
-- **#100**: Build the workbench's three matrix panel tables with one function *(hermit)*
+- **#106**: Check the resistance tests' terminal-matrix invariants in one helper *(hermit)*
 
 ## Epics
 
@@ -88,12 +85,12 @@ _None._
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
-| In Progress (`loom:building`) | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 5 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 5 |
-| Architect / Hermit proposals | 2 |
+| Curated | 4 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

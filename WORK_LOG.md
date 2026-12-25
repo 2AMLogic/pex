@@ -8,6 +8,14 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-25
 
+- **PR #105**: feat(rc): extract distributed RC networks for nets that cross layers through vias
+- **PR #104**: refactor(site): build the matrix panel tables with one function
+- **PR #103**: test: parse ngspice raw files in one place
+- **PR #101**: refactor: share the dense linear solver between the rc and reduce tests
+- **Issue #86** (closed): Extract a distributed RC network for nets that cross layers through vias
+- **Issue #100** (closed): Build the workbench's three matrix panel tables with one function
+- **Issue #99** (closed): Parse ngspice raw files in one place for the four simulator test suites
+- **Issue #95** (closed): Share the dense linear solver between the rc and reduce tests
 - **PR #98**: refactor: share the port-current column check between the two ngspice resistance tests
 - **PR #96**: docs: record pex's answers to the structure file v1 questions
 - **PR #94**: ci: run the ngspice tests against an installed ngspice, and fail when it is missing
