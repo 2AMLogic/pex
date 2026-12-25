@@ -8,6 +8,8 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-24
 
+- **PR #85**: refactor: keep one copy of each workbench preset request
+- **Issue #83** (closed): Keep one copy of the workbench preset requests, shared by the site and the pex-wasm tests
 - **PR #82**: refactor: share the residual and iterative refinement of the capacitance solves
 - **PR #81**: refactor: build pex-wasm resistance responses in one function
 - **PR #80**: refactor: share the network invariant helpers between the rc and reduce tests
