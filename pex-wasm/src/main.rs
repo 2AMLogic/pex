@@ -853,12 +853,15 @@ fn select_drive_sink_terminals(terminals: &[String]) -> (usize, usize) {
     }
 }
 
-fn open_circuit_terminal_voltages(
+/// The terminal voltages that excite the workbench field, or `None` when no
+/// field is shown for the extraction.
+fn field_excitation(
     terminals: &[String],
+    total_unknowns: usize,
     eff_r: impl Fn(usize, usize) -> f64,
 ) -> Option<Vec<f64>> {
     let n = terminals.len();
-    if n < 2 {
+    if n < 2 || total_unknowns == 0 || total_unknowns > 8_000 {
         return None;
     }
     let (drive, sink) = select_drive_sink_terminals(terminals);
@@ -882,62 +885,79 @@ fn open_circuit_terminal_voltages(
     )
 }
 
+/// One solved mesh cell, before it is sampled for the workbench.
+struct FieldCell {
+    layer: Option<usize>,
+    centre: (f64, f64),
+    potential: f64,
+    current_density: [f64; 2],
+}
+
+/// Builds the workbench field from `count` solved cells: every `stride`-th cell,
+/// plus the `(index, magnitude)` peak current density cell if the stride skips it.
+fn sample_field(
+    voltages: Vec<f64>,
+    terminal_currents: Vec<f64>,
+    count: usize,
+    (peak_idx, peak_j): (usize, f64),
+    cell: impl Fn(usize) -> FieldCell,
+) -> FieldOut {
+    let sample = |c: FieldCell, j_mag: f64| FieldSampleOut {
+        layer: c.layer,
+        x: c.centre.0,
+        y: c.centre.1,
+        potential_v: c.potential,
+        jx: c.current_density[0],
+        jy: c.current_density[1],
+        j_mag,
+    };
+
+    let stride = (count / MAX_FIELD_SAMPLES).max(1);
+    let mut samples = Vec::with_capacity(count / stride + 2);
+    for idx in (0..count).step_by(stride) {
+        let c = cell(idx);
+        let j_mag = c.current_density[0].hypot(c.current_density[1]);
+        samples.push(sample(c, j_mag));
+    }
+    if !peak_idx.is_multiple_of(stride) {
+        samples.push(sample(cell(peak_idx), peak_j));
+    }
+
+    let (peak_x, peak_y) = cell(peak_idx).centre;
+    FieldOut {
+        excited_voltages_v: voltages,
+        terminal_currents_a: terminal_currents,
+        peak_current_density_a_per_unit: peak_j,
+        peak_location: [peak_x, peak_y],
+        total_unknowns: count,
+        samples,
+    }
+}
+
 /// Computes open-circuit floating potentials for all non-driven sense/tap
 /// terminals when the primary input terminal is driven at +1 V and the primary
 /// return terminal is grounded at 0 V, then evaluates the interior potential
 /// and sheet current density field.
 fn compute_single_layer_field(extraction: &pex::resistance::Extraction) -> Option<FieldOut> {
-    let n = extraction.terminal_count();
     let total_unknowns = extraction.diagnostics.unknowns;
-    if n < 2 || total_unknowns == 0 || total_unknowns > 8_000 {
-        return None;
-    }
-
-    let voltages = open_circuit_terminal_voltages(&extraction.terminals, |a, b| {
+    let voltages = field_excitation(&extraction.terminals, total_unknowns, |a, b| {
         extraction.effective_resistance_at(a, b)
     })?;
 
     let field = extraction.field(&voltages).ok()?;
-    let (peak_idx, peak_j) = field.peak_current_density();
-    let (peak_x, peak_y) = extraction.cell_centre(peak_idx);
-
-    let stride = (total_unknowns / MAX_FIELD_SAMPLES).max(1);
-    let mut samples = Vec::with_capacity(total_unknowns / stride + 2);
-    for idx in (0..total_unknowns).step_by(stride) {
-        let (x, y) = extraction.cell_centre(idx);
-        let j = field.current_density[idx];
-        let j_mag = j[0].hypot(j[1]);
-        samples.push(FieldSampleOut {
-            layer: None,
-            x,
-            y,
-            potential_v: field.potential[idx],
-            jx: j[0],
-            jy: j[1],
-            j_mag,
-        });
-    }
-    if total_unknowns > 0 && !peak_idx.is_multiple_of(stride) {
-        let j = field.current_density[peak_idx];
-        samples.push(FieldSampleOut {
-            layer: None,
-            x: peak_x,
-            y: peak_y,
-            potential_v: field.potential[peak_idx],
-            jx: j[0],
-            jy: j[1],
-            j_mag: peak_j,
-        });
-    }
-
-    Some(FieldOut {
-        excited_voltages_v: voltages,
-        terminal_currents_a: field.terminal_current,
-        peak_current_density_a_per_unit: peak_j,
-        peak_location: [peak_x, peak_y],
+    let peak = field.peak_current_density();
+    Some(sample_field(
+        voltages,
+        field.terminal_current,
         total_unknowns,
-        samples,
-    })
+        peak,
+        |idx| FieldCell {
+            layer: None,
+            centre: extraction.cell_centre(idx),
+            potential: field.potential[idx],
+            current_density: field.current_density[idx],
+        },
+    ))
 }
 
 fn compute_multilayer_field(
@@ -948,12 +968,7 @@ fn compute_multilayer_field(
     mesh: &ResMeshControl,
     solver: &ResSolver,
 ) -> Option<FieldOut> {
-    let n = network.terminal_count();
-    let total_unknowns = network.diagnostics.unknowns;
-    if n < 2 || total_unknowns == 0 || total_unknowns > 8_000 {
-        return None;
-    }
-    let voltages = open_circuit_terminal_voltages(&network.terminals, |a, b| {
+    let voltages = field_excitation(&network.terminals, network.diagnostics.unknowns, |a, b| {
         network.effective_resistance_at(a, b)
     })?;
     let solved = solve_multilayer_field(layers, cuts, dbu_um, mesh, solver, &voltages).ok()?;
@@ -961,53 +976,28 @@ fn compute_multilayer_field(
         return None;
     }
 
-    let mut peak_idx = 0usize;
-    let mut peak_j = 0.0f64;
+    let mut peak = (0usize, 0.0f64);
     for (idx, s) in solved.samples.iter().enumerate() {
         let mag = s.current_density[0].hypot(s.current_density[1]);
-        if mag > peak_j {
-            peak_j = mag;
-            peak_idx = idx;
+        if mag > peak.1 {
+            peak = (idx, mag);
         }
     }
-    let peak_loc = solved.samples[peak_idx].centre;
-    let count = solved.samples.len();
-    let stride = (count / MAX_FIELD_SAMPLES).max(1);
-    let mut samples = Vec::with_capacity(count / stride + 2);
-    for idx in (0..count).step_by(stride) {
-        let s = &solved.samples[idx];
-        let j_mag = s.current_density[0].hypot(s.current_density[1]);
-        samples.push(FieldSampleOut {
-            layer: Some(s.layer),
-            x: s.centre.0,
-            y: s.centre.1,
-            potential_v: s.potential,
-            jx: s.current_density[0],
-            jy: s.current_density[1],
-            j_mag,
-        });
-    }
-    if !peak_idx.is_multiple_of(stride) {
-        let s = &solved.samples[peak_idx];
-        samples.push(FieldSampleOut {
-            layer: Some(s.layer),
-            x: s.centre.0,
-            y: s.centre.1,
-            potential_v: s.potential,
-            jx: s.current_density[0],
-            jy: s.current_density[1],
-            j_mag: peak_j,
-        });
-    }
-
-    Some(FieldOut {
-        excited_voltages_v: voltages,
-        terminal_currents_a: solved.terminal_current,
-        peak_current_density_a_per_unit: peak_j,
-        peak_location: [peak_loc.0, peak_loc.1],
-        total_unknowns: count,
-        samples,
-    })
+    Some(sample_field(
+        voltages,
+        solved.terminal_current,
+        solved.samples.len(),
+        peak,
+        |idx| {
+            let s = &solved.samples[idx];
+            FieldCell {
+                layer: Some(s.layer),
+                centre: s.centre,
+                potential: s.potential,
+                current_density: s.current_density,
+            }
+        },
+    ))
 }
 
 #[derive(Serialize)]
