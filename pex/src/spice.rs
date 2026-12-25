@@ -114,6 +114,16 @@
 //! [`Diagnostics`]. A name is an exact JSON
 //! string of the original, escapes included, so it reads back as it was.
 //!
+//! # RC networks
+//!
+//! [`write_network_subckt`] writes a [`reduce::Network`],
+//! as [`pex::rc`](crate::rc) builds and reduces one, as one subcircuit: its
+//! kept nodes are the ports, in node order, each conductance a resistor card
+//! and each capacitance a capacitor card, in element order, and ground the
+//! node `0`. Every node, internal ones too, is named by [the rule
+//! above](#node-names), and two that coincide are an
+//! [`Error::NodeNameCollision`] of their node indices.
+//!
 //! # Shunt networks
 //!
 //! [`write_rc_subckt`] writes the other result of an extraction, a shunt
@@ -225,8 +235,11 @@
 //! overflow. Every output depends on its input and the name alone, so
 //! equal input gives the same bytes.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
+
+use crate::reduce::{self, Kind};
 
 use crate::resistance::{
     Conductor, Diagnostics, Extraction, ResistorEdge, TerminalNetwork, ViaCut,
@@ -321,7 +334,7 @@ impl fmt::Display for Error {
                 node,
             } => write!(
                 f,
-                "terminals {first} and {second} both map to the SPICE node `{node}`; rename \
+                "names {first} and {second} both map to the SPICE node `{node}`; rename \
                  one of them"
             ),
             Self::NonFinite {
@@ -842,6 +855,64 @@ pub fn write_subckt(network: &impl Network, name: &str) -> Result<String, Error>
         )
     }));
     lines.push(format!(".ends {}", subcircuit.name));
+    Ok(lines.join("\n") + "\n")
+}
+
+/// Writes the RC `network` as [the SPICE subcircuit](#rc-networks) `name`.
+///
+/// # Errors
+///
+/// [`Error::InvalidSubcircuitName`], [`Error::NodeNameCollision`] or
+/// [`Error::NonFinite`]; nothing is written.
+pub fn write_network_subckt(network: &reduce::Network, name: &str) -> Result<String, Error> {
+    check_name(name)?;
+    let names: Vec<String> = network.nodes().iter().map(|n| n.name.clone()).collect();
+    let nodes = node_names(&names)?;
+    let node_of: HashMap<&str, &str> = names
+        .iter()
+        .zip(&nodes)
+        .map(|(name, node)| (name.as_str(), node.as_str()))
+        .collect();
+    let mut lines = vec![
+        format!("* pex {}: extracted RC network", env!("CARGO_PKG_VERSION")),
+        "* node: \"name\" -> SPICE node".to_string(),
+    ];
+    lines.extend(
+        names
+            .iter()
+            .zip(&nodes)
+            .enumerate()
+            .map(|(index, (name, node))| format!("*   {index}: \"{}\" -> {node}", comment(name))),
+    );
+    let ports = network.nodes().iter().zip(&nodes).filter(|(n, _)| n.keep);
+    lines.push(
+        std::iter::once(format!(".subckt {name}"))
+            .chain(ports.map(|(_, node)| node.clone()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let (mut resistors, mut capacitors) = (0, 0);
+    for (index, element) in network.elements().iter().enumerate() {
+        let (card, k, value) = match element.kind {
+            Kind::Conductance(g) => {
+                resistors += 1;
+                let resistance = g.recip();
+                check_finite("resistance", Some(index), resistance)?;
+                ("R", resistors, resistance)
+            }
+            Kind::Capacitance(c) => {
+                capacitors += 1;
+                ("C", capacitors, c)
+            }
+        };
+        let b = element.b.as_deref().map_or("0", |b| node_of[b]);
+        lines.push(format!(
+            "{card}{k} {} {b} {}",
+            node_of[element.a.as_str()],
+            number(value)
+        ));
+    }
+    lines.push(format!(".ends {name}"));
     Ok(lines.join("\n") + "\n")
 }
 

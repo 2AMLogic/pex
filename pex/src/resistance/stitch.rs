@@ -3,8 +3,8 @@
 use super::cut_cells::{Landing, Node};
 use super::{
     check_coordinate, check_mesh_control, check_terminals, layer_mesh, reduce, solve_interior,
-    Conductor, Contact, Error, Link, Mesh, MeshControl, NodalSystem, Point, Solver,
-    TerminalNetwork, EAST, MAX_CELLS, NORTH,
+    Conductor, Contact, Error, Link, Location, Locator, Mesh, MeshControl, NodalSystem, Point,
+    Solver, TerminalNetwork, EAST, MAX_CELLS, NORTH,
 };
 use crate::stackup::ViaLayer;
 
@@ -69,6 +69,214 @@ pub fn extract_multilayer(
         1.0,
         solver,
     )
+}
+
+/// A multilayer extraction that keeps its meshes: what
+/// [`extract_multilayer_mesh`] returns and [`pex::rc`](crate::rc) joins with
+/// the charges of a capacitance solve.
+///
+/// Its nodes are the external terminals and the unknowns of the coupled
+/// network. A node is not a cell: every cell and terminal under the footprint
+/// of a cut on one layer is one node, a terminal when one is among them, and
+/// each cut is a resistor between the node of its lower landing and that of
+/// its upper one. Landings that share a cell are one node. The unknowns are
+/// numbered in order of their first cell, layer entry by layer entry.
+#[derive(Debug, Clone)]
+pub struct MultilayerExtraction {
+    /// The reduced terminal network, as [`extract_multilayer`] returns it.
+    pub network: TerminalNetwork,
+    layers: Vec<KeptLayer>,
+    unknowns: usize,
+    links: Vec<(usize, usize, f64)>,
+}
+
+/// The mesh of one layer entry and the node of each of its cells.
+#[derive(Debug, Clone)]
+struct KeptLayer {
+    name: String,
+    mesh: Mesh,
+    /// The node of each cell of the mesh.
+    cells: Vec<usize>,
+    /// The index among all terminals of the first terminal of the entry.
+    port_base: usize,
+}
+
+/// The nodes of one layer entry of a [`MultilayerExtraction`] by position.
+pub(crate) struct LayerLocator<'a> {
+    layer: &'a KeptLayer,
+    locator: Locator<'a>,
+    unknowns: usize,
+}
+
+impl LayerLocator<'_> {
+    /// The name of the layer of the entry.
+    pub(crate) fn layer(&self) -> &str {
+        &self.layer.name
+    }
+
+    /// The node that holds the point `(x, y)` of the entry, in coordinate
+    /// units, numbered as in [`MultilayerExtraction::links`].
+    pub(crate) fn locate(&self, x: f64, y: f64) -> Option<usize> {
+        self.locator.locate(x, y).map(|location| match location {
+            Location::Unknown(k) => self.layer.cells[k],
+            Location::Terminal(t) => self.unknowns + self.layer.port_base + t,
+        })
+    }
+}
+
+impl MultilayerExtraction {
+    /// Every sheet and cut conductance in siemens. A `(a, b, g)` joins two
+    /// nodes: node `k` below the number of unknowns is unknown `k`, and node
+    /// `unknowns + t` the terminal `t` of the network.
+    pub(crate) fn links(&self) -> &[(usize, usize, f64)] {
+        &self.links
+    }
+
+    /// The layer name of each unknown.
+    pub(crate) fn unknown_layers(&self) -> Vec<&str> {
+        let mut names = vec![""; self.unknowns];
+        for layer in &self.layers {
+            for &node in &layer.cells {
+                if node < self.unknowns {
+                    names[node] = &layer.name;
+                }
+            }
+        }
+        names
+    }
+
+    /// One locator per layer entry, in input order.
+    pub(crate) fn locators(&self) -> Vec<LayerLocator<'_>> {
+        self.layers
+            .iter()
+            .map(|layer| LayerLocator {
+                layer,
+                locator: Locator::new(&layer.mesh),
+                unknowns: self.unknowns,
+            })
+            .collect()
+    }
+}
+
+/// [`extract_multilayer`] with the mesh of every layer kept, for
+/// [`pex::rc`](crate::rc::extract_multilayer).
+///
+/// The entries of `layers` are to be one net: every entry is joined to the
+/// others through cuts.
+///
+/// # Errors
+///
+/// As [`extract_multilayer`], and [`Error::UnjoinedLayer`] for the first
+/// entry of `layers` that no chain of cuts joins to the first entry.
+pub fn extract_multilayer_mesh(
+    layers: &[(&str, &Conductor)],
+    cuts: &[ViaCut<'_>],
+    dbu_um: f64,
+    mesh: &MeshControl,
+    solver: &Solver,
+) -> Result<MultilayerExtraction, Error> {
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    check_joined(&mut assembled)?;
+    let network = reduce(
+        &assembled.circuit,
+        assembled.names,
+        assembled.cells,
+        1.0,
+        solver,
+    )?;
+
+    // The unknowns of the circuit, renumbered in cell order.
+    let ports = assembled.ports;
+    let unknowns = assembled.circuit.diag.len();
+    let mut number = vec![usize::MAX; unknowns];
+    let mut next = 0;
+    let mut kept = Vec::with_capacity(layers.len());
+    for (entry, &(name, _)) in assembled.layers.into_iter().zip(layers) {
+        let cells = (0..entry.mesh.centres.len())
+            .map(|k| {
+                let root = assembled.nodes.root(entry.cell_base + k);
+                if root < ports {
+                    return unknowns + root;
+                }
+                // Joined to the terminals, so it has a branch.
+                let u = assembled.interior_ids[root - ports].expect("a cell without a branch");
+                if number[u] == usize::MAX {
+                    number[u] = next;
+                    next += 1;
+                }
+                number[u]
+            })
+            .collect();
+        kept.push(KeptLayer {
+            name: name.to_owned(),
+            mesh: entry.mesh,
+            cells,
+            port_base: entry.port_base,
+        });
+    }
+
+    let circuit = assembled.circuit;
+    let interior = circuit
+        .interior
+        .iter()
+        .map(|l| (number[l.a], number[l.b], l.g));
+    let contacts = circuit
+        .contacts
+        .iter()
+        .map(|c| (number[c.cell], unknowns + c.terminal, c.g));
+    let terminal = circuit
+        .terminal_links
+        .iter()
+        .map(|l| (unknowns + l.a, unknowns + l.b, l.g));
+    Ok(MultilayerExtraction {
+        network,
+        layers: kept,
+        unknowns,
+        links: interior.chain(contacts).chain(terminal).collect(),
+    })
+}
+
+/// Every cell and terminal of every layer entry is joined to those of the
+/// first through the conductances of the circuit.
+fn check_joined(assembled: &mut AssembledMultilayer) -> Result<(), Error> {
+    let ports = assembled.ports;
+    // Components of the nodes left by the landing contractions.
+    let mut components = NodeGroups::default();
+    components.allocate(assembled.nodes.0.len());
+    let circuit = &assembled.circuit;
+    let mut node_of = vec![0; circuit.diag.len()];
+    for (node, id) in assembled.interior_ids.iter().enumerate() {
+        if let Some(u) = *id {
+            node_of[u] = ports + node;
+        }
+    }
+    let branches = circuit
+        .interior
+        .iter()
+        .map(|l| (node_of[l.a], node_of[l.b]))
+        .chain(
+            circuit
+                .contacts
+                .iter()
+                .map(|c| (node_of[c.cell], c.terminal)),
+        )
+        .chain(circuit.terminal_links.iter().map(|l| (l.a, l.b)));
+    for (a, b) in branches {
+        let (a, b) = (components.root(a), components.root(b));
+        components.0[a.max(b)] = a.min(b);
+    }
+    let mut first = None;
+    for (index, entry) in assembled.layers.iter().enumerate() {
+        let cells = entry.cell_base..entry.cell_base + entry.mesh.centres.len();
+        let terminals = entry.port_base..entry.port_base + entry.port_count;
+        for node in cells.chain(terminals) {
+            let component = components.root(assembled.nodes.root(node));
+            if *first.get_or_insert(component) != component {
+                return Err(Error::UnjoinedLayer { layer: index });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Solves the coupled multilayer potentials and per-layer sheet current densities
