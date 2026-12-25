@@ -25,7 +25,7 @@ use pex::capacitance::{
     mesh as cut_panels, solve, Boundary, Geometry, Maxwell, Medium,
     MeshControl as PanelMeshControl, PanelMesh, Shape, SolveControl, SurfaceConvention,
 };
-use pex::rc::{extract, Error, Extraction, Net};
+use pex::rc::{extract, Error, Extraction, Net, NetNodes};
 use pex::reduce::{Element, Kind, Network};
 use pex::resistance::{
     extract as sheet_of, Conductor, Extraction as Sheet, MeshControl, Point, Solver, Terminal,
@@ -1141,4 +1141,599 @@ fn a_tapered_wire_locates_its_panels_along_its_sloped_edges() {
             .sum::<f64>();
     let expected = sheet.effective_resistance_at(0, 1);
     assert!(((1.0 / current) - expected).abs() <= 1e-9 * expected);
+}
+
+/// Nets across layers: two wires, `M1` under `M2`, and a third layer `M3`.
+mod multilayer {
+    use super::*;
+    use pex::rc::{extract_multilayer, MultilayerNet};
+    use pex::resistance::{
+        extract_multilayer as terminal_network, extract_multilayer_mesh, Error as SheetError,
+        MultilayerExtraction, RefineRegion, ViaCut,
+    };
+    use pex::spef::{self, Connection, Design, Direction, Pin};
+    use pex::spice::write_network_subckt;
+    use pex::stackup::ViaLayer;
+
+    const RSQ: [f64; 3] = [10.0, 5.0, 2.0];
+    const R_VIA: f64 = 100.0;
+
+    /// Thin sheets are at 0.5, 1.3 and 2.1 µm above the ground plane.
+    fn process() -> &'static Stackup {
+        static ONCE: OnceLock<Stackup> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            let mut text = String::from(
+                "[[dielectrics]]\nz_bottom_um = 0.0\nthickness_um = 0.35\nepsilon_r = 3.9\n",
+            );
+            for (i, rsq) in RSQ.iter().enumerate() {
+                write!(
+                    text,
+                    "[[conductors]]\nname = \"M{n}\"\ngds_layer = {n}\ngds_datatype = 0\n\
+                     z_bottom_um = {z}\nthickness_um = 0.3\n\
+                     sheet_resistance_ohm_per_sq = {rsq}\netch_bias_um = 0.0\n",
+                    n = i + 1,
+                    z = 0.35 + 0.8 * i as f64,
+                )
+                .unwrap();
+            }
+            for n in 1..3 {
+                write!(
+                    text,
+                    "[[vias]]\nlower = \"M{n}\"\nupper = \"M{}\"\n\
+                     resistance_per_cut_ohm = {R_VIA}\ncut_width_um = 1.0\n",
+                    n + 1
+                )
+                .unwrap();
+            }
+            Stackup::from_toml(&text).unwrap()
+        })
+    }
+
+    /// One wire 1 µm wide of a net: its layer (from 0), its ends along `x`,
+    /// its bottom edge `y`, and the terminals at its left and right ends.
+    #[derive(Clone, Copy)]
+    struct Run {
+        layer: usize,
+        x: [f64; 2],
+        y: f64,
+        terminals: [Option<&'static str>; 2],
+    }
+
+    fn run(layer: usize, x0: f64, x1: f64, y: f64) -> Run {
+        Run {
+            layer,
+            x: [x0, x1],
+            y,
+            terminals: [None, None],
+        }
+    }
+
+    impl Run {
+        fn left(mut self, name: &'static str) -> Self {
+            self.terminals[0] = Some(name);
+            self
+        }
+
+        fn right(mut self, name: &'static str) -> Self {
+            self.terminals[1] = Some(name);
+            self
+        }
+
+        fn name(&self) -> String {
+            format!("M{}", self.layer + 1)
+        }
+
+        fn conductor(&self) -> Conductor {
+            let [x0, x1] = self.x;
+            let (low, high) = (dbu(self.y), dbu(self.y + 1.0));
+            let mut terminals = Vec::new();
+            if let Some(name) = self.terminals[0] {
+                terminals.push(Terminal::edge(
+                    name,
+                    Point::new(dbu(x0), low),
+                    Point::new(dbu(x0), high),
+                ));
+            }
+            if let Some(name) = self.terminals[1] {
+                terminals.push(Terminal::edge(
+                    name,
+                    Point::new(dbu(x1), high),
+                    Point::new(dbu(x1), low),
+                ));
+            }
+            Conductor {
+                sheet_resistance: RSQ[self.layer],
+                outline: rect(x0, self.y, x1, self.y + 1.0),
+                holes: Vec::new(),
+                terminals,
+            }
+        }
+
+        fn shape(&self, conductor: &str) -> Shape {
+            Shape {
+                layer: self.name(),
+                conductor: conductor.into(),
+                outline: rect(self.x[0], self.y, self.x[1], self.y + 1.0),
+                holes: Vec::new(),
+            }
+        }
+    }
+
+    /// The cuts `(lower layer from 0, x of the centre, y of the wire)`, and
+    /// the mesh of `cell` µm with grid lines on the edges of every cut.
+    fn cuts_and_mesh(cuts: &[(usize, f64, f64)], cell: f64) -> (Vec<ViaCut<'static>>, MeshControl) {
+        let vias: &'static [ViaLayer] = &process().vias;
+        let max_cell = dbu(cell) as f64;
+        let regions = cuts
+            .iter()
+            .map(|&(_, x, y)| {
+                RefineRegion::new(
+                    Point::new(dbu(x - 0.5), dbu(y)),
+                    Point::new(dbu(x + 0.5), dbu(y + 1.0)),
+                    max_cell,
+                )
+            })
+            .collect();
+        let cuts = cuts
+            .iter()
+            .map(|&(lower, x, y)| ViaCut {
+                layer: &vias[lower],
+                centre: Point::new(dbu(x), dbu(y + 0.5)),
+            })
+            .collect();
+        (cuts, MeshControl { max_cell, regions })
+    }
+
+    fn build(
+        runs: &[Run],
+        cuts: &[(usize, f64, f64)],
+        cell: f64,
+    ) -> Result<MultilayerExtraction, SheetError> {
+        let conductors: Vec<_> = runs.iter().map(|r| (r.name(), r.conductor())).collect();
+        let layers: Vec<_> = conductors.iter().map(|(n, c)| (n.as_str(), c)).collect();
+        let (cuts, mesh) = cuts_and_mesh(cuts, cell);
+        extract_multilayer_mesh(&layers, &cuts, DBU_UM, &mesh, &Solver::default())
+    }
+
+    fn solved_runs(nets: &[(&str, &[Run])], edge: f64) -> (PanelMesh, Maxwell) {
+        let geometry = Geometry {
+            stackup: process(),
+            dbu_um: DBU_UM,
+            surface: SurfaceConvention::ThinSheet,
+            shapes: nets
+                .iter()
+                .flat_map(|(id, runs)| runs.iter().map(|r| r.shape(id)))
+                .collect(),
+        };
+        let control = PanelMeshControl {
+            max_edge_um: edge,
+            edge_grading: 0,
+        };
+        let panels = cut_panels(&geometry, &control).unwrap();
+        let medium = Medium {
+            epsilon_r: EPSILON_R,
+            boundary: Boundary::GroundPlane { z_um: 0.0 },
+        };
+        let maxwell = solve(&panels, &medium, &SolveControl::default()).unwrap();
+        (panels, maxwell)
+    }
+
+    fn join(
+        nets: &[(&str, &MultilayerExtraction)],
+        panels: &PanelMesh,
+        maxwell: &Maxwell,
+    ) -> Result<Extraction, Error> {
+        let nets: Vec<_> = nets
+            .iter()
+            .map(|&(conductor, extraction)| MultilayerNet {
+                conductor,
+                extraction,
+            })
+            .collect();
+        extract_multilayer(&nets, panels, maxwell, process(), DBU_UM)
+    }
+
+    /// `M1` from 0 to 50 µm and `M2` from 49 to 99 µm, one cut where they
+    /// overlap: 49 µm of each wire is outside the landings.
+    fn two_layer() -> ([Run; 2], [(usize, f64, f64); 1]) {
+        (
+            [
+                run(0, 0.0, 50.0, 0.0).left("a_in"),
+                run(1, 49.0, 99.0, 0.0).right("a_out"),
+            ],
+            [(0, 49.5, 0.0)],
+        )
+    }
+
+    /// `M1`, then `M2` above it, then `M3`, with two cuts and a third
+    /// terminal at the far end of the middle layer's stub.
+    fn three_layer() -> ([Run; 3], [(usize, f64, f64); 2]) {
+        (
+            [
+                run(0, 0.0, 20.0, 0.0).left("b_in"),
+                run(1, 19.0, 45.0, 0.0).right("b_tap"),
+                run(2, 29.0, 60.0, 0.0).right("b_out"),
+            ],
+            [(0, 19.5, 0.0), (1, 29.5, 0.0)],
+        )
+    }
+
+    /// The terminal conductance matrix of the resistors of `net`, by Gauss
+    /// elimination of its unknowns.
+    fn terminal_matrix(extraction: &Extraction, net: usize) -> Vec<f64> {
+        let g = conductance(&extraction.network);
+        let NetNodes {
+            terminals, cells, ..
+        } = &extraction.nets[net];
+        let inner: Vec<Vec<f64>> = cells
+            .iter()
+            .map(|&k| cells.iter().map(|&m| g[k][m]).collect())
+            .collect();
+        let columns: Vec<Vec<f64>> = terminals
+            .iter()
+            .map(|&s| {
+                let x = solve_dense(&inner, &cells.iter().map(|&k| -g[k][s]).collect::<Vec<_>>());
+                terminals
+                    .iter()
+                    .map(|&t| {
+                        g[t][s] + cells.iter().zip(&x).map(|(&k, x)| g[t][k] * x).sum::<f64>()
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = terminals.len();
+        (0..n * n).map(|i| columns[i % n][i / n]).collect()
+    }
+
+    #[test]
+    fn direct_current_is_that_of_the_multilayer_resistance_extraction() {
+        let (two, two_cuts) = two_layer();
+        let (three, three_cuts) = three_layer();
+        let chain = [run(0, 0.0, 12.0, 0.0).left("c_in"), run(1, 8.0, 20.0, 0.0)];
+        let top = run(0, 16.0, 30.0, 0.0).right("c_out");
+        // A two-layer via chain, down to `M1` again.
+        let chain = [chain[0], chain[1], top];
+        let chain_cuts = [(0, 10.0, 0.0), (0, 18.0, 0.0)];
+        for (label, runs, cuts) in [
+            ("two layers", &two[..], &two_cuts[..]),
+            ("via chain", &chain[..], &chain_cuts[..]),
+            ("three layers", &three[..], &three_cuts[..]),
+        ] {
+            let sheet = build(runs, cuts, 1.0).unwrap();
+            let conductors: Vec<_> = runs.iter().map(|r| (r.name(), r.conductor())).collect();
+            let layers: Vec<_> = conductors.iter().map(|(n, c)| (n.as_str(), c)).collect();
+            let (vias, mesh) = cuts_and_mesh(cuts, 1.0);
+            let reference =
+                terminal_network(&layers, &vias, DBU_UM, &mesh, &Solver::default()).unwrap();
+            assert_eq!(sheet.network.conductance, reference.conductance, "{label}");
+            let (panels, maxwell) = solved_runs(&[("n", runs)], 1.0);
+            let extraction = join(&[("n", &sheet)], &panels, &maxwell).unwrap();
+            check(&extraction.network);
+            let actual = terminal_matrix(&extraction, 0);
+            let largest = reference
+                .conductance
+                .iter()
+                .fold(0.0f64, |m, g| m.max(g.abs()));
+            for (a, e) in actual.iter().zip(&reference.conductance) {
+                assert!(
+                    (a - e).abs() <= 1e-9 * largest,
+                    "{label}: {a:e} against {e:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_state_their_layer_and_are_deterministic() {
+        let (runs, cuts) = two_layer();
+        let sheet = build(&runs, &cuts, 7.0).unwrap();
+        let (panels, maxwell) = solved_runs(&[("n", &runs)], 7.0);
+        let extraction = join(&[("n", &sheet)], &panels, &maxwell).unwrap();
+        let names: Vec<_> = extraction
+            .network
+            .nodes()
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        // Seven cells and the landing on each layer, then the terminals.
+        let expected: Vec<String> = (0..16)
+            .map(|k| format!("n:M{}:{k}", 1 + k / 8))
+            .chain(["a_in".into(), "a_out".into()])
+            .collect();
+        assert_eq!(names, expected);
+        let again = join(
+            &[("n", &build(&runs, &cuts, 7.0).unwrap())],
+            &panels,
+            &maxwell,
+        );
+        assert_eq!(again.unwrap(), extraction);
+        // The cut is the one resistor between the layers.
+        let elements = extraction.network.elements();
+        let across: Vec<_> = elements
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, Kind::Conductance(_))
+                    && e.a.starts_with("n:M1")
+                    && e.b.as_deref().is_some_and(|b| b.starts_with("n:M2"))
+            })
+            .collect();
+        assert_eq!(across.len(), 1);
+        assert!((across[0].kind.value() * R_VIA - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn coupled_nets_sum_to_the_maxwell_matrix() {
+        let (a, a_cuts) = two_layer();
+        let v = [run(0, 0.0, 99.0, 1.5).left("v_in").right("v_out")];
+        let aggressor = build(&a, &a_cuts, 5.0).unwrap();
+        let victim = build(&v, &[], 5.0).unwrap();
+        let (panels, maxwell) = solved_runs(&[("a", &a), ("v", &v)], 5.0);
+        let extraction = join(&[("a", &aggressor), ("v", &victim)], &panels, &maxwell).unwrap();
+        check(&extraction.network);
+        let cap = capacitance(&extraction.network);
+        let nets = [nodes_of(&extraction, &[0]), nodes_of(&extraction, &[1])];
+        for (i, rows) in nets.iter().enumerate() {
+            for (j, columns) in nets.iter().enumerate() {
+                let lumped: f64 = rows
+                    .iter()
+                    .map(|&k| columns.iter().map(|&m| cap[k][m]).sum::<f64>())
+                    .sum();
+                let expected = maxwell.matrix[i][j];
+                assert!(
+                    (lumped - expected).abs() <= 1e-9 * maxwell.matrix[0][0],
+                    "({i}, {j}): {lumped:e} F against {expected:e} F"
+                );
+            }
+        }
+    }
+
+    /// `Σ_p C_p R(x_p)` of the two-layer wire: the Elmore delay at `a_out`
+    /// with the resistance from the driver to each panel, the landings
+    /// equipotential.
+    fn hand_delay(panels: &PanelMesh, maxwell: &Maxwell) -> f64 {
+        panels
+            .panels
+            .iter()
+            .enumerate()
+            .map(|(p, panel)| {
+                let x = panel.centroid[0] * 1e6;
+                let r = if panel.centroid[2] < 0.9e-6 {
+                    RSQ[0] * x.min(49.0)
+                } else {
+                    RSQ[0] * 49.0 + R_VIA + RSQ[1] * (x - 50.0).max(0.0)
+                };
+                maxwell.charges[0][p] * r
+            })
+            .sum()
+    }
+
+    #[test]
+    fn two_layer_wire_delay_converges_to_the_hand_calculation() {
+        let (runs, cuts) = two_layer();
+        let (panels, maxwell) = solved_runs(&[("n", &runs)], 1.0);
+        let expected = hand_delay(&panels, &maxwell);
+        let mut previous = f64::INFINITY;
+        for (cell, bound) in [(1.0, 0.015), (0.5, 0.0075), (0.25, 0.004)] {
+            let sheet = build(&runs, &cuts, cell).unwrap();
+            let extraction = join(&[("n", &sheet)], &panels, &maxwell).unwrap();
+            let [driver, far] = [0, 1].map(|t| extraction.nets[0].terminals[t]);
+            let delay = elmore(&extraction.network, driver, &[])[far];
+            let error = (delay / expected - 1.0).abs();
+            eprintln!(
+                "cells of {cell} um: {:.6} ps against {:.6} ps, error {error:.2e}",
+                delay * 1e12,
+                expected * 1e12
+            );
+            assert!(error <= bound, "{cell}: {error:e}");
+            assert!(error < previous, "{cell}: {error:e} after {previous:e}");
+            previous = error;
+        }
+    }
+
+    /// The capacitance to ground of the nodes whose name starts with
+    /// `prefix`.
+    fn ground_of(network: &Network, prefix: &str) -> f64 {
+        network
+            .elements()
+            .iter()
+            .filter(|e| e.b.is_none() && e.a.starts_with(prefix))
+            .map(|e| e.kind.value())
+            .sum()
+    }
+
+    #[test]
+    fn shapes_one_above_another_keep_their_own_panels() {
+        // `M2` runs back over the whole of `M1`, joined at the far end. The
+        // terminals are edges, so no panel falls on one, and the capacitance
+        // of the nodes of each layer is that of the panels at its height. A
+        // locator that took the first sheet under the centroid, whatever the
+        // layer, would put all of it on `M1`.
+        let runs = [
+            run(0, 0.0, 40.0, 0.0).left("u_in"),
+            run(1, 0.0, 40.0, 0.0).left("u_out"),
+        ];
+        let sheet = build(&runs, &[(0, 39.5, 0.0)], 2.0).unwrap();
+        let (panels, maxwell) = solved_runs(&[("n", &runs)], 2.0);
+        let extraction = join(&[("n", &sheet)], &panels, &maxwell).unwrap();
+        check(&extraction.network);
+        let of_height = |low: bool| {
+            panels
+                .panels
+                .iter()
+                .zip(&maxwell.charges[0])
+                .filter(|(panel, _)| (panel.centroid[2] < 0.9e-6) == low)
+                .map(|(_, q)| q)
+                .sum::<f64>()
+        };
+        for (prefix, low) in [("n:M1:", true), ("n:M2:", false)] {
+            let (actual, expected) = (ground_of(&extraction.network, prefix), of_height(low));
+            assert!(expected > 0.1 * maxwell.matrix[0][0]);
+            assert!(
+                (actual - expected).abs() <= 1e-9 * expected,
+                "{prefix}: {actual:e} F against {expected:e} F"
+            );
+        }
+    }
+
+    #[test]
+    fn faults_are_typed() {
+        // No cut joins the two wires, with terminals on the second or not.
+        let apart = [
+            run(0, 0.0, 10.0, 0.0).left("p").right("q"),
+            run(1, 0.0, 10.0, 0.0),
+        ];
+        assert_eq!(
+            build(&apart, &[], 1.0).unwrap_err(),
+            SheetError::UnjoinedLayer { layer: 1 }
+        );
+        let apart = [apart[0], apart[1].left("r").right("s")];
+        assert_eq!(
+            build(&apart, &[], 1.0).unwrap_err(),
+            SheetError::UnjoinedLayer { layer: 1 }
+        );
+
+        // The panels of an `M2` shape longer than its sheet, and of a shape
+        // on a layer the net has no sheet on.
+        let (runs, cuts) = two_layer();
+        let sheet = build(&runs, &cuts, 5.0).unwrap();
+        let longer = [runs[0], run(1, 49.0, 120.0, 0.0)];
+        let elsewhere = [runs[0], runs[1], run(2, 49.0, 99.0, 0.0)];
+        for shapes in [&longer[..], &elsewhere[..]] {
+            let (panels, maxwell) = solved_runs(&[("n", shapes)], 5.0);
+            let error = join(&[("n", &sheet)], &panels, &maxwell).unwrap_err();
+            let Error::PanelOffSheet { panel } = error else {
+                panic!("{error:?}");
+            };
+            let [x, _, z] = panels.panels[panel].centroid;
+            assert!(x > 99e-6 || z > 1.7e-6, "panel {panel} at {x}, {z}");
+        }
+
+        // A stackup without the layer of a sheet.
+        let (panels, maxwell) = solved_runs(&[("n", &runs)], 5.0);
+        let nets = [MultilayerNet {
+            conductor: "n",
+            extraction: &sheet,
+        }];
+        let error = extract_multilayer(&nets, &panels, &maxwell, stackup(), DBU_UM).unwrap_err();
+        assert_eq!(
+            error,
+            Error::UnknownLayer {
+                net: 0,
+                layer: "M2".into()
+            }
+        );
+        assert!(!error.to_string().is_empty());
+        assert!(!Error::AmbiguousLayer { panel: 1 }.to_string().is_empty());
+    }
+
+    /// The reduced coupled pair of a two-layer aggressor and a victim.
+    fn reduced_pair() -> (Network, Network) {
+        let (a, a_cuts) = two_layer();
+        let v = [run(0, 0.0, 99.0, 1.5).left("v_in").right("v_out")];
+        let aggressor = build(&a, &a_cuts, 5.0).unwrap();
+        let victim = build(&v, &[], 5.0).unwrap();
+        let (panels, maxwell) = solved_runs(&[("a", &a), ("v", &v)], 5.0);
+        let full = join(&[("a", &aggressor), ("v", &victim)], &panels, &maxwell)
+            .unwrap()
+            .network;
+        let reduced = full.reduce(5e-14).unwrap().network;
+        assert!(reduced.nodes().len() < full.nodes().len());
+        assert!(reduced.nodes().len() > 4, "nothing internal is left");
+        (full, reduced)
+    }
+
+    #[test]
+    fn reduced_multilayer_net_is_written_as_spice_and_spef() {
+        let (_, reduced) = reduced_pair();
+        let spice = write_network_subckt(&reduced, "pair").unwrap();
+        assert!(
+            spice.contains("\n.subckt pair a_in a_out v_in v_out\n"),
+            "{spice}"
+        );
+        let cards = spice
+            .lines()
+            .filter(|l| l.starts_with('R') || l.starts_with('C'))
+            .count();
+        assert_eq!(cards, reduced.elements().len());
+        assert!(spice.contains("a_M2_"), "{spice}");
+
+        let net = |name: &str, prefix: &str| spef::Net {
+            name: name.into(),
+            nodes: reduced
+                .nodes()
+                .iter()
+                .filter(|n| n.name.starts_with(prefix))
+                .map(|n| n.name.clone())
+                .collect(),
+            connections: [("in", Direction::Input), ("out", Direction::Output)]
+                .map(|(end, direction)| Connection {
+                    pin: Pin::Port(format!("{name}_{end}")),
+                    direction,
+                    node: format!("{name}_{end}"),
+                })
+                .to_vec(),
+        };
+        let design = Design {
+            name: "pair".into(),
+            nets: vec![net("a", "a:"), net("v", "v:")],
+        };
+        let text = spef::write(&reduced, &design).unwrap();
+        assert!(
+            text.contains("*D_NET a ") && text.contains("*D_NET v "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn ngspice_delay_of_the_written_multilayer_subcircuit() {
+        // A step on `a_in`, the victim's ends at zero volts. The area between
+        // the input and the far end of a linear network's step response is
+        // its Elmore delay, which the network gives by one solve. Skipped
+        // without ngspice on `PATH`.
+        if !ngspice_on_path() {
+            eprintln!("skipped: ngspice is not on PATH");
+            return;
+        }
+        let (full, reduced) = reduced_pair();
+        for network in [&full, &reduced] {
+            let subckt = write_network_subckt(network, "pair").unwrap();
+            let text = ngspice_raw(|raw| {
+                format!(
+                    "* multilayer pex::rc\n{subckt}X1 a_in a_out v_in v_out pair\n\
+                     Vin a_in 0 PULSE(0 1 1p 1p 1p 2n 4n)\nVv v_in 0 0\nVw v_out 0 0\n\
+                     .tran 0.05p 600p 0 0.05p\n.control\nrun\nset filetype=ascii\n\
+                     write {} v(a_in) v(a_out)\n.endc\n.end\n",
+                    raw.display()
+                )
+            });
+            let Raw { points, .. } = parse_raw(&text);
+            let area: f64 = points
+                .windows(2)
+                .map(|w| {
+                    let gap = |p: &[[f64; 2]]| p[1][0] - p[2][0];
+                    0.5 * (gap(&w[0]) + gap(&w[1])) * (w[1][0][0] - w[0][0][0])
+                })
+                .sum();
+            // Every node of the victim starts and ends at zero volts, so its
+            // nodes are all held for the first moment of the aggressor.
+            let quiet: Vec<usize> = network
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.name.starts_with("v:") || n.name.starts_with("v_"))
+                .map(|(k, _)| k)
+                .collect();
+            let expected = elmore(network, index(network, "a_in"), &quiet)[index(network, "a_out")];
+            eprintln!(
+                "{} nodes: {:.5} ps against {:.5} ps",
+                network.nodes().len(),
+                area * 1e12,
+                expected * 1e12
+            );
+            assert!(
+                (area / expected - 1.0).abs() <= 1e-3,
+                "{area:e} {expected:e}"
+            );
+        }
+    }
 }

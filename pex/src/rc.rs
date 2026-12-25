@@ -1,7 +1,8 @@
-//! Distributed RC network of the nets of one layer. [`extract`] joins the
-//! single-layer resistance mesh of each net with the panel charges of one
-//! capacitance solve of the same shapes, into one [`Network`] that
-//! a caller reduces with [`Network::reduce`].
+//! Distributed RC network of nets. [`extract`] joins the single-layer
+//! resistance mesh of each net, and [`extract_multilayer`] the stitched
+//! meshes of nets that cross layers through vias, with the panel charges of
+//! one capacitance solve of the same shapes, into one [`Network`] that a
+//! caller reduces with [`Network::reduce`].
 //!
 //! # Input
 //!
@@ -67,6 +68,48 @@
 //! one volt: that share is negative at every mesh in the tests, and such a
 //! pair is refused. The nets of a multi-net extraction are to be drawn as
 //! thin sheets ([`SurfaceConvention::ThinSheet`](crate::capacitance::SurfaceConvention::ThinSheet)).
+//!
+//! # Nets across layers
+//!
+//! A [`MultilayerNet`] is a set of shapes on several layers, joined by cuts:
+//! its [`MultilayerExtraction`] and
+//! the ID of the same shapes among the conductors of the panel mesh.
+//! [`extract_multilayer`] forms the network as above, with these
+//! differences.
+//!
+//! The nodes are those of the extraction. Every cell under the footprint of
+//! a cut on one layer shares one potential and so is one node, and each cut
+//! is a resistor between its two landing nodes. An unknown is named `<net
+//! ID>:<layer>:<k>`, `k` numbering the unknowns of the net in cell order,
+//! layer entry by layer entry; a terminal keeps its name, and a landing that
+//! holds a terminal is that terminal.
+//!
+//! A panel is located in the sheets of its own layer alone, so that shapes
+//! one above another each keep their panels. The layer of a panel is the
+//! conductor layer of the stackup whose height range, from bottom face to
+//! top face, holds the height of its centroid. Where two layers of a net
+//! both do, the one with metal at the centroid takes the panel, and if both
+//! have, it is an [`Error::AmbiguousLayer`]. A panel over a landing falls to
+//! the landing node of its layer, so its capacitance is on that side of the
+//! via resistor. The cut itself has no capacitance.
+//!
+//! Every shape of the net needs its sheet: one that no cut joins to the rest
+//! is an
+//! [`Error::UnjoinedLayer`](crate::resistance::Error::UnjoinedLayer) of the
+//! resistance extraction, and a panel with no sheet of its layer under it an
+//! [`Error::PanelOffSheet`].
+//!
+//! The landing is an ideal equipotential, and the branches into it keep
+//! their length to the cell centres inside it, so each side of a via has a
+//! resistance that exceeds that to the edge of the footprint by half a cell.
+//! `cargo test --test rc two_layer -- --nocapture` extracts a wire of 49 µm
+//! on M1 (10 ohm per square), a 1 by 1 µm cut of 100 ohm and 49 µm on M2 (5
+//! ohm per square), 1 µm wide thin sheets 0.3 µm thick at 0.5 and 1.3 µm
+//! over a ground plane in a dielectric of 3.9, with panels of at most 1 µm,
+//! and compares the Elmore delay at the open end with `Σ_p C_p R(x_p)`,
+//! `R(x)` the resistance from the driver to the point of panel `p` with
+//! each landing an equipotential. At cells of 1, 0.5 and 0.25 µm the
+//! relative error is at most 1.5 %, 0.75 % and 0.4 %.
 //!
 //! # Units
 //!
@@ -149,7 +192,9 @@
 //! Nothing is built on a fault: a `dbu_um` that is not finite and
 //! positive; a [`Maxwell`] that is not a solve of the [`PanelMesh`]; a net
 //! that names no conductor of the mesh, or the conductor of another net; a
-//! panel off the sheet of its net; a negative share; and a network that
+//! panel off the sheet of its net; a layer the stackup does not hold or a
+//! panel on two layers, in [`extract_multilayer`]; a negative share; and a
+//! network that
 //! [`Network::new`] refuses, a terminal name that repeats across the nets
 //! or a cell name.
 //!
@@ -245,9 +290,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::capacitance::{Maxwell, PanelMesh};
+use crate::capacitance::{Maxwell, Panel, PanelMesh};
 use crate::reduce::{Element, Network, Node};
-use crate::resistance::{Extraction as Sheet, Location};
+use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
+use crate::stackup::Stackup;
 
 /// A share of a panel below zero by more than this fraction of the largest
 /// diagonal entry of the nets is not the rounding of the solve.
@@ -255,6 +301,10 @@ const SHARE_FLOOR: f64 = 1e-12;
 
 /// Metres per micrometre.
 const MICROMETRE: f64 = 1e-6;
+
+/// A panel centroid this fraction of the top of a layer above or below it is
+/// still at the height of the layer.
+const HEIGHT_TOLERANCE: f64 = 1e-9;
 
 /// One net of the layer: its sheet and the ID of its shapes.
 #[derive(Debug, Clone, Copy)]
@@ -265,14 +315,27 @@ pub struct Net<'a> {
     pub sheet: &'a Sheet,
 }
 
+/// One net across layers: its stitched extraction and the ID of its shapes.
+#[derive(Debug, Clone, Copy)]
+pub struct MultilayerNet<'a> {
+    /// The ID of the net among the conductors of the [`PanelMesh`].
+    pub conductor: &'a str,
+    /// The resistance extraction of the net, from
+    /// [`extract_multilayer_mesh`](crate::resistance::extract_multilayer_mesh).
+    pub extraction: &'a MultilayerExtraction,
+}
+
 /// The nodes of one net in the [`Network`] of an [`Extraction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetNodes {
     /// The node of each terminal of the net, in terminal order.
     pub terminals: Vec<usize>,
-    /// The node of each unknown cell of the net, the index of
-    /// [`Extraction::cell_centre`](crate::resistance::Extraction::cell_centre),
-    /// in cell order.
+    /// The node of each unknown of the net. For a [`Net`], the unknown
+    /// cells in cell order, the index of
+    /// [`Extraction::cell_centre`](crate::resistance::Extraction::cell_centre);
+    /// for a [`MultilayerNet`], the
+    /// [unknowns](crate::resistance::MultilayerExtraction) of its
+    /// extraction, where the cells of a landing are one.
     pub cells: Vec<usize>,
 }
 
@@ -303,6 +366,12 @@ pub enum Error {
     /// net: the two extractions are not of the same shapes in the same
     /// drawing unit.
     PanelOffSheet { panel: usize },
+    /// Net `net` has a sheet on `layer`, which is no conductor layer of the
+    /// stackup.
+    UnknownLayer { net: usize, layer: String },
+    /// The height of panel `panel` is within more than one of the layers of
+    /// its net, and its centroid in a sheet of more than one of them.
+    AmbiguousLayer { panel: usize },
     /// Panel `panel` has a capacitance of `value` farads to ground, or to
     /// the net of the conductor ID `other`, below zero by more than the `tolerance`
     /// farads. Refine the mesh.
@@ -338,6 +407,14 @@ impl std::fmt::Display for Error {
                 f,
                 "the centroid of panel {panel} lies in no cell of its sheet: the extractions \
                  must be of the same shapes in the same drawing unit"
+            ),
+            Self::UnknownLayer { net, layer } => write!(
+                f,
+                "net {net} has a sheet on layer {layer:?}, which the stackup does not hold"
+            ),
+            Self::AmbiguousLayer { panel } => write!(
+                f,
+                "panel {panel} is at the height of two layers of its net with metal at its centroid"
             ),
             Self::NegativeShare {
                 panel,
@@ -376,6 +453,126 @@ pub fn extract(
     panels: &PanelMesh,
     maxwell: &Maxwell,
     dbu_um: f64,
+) -> Result<Extraction, Error> {
+    let locators: Vec<_> = nets.iter().map(|net| net.sheet.locator()).collect();
+    let parts = nets
+        .iter()
+        .map(|net| Part {
+            conductor: net.conductor,
+            cells: (0..net.sheet.unknowns())
+                .map(|k| format!("{}:{k}", net.conductor))
+                .collect(),
+            terminals: &net.sheet.terminals,
+            links: net.sheet.links().collect(),
+        })
+        .collect();
+    join(
+        parts,
+        panels,
+        maxwell,
+        dbu_um,
+        |n, p, _, x, y| match locators[n].locate(x, y) {
+            Some(Location::Unknown(k)) => Ok(k),
+            Some(Location::Terminal(t)) => Ok(nets[n].sheet.unknowns() + t),
+            None => Err(Error::PanelOffSheet { panel: p }),
+        },
+    )
+}
+
+/// [`extract`] for nets that cross layers: see [Nets across
+/// layers](#nets-across-layers). `stackup` is the one `panels` were cut
+/// against, which gives the height of each layer.
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_multilayer(
+    nets: &[MultilayerNet<'_>],
+    panels: &PanelMesh,
+    maxwell: &Maxwell,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<Extraction, Error> {
+    // The layer entries of each net, each with its height range in metres.
+    let mut entries: Vec<Vec<(LayerLocator<'_>, [f64; 2])>> = Vec::with_capacity(nets.len());
+    for (n, net) in nets.iter().enumerate() {
+        let mut layers = Vec::new();
+        for locator in net.extraction.locators() {
+            let Some(layer) = stackup
+                .conductors
+                .iter()
+                .find(|layer| layer.name == locator.layer())
+            else {
+                return Err(Error::UnknownLayer {
+                    net: n,
+                    layer: locator.layer().to_owned(),
+                });
+            };
+            let top = layer.z_bottom_um + layer.thickness_um;
+            let slack = HEIGHT_TOLERANCE * top.abs().max(layer.thickness_um);
+            let range = [layer.z_bottom_um - slack, top + slack].map(|z| z * MICROMETRE);
+            layers.push((locator, range));
+        }
+        entries.push(layers);
+    }
+    let parts = nets
+        .iter()
+        .map(|net| Part {
+            conductor: net.conductor,
+            cells: net
+                .extraction
+                .unknown_layers()
+                .iter()
+                .enumerate()
+                .map(|(k, layer)| format!("{}:{layer}:{k}", net.conductor))
+                .collect(),
+            terminals: &net.extraction.network.terminals,
+            links: net.extraction.links().to_vec(),
+        })
+        .collect();
+    join(parts, panels, maxwell, dbu_um, |n, p, panel, x, y| {
+        let z = panel.centroid[2];
+        let mut found: Option<(&str, usize)> = None;
+        for (entry, [low, high]) in &entries[n] {
+            if z < *low || z > *high {
+                continue;
+            }
+            let Some(node) = entry.locate(x, y) else {
+                continue;
+            };
+            match found {
+                Some((layer, _)) if layer != entry.layer() => {
+                    return Err(Error::AmbiguousLayer { panel: p });
+                }
+                Some(_) => {}
+                None => found = Some((entry.layer(), node)),
+            }
+        }
+        found
+            .map(|(_, node)| node)
+            .ok_or(Error::PanelOffSheet { panel: p })
+    })
+}
+
+/// The resistive part of one net. Its nodes are numbered from zero: the
+/// unknowns `cells`, by name, then the `terminals`.
+struct Part<'a> {
+    conductor: &'a str,
+    cells: Vec<String>,
+    terminals: &'a [String],
+    links: Vec<(usize, usize, f64)>,
+}
+
+/// Joins the resistive `nets` with the panel charges. `locate` gives the
+/// node of net `n` that holds panel `p`, whose centroid is at `(x, y)` in
+/// coordinate units.
+fn join(
+    nets: Vec<Part<'_>>,
+    panels: &PanelMesh,
+    maxwell: &Maxwell,
+    dbu_um: f64,
+    locate: impl Fn(usize, usize, &Panel, f64, f64) -> Result<usize, Error>,
 ) -> Result<Extraction, Error> {
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
@@ -421,25 +618,19 @@ pub fn extract(
             .fold(0.0, f64::max);
 
     // Node `offsets[n]` is the first cell of net `n`; its terminals follow.
-    let cells: Vec<usize> = nets.iter().map(|net| net.sheet.unknowns()).collect();
-    let terminals: Vec<usize> = nets.iter().map(|net| net.sheet.terminals.len()).collect();
+    let cells: Vec<usize> = nets.iter().map(|net| net.cells.len()).collect();
+    let terminals: Vec<usize> = nets.iter().map(|net| net.terminals.len()).collect();
     let mut offsets = vec![0];
     for n in 0..nets.len() {
         offsets.push(offsets[n] + cells[n] + terminals[n]);
     }
     let mut nodes = Vec::with_capacity(*offsets.last().unwrap());
-    for (n, net) in nets.iter().enumerate() {
-        nodes.extend((0..cells[n]).map(|k| Node::new(format!("{}:{k}", net.conductor))));
-        nodes.extend(
-            net.sheet
-                .terminals
-                .iter()
-                .map(|name| Node::kept(name.clone())),
-        );
+    for net in &nets {
+        nodes.extend(net.cells.iter().map(Node::new));
+        nodes.extend(net.terminals.iter().map(Node::kept));
     }
 
     // Every panel in turn: the node that holds it, then its shares.
-    let locators: Vec<_> = nets.iter().map(|net| net.sheet.locator()).collect();
     let metres = dbu_um * MICROMETRE;
     let mut ground = vec![0.0; nodes.len()];
     // `coupling[(i, j)][k]`: the capacitance of node `k` of net `i` to net
@@ -451,14 +642,7 @@ pub fn extract(
             continue;
         };
         let [x, y, _] = panel.centroid;
-        let location = locators[i]
-            .locate(x / metres, y / metres)
-            .ok_or(Error::PanelOffSheet { panel: p })?;
-        let k = offsets[i]
-            + match location {
-                Location::Unknown(k) => k,
-                Location::Terminal(t) => cells[i] + t,
-            };
+        let k = offsets[i] + locate(i, p, panel, x / metres, y / metres)?;
         let mut own = 0.0;
         for &c in &conductor_of {
             own += maxwell.charges[c][p];
@@ -477,7 +661,7 @@ pub fn extract(
 
     let mut elements = Vec::new();
     for (n, net) in nets.iter().enumerate() {
-        for (a, b, g) in net.sheet.links() {
+        for &(a, b, g) in &net.links {
             if g > 0.0 {
                 let a = &nodes[offsets[n] + a].name;
                 let b = &nodes[offsets[n] + b].name;

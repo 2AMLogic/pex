@@ -24,11 +24,12 @@ conductors over conductive slabs such as a silicon substrate.
 of capacitors, and an admittance at its extraction frequency as a narrowband
 RC network, refusing a matrix that no network of passive branches
 reproduces. `pex::reduce` eliminates the nodes of an RC network whose time
-constant is below a threshold, `pex::rc` joins a single-layer resistance mesh
-per net with the panel charges of one capacitance solve into the distributed
-RC network it reduces, and `pex::spef` writes such a network as IEEE 1481
-SPEF, one `*D_NET` block per net, from the nets and connections the caller
-names. End-to-end layout extraction remains planned.
+constant is below a threshold, `pex::rc` joins the resistance mesh of each
+net, on one layer or across layers through vias, with the panel charges of one
+capacitance solve into the distributed RC network it reduces. Such a network
+is written as a SPICE `.subckt` by `pex::spice::write_network_subckt`, and as
+IEEE 1481 SPEF by `pex::spef`, one `*D_NET` block per net, from the nets and
+connections the caller names. End-to-end layout extraction remains planned.
 
 ## Why build this
 
@@ -71,15 +72,16 @@ geometry, dielectric stackup descriptions, and
    capacitance between lossless slabs, and frequency-dependent admittance once
    a slab conducts. Windowed coupling and ground capacitance with shield/fill
    awareness remain planned.
-5. **RC network reduction (TICER, implemented for one layer).** `pex::rc`
-   joins a single-layer resistance mesh per net with the panel charges of one
-   capacitance solve into an RC network, and `pex::reduce` eliminates its
-   internal nodes below a configurable time-constant threshold, preserving
-   DC conductance between retained nodes. Elimination can change the total
-   coupling capacitance. Nets across layers with vias remain planned.
+5. **RC network reduction (TICER, implemented).** `pex::rc` joins a
+   resistance mesh per net, on one layer or across layers through vias, with
+   the panel charges of one capacitance solve into an RC network, and
+   `pex::reduce` eliminates its internal nodes below a configurable
+   time-constant threshold, preserving DC conductance between retained nodes.
+   Elimination can change the total coupling capacitance.
 6. **SPICE `.subckt` and IEEE 1481 SPEF writers (implemented).** `pex::spice`
    writes a resistor network, a capacitor network or a narrowband RC network
-   as a SPICE `.subckt` with a JSON extraction report of its port mapping;
+   as a SPICE `.subckt` with a JSON extraction report of its port mapping, and
+   a reduced RC network as a `.subckt`;
    `pex::spef` writes a reduced RC network as SPEF, one `*D_NET` block per
    net.
 

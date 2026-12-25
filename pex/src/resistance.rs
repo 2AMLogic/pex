@@ -319,6 +319,11 @@ pub enum Error {
         cut: usize,
         layer: String,
     },
+    /// No chain of cuts joins the layer entry `layer` to the first one, in
+    /// [`extract_multilayer_mesh`].
+    UnjoinedLayer {
+        layer: usize,
+    },
     /// The edge of terminal `0` has zero length.
     DegenerateTerminal(usize),
     /// The edge of terminal `0` is not on the conductor boundary.
@@ -407,6 +412,12 @@ impl fmt::Display for Error {
             ),
             Self::MissingLanding { cut, layer } => {
                 write!(f, "via cut {cut} has no landing on layer {layer}")
+            }
+            Self::UnjoinedLayer { layer } => {
+                write!(
+                    f,
+                    "no chain of cuts joins layer entry {layer} to the first one"
+                )
             }
             Self::DegenerateTerminal(i) => {
                 write!(f, "edge of terminal {i} must have positive length")
@@ -1272,8 +1283,10 @@ fn check_terminals<'a>(terminals: impl Iterator<Item = &'a Terminal> + Clone) ->
 
 mod cut_cells;
 mod stitch;
+pub(crate) use stitch::LayerLocator;
 pub use stitch::{
-    extract_multilayer, solve_multilayer_field, MultilayerField, MultilayerFieldSample, ViaCut,
+    extract_multilayer, extract_multilayer_mesh, solve_multilayer_field, MultilayerExtraction,
+    MultilayerField, MultilayerFieldSample, ViaCut,
 };
 
 struct Converged {

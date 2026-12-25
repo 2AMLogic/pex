@@ -10,8 +10,8 @@ branch values and DC conservation in its tests ([`CLAUDE.md`](CLAUDE.md)).
 Resistance and capacitance extraction, the TICER reduction, the SPICE
 writers and the SPEF writer exist today, and `pex::rc` joins a resistance mesh
 per net with the panel charges of one capacitance solve into a distributed RC
-network; the work now is nets across layers and layout ingestion, which
-complete the path from layout to netlist.
+network, for nets on one layer or across layers through vias; the work now is
+layout ingestion, which completes the path from layout to netlist.
 
 Status as of 2026-12-24, `main` @ `c7bdb99` with #70. This file orders the
 work. It is not the evidence of record: the plan and its status are in
@@ -31,8 +31,8 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4 |
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
 | 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed coupling with shield and fill awareness, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
-| 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one single-layer resistance mesh per net with the panel charges of one capacitance solve into the network to reduce. Nets across layers are not started | `pex::reduce`, `pex::rc`, #59, #70 |
-| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor and narrowband RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names | `pex::spice`, `pex::spef`, #36, #52, #44, #69 |
+| 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86 |
+| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names | `pex::spice`, `pex::spef`, #36, #52, #44, #69 |
 
 Also in place: the licence gate in CI (cargo-deny, copyleft-notice scan and
 the spec-route path check), #1.
@@ -52,11 +52,6 @@ Not yet on `main`, although the README names them:
 
 ## Now
 
-- **Nets across several layers with vias**, the follow-up of #70, which
-  scopes one layer. `pex::rc` takes one sheet per net. A net that crosses
-  layers needs the mesh of `extract_multilayer`, whose cells would retain
-  their outlines and their layer as the single-layer mesh does since #70,
-  and its panels located on each layer. No issue yet.
 - **A thick conductor beside another net.** #70 refuses a wire of finite
   thickness next to another net: the wall panels on its far side carry a
   positive charge when the other net is at one volt, a negative share at
@@ -124,10 +119,9 @@ Ruled out by [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
 
 ## Open direction questions
 
-1. With the TICER reduction (plan item 5, #59) and the SPEF writer (plan
-   item 6, #69) on `main`, which comes first: GDS/OASIS ingestion (plan
-   item 2), which is still not filed, or nets across layers (the follow-up of
-   #70)?
+1. With the TICER reduction (plan item 5, #59), the SPEF writer (plan
+   item 6, #69) and nets across layers (#86) done, is GDS/OASIS ingestion
+   (plan item 2), which is still not filed, next?
 2. Plan item 4 says "2.5D and 3D", and #39 scopes only the 2.5D
    stratified-medium solver. Is a 3D capacitance solver in scope for `pex`
    itself, or is 3D limited to validating against `geode-fem` references?
