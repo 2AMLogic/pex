@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T14:45:47Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T00:45:24Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -42,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#86**: Extract a distributed RC network for nets that cross layers through vias
 
 ## PRs Awaiting Review
 
@@ -61,10 +61,11 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#68**: Apply the stackup's etch bias to conductor outlines *(curated)*
+- **#86**: Extract a distributed RC network for nets that cross layers through vias *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#83**: Keep one copy of the workbench preset requests, shared by the site and the pex-wasm tests *(hermit)*
+_None._
 
 ## Epics
 
@@ -78,11 +79,11 @@ _None._
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| Curated | 2 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
