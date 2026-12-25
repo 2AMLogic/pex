@@ -324,7 +324,10 @@
 //! for and added, up to [`SolveControl::max_refinements`] times, and
 //! then the excitation is a [`SolveError::NotConverged`]. The matrix is
 //! dense, one double for each pair of panels, and a mesh above 8192
-//! panels is a [`SolveError::TooManyPanels`].
+//! panels is a [`SolveError::TooManyPanels`]. [`solve_windowed`] and
+//! [`solve_windowed_stratified`] take a larger mesh window by window, at
+//! the price of the coupling beyond a halo; the [`windowed`] module gives
+//! the method and its measured error.
 //!
 //! Two checks bracket the solve. Before it, panels of two conductors
 //! that come within 1e-9 of the sum of their radii of one another,
@@ -494,8 +497,12 @@
 pub mod admittance;
 /// Planar dielectric slabs and their spectral Green function.
 pub mod stratified;
+pub mod windowed;
 pub use admittance::{solve_admittance, Admittance};
 pub use stratified::{solve_stratified, Backside, StratifiedMedium};
+pub use windowed::{
+    solve_windowed, solve_windowed_stratified, Asymmetry, WindowControl, WindowError, Windowed,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -1929,6 +1936,7 @@ impl Rules {
 }
 
 /// A validated panel with a frame in its own plane.
+#[derive(Clone)]
 struct Facet {
     /// Three or four.
     count: usize,
@@ -2626,34 +2634,35 @@ fn validated(
     Ok((facets, images))
 }
 
-fn solve_with(
-    panels: &PanelMesh,
-    control: &SolveControl,
+/// The potential matrix of `facets`, factored: the upper triangle and the
+/// diagonal of the matrix, its `L` below and the diagonal of `L`, as
+/// [`factor`] leaves them. The entries are the symmetric Galerkin integrals
+/// for the chosen dielectric and reference: `kernel` over dielectric slabs,
+/// and otherwise the homogeneous kernel, less that of the `images` over a
+/// ground plane at `ground`.
+fn assembled(
+    facets: &[Facet],
+    images: &[Facet],
     ground: Option<f64>,
-    epsilon_scale: f64,
-    layered: Option<&StratifiedMedium>,
-) -> Result<Maxwell, SolveError> {
-    let (facets, images) = validated(panels, control, ground, layered, MAX_SOLVE_PANELS)?;
-    let count = panels.panels.len();
-    let conductors = panels.conductors.len();
-
-    // Symmetric Galerkin integrals for the chosen dielectric and reference.
-    let rules = Rules::new();
-    let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &facets));
+    kernel: &mut Option<stratified::Kernel<'_, f64>>,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<(Vec<f64>, Vec<f64>), SolveError> {
+    let count = facets.len();
     let mut matrix = vec![0.0; count * count];
     for first in 0..count {
         for second in first..count {
             let not_converged = |()| SolveError::IntegralNotConverged { first, second };
-            let value = match (&mut kernel, ground) {
+            let value = match (&mut *kernel, ground) {
                 (Some(kernel), _) => {
-                    kernel.integral(&facets[first], &facets[second], &rules, control)
+                    kernel.integral(&facets[first], &facets[second], rules, control)
                 }
-                (None, None) => pair_integral(&facets[first], &facets[second], &rules, control),
+                (None, None) => pair_integral(&facets[first], &facets[second], rules, control),
                 (None, Some(z)) => grounded_integral(
                     (&facets[first], &images[first]),
                     (&facets[second], &images[second]),
                     z,
-                    &rules,
+                    rules,
                     control,
                 ),
             };
@@ -2665,6 +2674,23 @@ fn solve_with(
         }
     }
     let diagonal = factor(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    Ok((matrix, diagonal))
+}
+
+fn solve_with(
+    panels: &PanelMesh,
+    control: &SolveControl,
+    ground: Option<f64>,
+    epsilon_scale: f64,
+    layered: Option<&StratifiedMedium>,
+) -> Result<Maxwell, SolveError> {
+    let (facets, images) = validated(panels, control, ground, layered, MAX_SOLVE_PANELS)?;
+    let count = panels.panels.len();
+    let conductors = panels.conductors.len();
+
+    let rules = Rules::new();
+    let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &facets));
+    let (matrix, diagonal) = assembled(&facets, &images, ground, &mut kernel, &rules, control)?;
 
     let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
     let mut columns = Vec::with_capacity(conductors);

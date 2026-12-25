@@ -116,11 +116,11 @@ pub enum Backside {
 #[derive(Clone, Debug)]
 pub struct StratifiedMedium {
     // bounds[i] separates region i from region i+1. Ground terminates region 0.
-    bounds: Vec<f64>,
-    eps: Vec<f64>,
+    pub(super) bounds: Vec<f64>,
+    pub(super) eps: Vec<f64>,
     // Conductivity of each region in S/m; zero in both exterior half-spaces.
     sigma: Vec<f64>,
-    ground: Option<f64>,
+    pub(super) ground: Option<f64>,
 }
 
 fn same_height(a: f64, b: f64) -> bool {
@@ -213,7 +213,7 @@ impl StratifiedMedium {
     /// The same stack with every conductivity set to zero: the regions an
     /// electrostatic solve sees, in which neighbors of one permittivity are
     /// one region whatever they conducted.
-    fn electrostatic(&self) -> Self {
+    pub(super) fn electrostatic(&self) -> Self {
         let mut medium = Self {
             eps: vec![self.eps[0]],
             sigma: vec![0.0],

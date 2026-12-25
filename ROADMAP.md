@@ -30,7 +30,7 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | 1. Analytic benchmark harness | Implemented | `pex::benchmarks`, `pex::verify`, [`pex/benchmarks/analytic-rc.json`](pex/benchmarks/analytic-rc.json), #2 |
 | 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4 |
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
-| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed coupling with shield and fill awareness, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
+| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix holds every conductor at a potential; floating fill, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86 |
 | 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names | `pex::spice`, `pex::spef`, #36, #52, #44, #69 |
 
@@ -87,8 +87,8 @@ network and a description of its nets, and nothing builds these from a layout.
   `conductors` and `vias` as its process table. Its answers to the six
   questions of #89, and the reader rules they settle, are in
   [`docs/design/structure-file-reader-rules.md`](docs/design/structure-file-reader-rules.md).
-- **Windowed coupling and ground capacitance with shield and fill awareness,
-  and 3D capacitance** (plan item 4, beyond what #39 scopes).
+- **Floating-fill awareness in windowed extraction, and 3D capacitance**
+  (plan item 4, beyond what #39 scopes).
 - **Field-calibrated validation**: comparisons with `geode-fem` electrostatic
   solves and Magic / ngspice reference runs, plus passivity, conservation,
   reciprocity and mesh-refinement convergence for every kernel
