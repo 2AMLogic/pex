@@ -6,7 +6,7 @@ driver of geode-fem, outside the test suite, and writes the fixture the test
 reads, `pex/tests/fixtures/geode-fem.json`. The test needs neither `geode`
 nor a mesher; run this only to regenerate the fixture:
 
-    geode=.../geode gmsh=.../gmsh scripts/geode-fem-reference.py \
+    scripts/geode-fem-reference.py --geode .../geode --gmsh .../gmsh \
         --work /tmp/pex-geode --output pex/tests/fixtures/geode-fem.json
 
 Each case is solved on three meshes in two boxes, once with the outer walls
