@@ -16,7 +16,7 @@ mod common;
 mod network;
 
 use common::ngspice_on_path;
-use network::{capacitance, check_invariants, conductance, index};
+use network::{capacitance, check_invariants, conductance, index, solve_dense};
 use pex::reduce::{Element, Eliminated, End, Error, Kind, Network, Node};
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -88,38 +88,6 @@ fn ground_capacitance(network: &Network) -> f64 {
             Kind::Conductance(_) => None,
         })
         .sum()
-}
-
-/// Solves `a x = b` by Gauss elimination with partial pivoting.
-fn solve(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
-    let n = b.len();
-    let mut a = a.to_vec();
-    let mut x = b.to_vec();
-    for k in 0..n {
-        let p = (k..n)
-            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
-            .unwrap();
-        assert!(a[p][k].abs() > 0.0, "singular matrix {a:?}");
-        a.swap(k, p);
-        x.swap(k, p);
-        let (head, tail) = a.split_at_mut(k + 1);
-        let pivot_row = &head[k];
-        for (offset, row) in tail.iter_mut().enumerate() {
-            let i = k + 1 + offset;
-            let f = row[k] / pivot_row[k];
-            for (dst, &src) in row[k..n].iter_mut().zip(&pivot_row[k..n]) {
-                *dst -= f * src;
-            }
-            x[i] -= f * x[k];
-        }
-    }
-    for i in (0..n).rev() {
-        for j in i + 1..n {
-            x[i] -= a[i][j] * x[j];
-        }
-        x[i] /= a[i][i];
-    }
-    x
 }
 
 /// A complex number in binary64 parts.
@@ -278,7 +246,7 @@ fn schur(g: &[Vec<f64>], kept: &[usize]) -> Vec<Vec<f64>> {
         .iter()
         .map(|&k| {
             let column: Vec<f64> = eliminated.iter().map(|&e| g[e][k]).collect();
-            solve(&gee, &column)
+            solve_dense(&gee, &column)
         })
         .collect();
     kept.iter()
@@ -312,7 +280,7 @@ fn elmore_delays(network: &Network, driver: usize) -> Vec<f64> {
         .map(|&i| unknowns.iter().map(|&j| g[i][j]).collect())
         .collect();
     let b: Vec<f64> = unknowns.iter().map(|&i| c[i].iter().sum()).collect();
-    let x = solve(&a, &b);
+    let x = solve_dense(&a, &b);
     let mut delays = vec![0.0; n];
     for (&i, delay) in unknowns.iter().zip(x) {
         delays[i] = delay;
