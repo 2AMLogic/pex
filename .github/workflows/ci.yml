@@ -48,10 +48,26 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # ngspice is installed below, so a test that needs it fails when it
+      # cannot start the simulator instead of skipping itself
+      # (`ngspice_on_path`, pex/tests/common/mod.rs).
+      PEX_REQUIRE_NGSPICE: "1"
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
+      - name: Install ngspice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ngspice
+      - run: ngspice --version
       - run: cargo test --workspace
+      # A test's output is captured, so a skipped test prints `ok` as a test
+      # that ran does. This second run prints what each ngspice test printed.
+      - name: Output of the ngspice tests
+        run: |
+          echo "PEX_REQUIRE_NGSPICE=$PEX_REQUIRE_NGSPICE"
+          cargo test --workspace -- --nocapture ngspice
 
   deny:
     name: cargo deny
