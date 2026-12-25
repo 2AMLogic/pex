@@ -61,11 +61,13 @@ Not yet on `main`, although the README names them:
 
 ## Now
 
-- **A thick conductor beside another net.** #70 refuses a wire of finite
-  thickness next to another net: the wall panels on its far side carry a
-  positive charge when the other net is at one volt, a negative share at
-  the panel, at every mesh the tests tried. The multi-net checks draw thin
-  sheets. See [open question 6](#open-direction-questions).
+- **A thick conductor beside another net (resolved in #92).** `pex::rc`
+  sums the panel shares at each resistance node, separately for ground
+  and for each other net. Wires of finite thickness can couple even with
+  negative shares on individual panels. A sum still negative beyond
+  roundoff gives `NegativeShare` at that node. This can happen when cells
+  are finer than panels. See [the mesh cases](pex/src/rc.rs) and
+  `cargo test --test rc thick_wires`.
 
 ## Next
 
@@ -75,8 +77,8 @@ Open curated issues, each independent of the others:
    item 2).
 2. **#71 Grade capacitance panels towards conductor edges** (plan item 4).
 
-Not yet filed: GDS/OASIS polygon and connectivity ingestion (plan item 2; see
-[Later](#later)) and the follow-ups of #70 in [Now](#now).
+GDS/OASIS polygon and connectivity ingestion (plan item 2) is still to be
+filed. See [Later](#later).
 
 ## Later
 
@@ -143,7 +145,3 @@ Ruled out by [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
 5. Is there a target process or reference design that defines "end-to-end
    layout extraction" as done? #39 names Sky130, GF180MCU and IHP SG13G2 as
    context only.
-6. A conductor of finite thickness beside another net has panels on its far
-   side with a positive induced charge, which #70 refuses as a negative
-   share. Should such a panel be lumped into its node before the share is
-   checked, or should the far side be modelled another way?

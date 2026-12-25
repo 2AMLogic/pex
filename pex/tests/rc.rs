@@ -98,7 +98,12 @@ fn wire(id: &str, y: f64, length: f64) -> Conductor {
 
 /// The panel mesh and its solve over the ground plane: every shape on the
 /// wire layer, meshed so that no panel is wider than `edge` µm.
-fn solved(shapes: Vec<Shape>, edge: f64, surface: SurfaceConvention) -> (PanelMesh, Maxwell) {
+fn solved(
+    shapes: Vec<Shape>,
+    edge: f64,
+    edge_grading: u32,
+    surface: SurfaceConvention,
+) -> (PanelMesh, Maxwell) {
     let geometry = Geometry {
         stackup: stackup(),
         dbu_um: DBU_UM,
@@ -109,7 +114,7 @@ fn solved(shapes: Vec<Shape>, edge: f64, surface: SurfaceConvention) -> (PanelMe
         &geometry,
         &PanelMeshControl {
             max_edge_um: edge,
-            edge_grading: 0,
+            edge_grading,
         },
     )
     .unwrap();
@@ -201,6 +206,7 @@ fn wire_network(length: f64, cell: f64, panel: f64, surface: SurfaceConvention) 
     let (panels, maxwell) = solved(
         vec![shape("w", rect(0.0, 0.0, length, 1.0))],
         panel,
+        0,
         surface,
     );
     let extraction = extract(
@@ -335,42 +341,182 @@ fn wire_delay_is_rc_over_2_at_the_open_end_and_3rc_over_8_at_the_midpoint() {
 /// edge at `y = 0` and a victim `v` 0.5 µm away, as thin sheets, in `n`
 /// cells of one row.
 fn pair(n: usize) -> (Sheet, Sheet, PanelMesh, Maxwell, Extraction) {
-    let length = 100.0;
-    let cell = length / n as f64;
+    let cell = 100.0 / n as f64;
+    let (a, v, panels, maxwell) = wires(100.0, 0.5, cell, cell, 0, SurfaceConvention::ThinSheet);
+    let extraction = extract(&pair_nets(&a, &v), &panels, &maxwell, DBU_UM).unwrap();
+    (a, v, panels, maxwell, extraction)
+}
+
+fn wires(
+    length: f64,
+    gap: f64,
+    cell: f64,
+    edge: f64,
+    edge_grading: u32,
+    surface: SurfaceConvention,
+) -> (Sheet, Sheet, PanelMesh, Maxwell) {
     let aggressor = net("a", 0.0, length, cell);
-    let victim = net("v", 1.5, length, cell);
+    let victim = net("v", 1.0 + gap, length, cell);
     let (panels, maxwell) = solved(
         vec![
             shape("a", rect(0.0, 0.0, length, 1.0)),
-            shape("v", rect(0.0, 1.5, length, 2.5)),
+            shape("v", rect(0.0, 1.0 + gap, length, 2.0 + gap)),
         ],
-        cell,
-        SurfaceConvention::ThinSheet,
+        edge,
+        edge_grading,
+        surface,
     );
-    let extraction = extract(
-        &[
-            Net {
-                conductor: "a",
-                sheet: &aggressor,
-            },
-            Net {
-                conductor: "v",
-                sheet: &victim,
-            },
-        ],
-        &panels,
-        &maxwell,
-        DBU_UM,
-    )
-    .unwrap();
-    (aggressor, victim, panels, maxwell, extraction)
+    (aggressor, victim, panels, maxwell)
+}
+
+fn pair_nets<'a>(aggressor: &'a Sheet, victim: &'a Sheet) -> [Net<'a>; 2] {
+    [
+        Net {
+            conductor: "a",
+            sheet: aggressor,
+        },
+        Net {
+            conductor: "v",
+            sheet: victim,
+        },
+    ]
+}
+
+fn maxwell_tolerance(maxwell: &Maxwell) -> f64 {
+    1e-9 * maxwell
+        .matrix
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, &c| m.max(c.abs()))
+}
+
+/// Sum the nodal matrix over the two nets and compare all four entries.
+fn check_maxwell(extraction: &Extraction, maxwell: &Maxwell) {
+    check(&extraction.network);
+    let cap = capacitance(&extraction.network);
+    let tolerance = maxwell_tolerance(maxwell);
+    let nets = [nodes_of(extraction, &[0]), nodes_of(extraction, &[1])];
+    for (i, rows) in nets.iter().enumerate() {
+        for (j, columns) in nets.iter().enumerate() {
+            let lumped: f64 = rows
+                .iter()
+                .map(|&k| columns.iter().map(|&m| cap[k][m]).sum::<f64>())
+                .sum();
+            let expected = maxwell.matrix[i][j];
+            assert!(
+                (lumped - expected).abs() <= tolerance,
+                "({i}, {j}): {lumped:e} F against {expected:e} F"
+            );
+        }
+    }
+}
+
+#[test]
+fn thick_wires_sum_to_the_maxwell_matrix() {
+    // One cell across at three gaps, then two cells across with panels
+    // matching the cells, then panels graded towards the conductor edges.
+    for (length, gap, edge, grading, cells) in [
+        (100.0, 0.5, 10.0, 0, 10),
+        (100.0, 0.2, 10.0, 0, 10),
+        (100.0, 2.0, 10.0, 0, 10),
+        (10.0, 0.5, 0.5, 0, 40),
+        (100.0, 0.5, 10.0, 2, 10),
+    ] {
+        let (a, v, panels, maxwell) = wires(
+            length,
+            gap,
+            edge,
+            edge,
+            grading,
+            SurfaceConvention::FiniteThickness,
+        );
+        let extraction = extract(&pair_nets(&a, &v), &panels, &maxwell, DBU_UM).unwrap();
+        assert!(extraction.nets.iter().all(|net| net.cells.len() == cells));
+        check_maxwell(&extraction, &maxwell);
+    }
+}
+
+#[test]
+fn clamping_negative_panel_shares_overstates_the_coupling_of_thick_wires() {
+    // With the victim at one volt, panel 20 of the aggressor carries a
+    // positive charge. Dropping such panels would fail the same sum test.
+    let (_, _, panels, maxwell) = wires(
+        100.0,
+        0.5,
+        10.0,
+        10.0,
+        0,
+        SurfaceConvention::FiniteThickness,
+    );
+    assert!(maxwell.charges[1][20] > 0.0);
+    let clamped: f64 = panels
+        .panels
+        .iter()
+        .enumerate()
+        .filter(|(_, panel)| panel.conductor == 0)
+        .map(|(p, _)| (-maxwell.charges[1][p]).max(0.0))
+        .sum();
+    let expected = -maxwell.matrix[0][1];
+    assert!(clamped - expected > maxwell_tolerance(&maxwell));
+}
+
+#[test]
+fn thick_wires_with_cells_finer_than_panels_can_leave_a_negative_node_sum() {
+    let (a, v, panels, maxwell) = wires(10.0, 0.5, 0.5, 1.0, 0, SurfaceConvention::FiniteThickness);
+    let error = extract(&pair_nets(&a, &v), &panels, &maxwell, DBU_UM).unwrap_err();
+    eprintln!("{error}");
+    assert!(matches!(
+        error,
+        Error::NegativeShare { node, other: Some(other), value, tolerance }
+            if node == "a:1" && other == "v" && value < -tolerance
+    ));
+    // Match only the aggressor to the panels. The victim still has a
+    // negative sum, even though it only supplies the weights in (2).
+    let coarse = net("a", 0.0, 10.0, 1.0);
+    let error = extract(&pair_nets(&coarse, &v), &panels, &maxwell, DBU_UM).unwrap_err();
+    eprintln!("{error}");
+    assert!(matches!(
+        error,
+        Error::NegativeShare { node, other: Some(other), value, tolerance }
+            if node.starts_with("v:") && other == "a" && value < -tolerance
+    ));
+}
+
+#[test]
+fn ground_shares_round_per_panel_and_check_the_sum_at_the_node() {
+    // Two thin panels on one node. Substitute charges to exercise the
+    // rounding boundary independently of the field solve.
+    let wire = wire_network(10.0, 10.0, 5.0, SurfaceConvention::ThinSheet);
+    let nets = [Net {
+        conductor: "w",
+        sheet: &wire.sheet,
+    }];
+    let c = wire.maxwell.matrix[0][0];
+    let floor = 1e-12 * c;
+    let with_charges = |charges: [f64; 2]| {
+        let mut maxwell = wire.maxwell.clone();
+        maxwell.charges[0].copy_from_slice(&charges);
+        extract(&nets, &wire.panels, &maxwell, DBU_UM)
+    };
+    let reference = with_charges([0.0, c]).unwrap();
+    assert_eq!(with_charges([-floor, c]).unwrap(), reference);
+    assert_eq!(with_charges([-c, 2.0 * c]).unwrap(), reference);
+    assert_eq!(
+        with_charges([-2.0 * c, c]).unwrap_err(),
+        Error::NegativeShare {
+            node: "w:0".into(),
+            other: None,
+            value: -c,
+            tolerance: floor
+        }
+    );
 }
 
 #[test]
 fn the_network_sums_to_the_maxwell_matrix_and_keeps_the_dc_resistance() {
     let (aggressor, victim, _, maxwell, extraction) = pair(10);
     let network = &extraction.network;
-    check(network);
+    check_maxwell(&extraction, &maxwell);
     assert_eq!(network.nodes().len(), 24);
     assert_eq!(extraction.nets[0].cells, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(extraction.nets[0].terminals, [10, 11]);
@@ -382,29 +528,6 @@ fn the_network_sums_to_the_maxwell_matrix_and_keeps_the_dc_resistance() {
     for net in &extraction.nets {
         assert!(net.cells.iter().all(|&k| !network.nodes()[k].keep));
         assert!(net.terminals.iter().all(|&k| network.nodes()[k].keep));
-    }
-
-    // Summed over the nodes of each net, the capacitances are the Maxwell
-    // matrix.
-    let cap = capacitance(network);
-    let scale = maxwell
-        .matrix
-        .iter()
-        .flatten()
-        .fold(0.0f64, |m, &c| m.max(c.abs()));
-    let nets = [nodes_of(&extraction, &[0]), nodes_of(&extraction, &[1])];
-    for (i, rows) in nets.iter().enumerate() {
-        for (j, columns) in nets.iter().enumerate() {
-            let lumped: f64 = rows
-                .iter()
-                .map(|&k| columns.iter().map(|&m| cap[k][m]).sum::<f64>())
-                .sum();
-            let expected = maxwell.matrix[i][j];
-            assert!(
-                (lumped - expected).abs() <= 1e-9 * scale,
-                "({i}, {j}): {lumped:e} F against {expected:e} F"
-            );
-        }
     }
 
     // At direct current the terminals of each net draw what the resistance
@@ -551,6 +674,7 @@ fn the_capacitance_of_a_contact_rectangle_lands_on_its_terminal() {
     let (panels, maxwell) = solved(
         vec![shape("w", rect(0.0, 0.0, length, 1.0))],
         10.0,
+        0,
         SurfaceConvention::FiniteThickness,
     );
     let extraction = extract(
@@ -809,7 +933,27 @@ fn ngspice_two_net_noise_and_delay_of_the_full_and_the_reduced_network() {
     let reduction = full.reduce(1e-13).unwrap();
     assert_eq!(reduction.report.eliminated.len(), 32);
     assert_eq!(reduction.network.nodes().len(), 12);
-    check(&reduction.network);
+    check_noise_and_delay(full, &reduction.network);
+}
+
+#[test]
+fn ngspice_thick_wires_keep_noise_and_delay_after_reduction() {
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    let (a, v, panels, maxwell) =
+        wires(100.0, 0.5, 5.0, 5.0, 0, SurfaceConvention::FiniteThickness);
+    let extraction = extract(&pair_nets(&a, &v), &panels, &maxwell, DBU_UM).unwrap();
+    check_maxwell(&extraction, &maxwell);
+    let full = &extraction.network;
+    let reduction = full.reduce(1e-13).unwrap();
+    assert!(!reduction.report.eliminated.is_empty());
+    check_noise_and_delay(full, &reduction.network);
+}
+
+fn check_noise_and_delay(full: &Network, reduced_network: &Network) {
+    check(reduced_network);
     let measure = |network: &Network| {
         let points = ngspice_tran(network);
         let peak = |k: usize| points.iter().map(|p| p.1[k]).fold(0.0f64, f64::max);
@@ -823,14 +967,14 @@ fn ngspice_two_net_noise_and_delay_of_the_full_and_the_reduced_network() {
         [peak(1), peak(2), crossing(0, 0.5)]
     };
     let whole = measure(full);
-    let reduced = measure(&reduction.network);
+    let reduced = measure(reduced_network);
     for (label, measured, nodes, elements) in [
         ("full", whole, full.nodes().len(), full.elements().len()),
         (
             "reduced",
             reduced,
-            reduction.network.nodes().len(),
-            reduction.network.elements().len(),
+            reduced_network.nodes().len(),
+            reduced_network.elements().len(),
         ),
     ] {
         eprintln!(
@@ -853,16 +997,7 @@ fn ngspice_two_net_noise_and_delay_of_the_full_and_the_reduced_network() {
 #[test]
 fn faults_are_refused() {
     let (aggressor, victim, panels, maxwell, _) = pair(10);
-    let nets = [
-        Net {
-            conductor: "a",
-            sheet: &aggressor,
-        },
-        Net {
-            conductor: "v",
-            sheet: &victim,
-        },
-    ];
+    let nets = pair_nets(&aggressor, &victim);
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         match extract(&nets, &panels, &maxwell, bad).unwrap_err() {
             Error::InvalidDatabaseUnit(unit) => {
@@ -964,29 +1099,6 @@ fn faults_are_refused() {
         Err(Error::PanelOffSheet { .. })
     ));
 
-    // Thick wires side by side: the wall on the far side of a wire carries
-    // a positive charge when the other wire is at one volt, and the first
-    // panel of the south wall of the aggressor, panel 20, has a negative
-    // share.
-    let (thick, solve_thick) = solved(
-        vec![
-            shape("a", rect(0.0, 0.0, 100.0, 1.0)),
-            shape("v", rect(0.0, 1.5, 100.0, 2.5)),
-        ],
-        10.0,
-        SurfaceConvention::FiniteThickness,
-    );
-    let error = extract(&nets, &thick, &solve_thick, DBU_UM).unwrap_err();
-    eprintln!("{error}");
-    assert!(matches!(
-        error,
-        Error::NegativeShare {
-            panel: 20,
-            other: Some(ref other),
-            ..
-        } if other == "v"
-    ));
-
     // A terminal name that repeats across the nets.
     let mut conductor = wire("v", 1.5, 100.0);
     conductor.terminals[0].name = "a_in".into();
@@ -1029,13 +1141,13 @@ fn faults_are_refused() {
         Error::RepeatedConductor { net: 1, first: 0 },
         Error::PanelOffSheet { panel: 7 },
         Error::NegativeShare {
-            panel: 3,
+            node: "a:3".into(),
             other: None,
             value: -1e-18,
             tolerance: 1e-26,
         },
         Error::NegativeShare {
-            panel: 3,
+            node: "a:3".into(),
             other: Some("v".into()),
             value: -1e-18,
             tolerance: 1e-26,
@@ -1084,6 +1196,7 @@ fn a_tapered_wire_locates_its_panels_along_its_sloped_edges() {
     let (panels, maxwell) = solved(
         vec![shape("w", outline)],
         1.25,
+        0,
         SurfaceConvention::FiniteThickness,
     );
     let extraction = extract(
