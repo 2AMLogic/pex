@@ -1537,40 +1537,43 @@
     }
   }
 
-  function buildSquareTable(labels, matrix, unitSuffix, digits) {
+  // `rows` holds formatted cell strings, row header first.
+  function buildTable(headers, rows, isHighlighted) {
     const table = document.createElement("table");
     table.className = "data-table";
     const thead = document.createElement("thead");
     const trHead = document.createElement("tr");
-    const corner = document.createElement("th");
-    corner.className = "row-hdr";
-    corner.textContent = unitSuffix;
-    trHead.appendChild(corner);
-    for (const name of labels) {
+    headers.forEach((h, i) => {
       const th = document.createElement("th");
-      th.textContent = name;
+      if (i === 0) th.className = "row-hdr";
+      th.textContent = h;
       trHead.appendChild(th);
-    }
+    });
     thead.appendChild(trHead);
     table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    matrix.forEach((row, r) => {
+    rows.forEach((row, r) => {
       const tr = document.createElement("tr");
-      const rh = document.createElement("td");
-      rh.className = "row-hdr";
-      rh.textContent = labels[r];
-      tr.appendChild(rh);
-      row.forEach((val, c) => {
+      row.forEach((v, i) => {
         const td = document.createElement("td");
-        if (r === c) td.className = "diag-cell";
-        td.textContent = fmtNum(val, digits);
+        if (i === 0) td.className = "row-hdr";
+        if (isHighlighted(r, i)) td.className = "diag-cell";
+        td.textContent = v;
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
     return table;
+  }
+
+  function buildSquareTable(labels, matrix, unitSuffix, digits) {
+    return buildTable(
+      [unitSuffix, ...labels],
+      matrix.map((row, r) => [labels[r], ...row.map((val) => fmtNum(val, digits))]),
+      (r, i) => i === r + 1
+    );
   }
 
   function renderResistanceMatrices(resp) {
@@ -1591,39 +1594,16 @@
         buildSquareTable(resp.terminals, resp.conductance_s, "G [S]", 4)
       );
     } else {
-      const table = document.createElement("table");
-      table.className = "data-table";
-      const thead = document.createElement("thead");
-      const trh = document.createElement("tr");
-      ["Card", "Port A", "Port B", "R [Ohm]", "G [S]"].forEach((h, i) => {
-        const th = document.createElement("th");
-        if (i === 0) th.className = "row-hdr";
-        th.textContent = h;
-        trh.appendChild(th);
-      });
-      thead.appendChild(trh);
-      table.appendChild(thead);
-      const tbody = document.createElement("tbody");
-      resp.branches.forEach((b) => {
-        const tr = document.createElement("tr");
-        const vals = [
-          b.name,
-          b.terminal_a,
-          b.terminal_b,
-          fmtNum(b.resistance_ohm, 5),
-          fmtNum(b.conductance_s, 4)
-        ];
-        vals.forEach((v, i) => {
-          const td = document.createElement("td");
-          if (i === 0) td.className = "row-hdr";
-          if (i === 3) td.className = "diag-cell";
-          td.textContent = v;
-          tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-      });
-      table.appendChild(tbody);
-      els.matrixTableWrap.appendChild(table);
+      const rows = resp.branches.map((b) => [
+        b.name,
+        b.terminal_a,
+        b.terminal_b,
+        fmtNum(b.resistance_ohm, 5),
+        fmtNum(b.conductance_s, 4)
+      ]);
+      els.matrixTableWrap.appendChild(
+        buildTable(["Card", "Port A", "Port B", "R [Ohm]", "G [S]"], rows, (r, i) => i === 3)
+      );
     }
   }
 
@@ -1650,25 +1630,10 @@
         buildSquareTable(resp.conductors, resp.conductance_us, "G [uS]", 4)
       );
     } else {
-      const table = document.createElement("table");
-      table.className = "data-table";
-      const thead = document.createElement("thead");
-      const trh = document.createElement("tr");
       const headers = resp.conductance_us
         ? ["Conductor", "C_self [fF]", "C_gnd [fF]", "G_gnd [uS]", "R_gnd [Ohm]", "Q"]
         : ["Conductor", "C_self [fF]", "C_gnd [fF]", "Peak Coupling"];
-      headers.forEach((h, i) => {
-        const th = document.createElement("th");
-        if (i === 0) th.className = "row-hdr";
-        th.textContent = h;
-        trh.appendChild(th);
-      });
-      thead.appendChild(trh);
-      table.appendChild(thead);
-
-      const tbody = document.createElement("tbody");
-      resp.shunt_to_ground.forEach((sh) => {
-        const tr = document.createElement("tr");
+      const rows = resp.shunt_to_ground.map((sh) => {
         let rowVals;
         if (resp.conductance_us) {
           rowVals = [
@@ -1692,17 +1657,9 @@
             `${(bestRatio * 100).toFixed(1)}%`
           ];
         }
-        rowVals.forEach((v, i) => {
-          const td = document.createElement("td");
-          if (i === 0) td.className = "row-hdr";
-          if (i === 1) td.className = "diag-cell";
-          td.textContent = v;
-          tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
+        return rowVals;
       });
-      table.appendChild(tbody);
-      els.matrixTableWrap.appendChild(table);
+      els.matrixTableWrap.appendChild(buildTable(headers, rows, (r, i) => i === 1));
     }
   }
 
