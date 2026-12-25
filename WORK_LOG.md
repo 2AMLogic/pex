@@ -8,6 +8,8 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-25
 
+- **PR #108**: test: check the terminal-matrix invariants in one helper
+- **Issue #106** (closed): Check the resistance tests' terminal-matrix invariants in one helper
 - **PR #105**: feat(rc): extract distributed RC networks for nets that cross layers through vias
 - **PR #104**: refactor(site): build the matrix panel tables with one function
 - **PR #103**: test: parse ngspice raw files in one place
