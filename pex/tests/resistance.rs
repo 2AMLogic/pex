@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 mod common;
 
-use common::ngspice_on_path;
+use common::{ngspice_on_path, Raw};
 use pex::resistance::{
     extract, Conductor, Diagnostics, Error, Extraction, MeshControl, Point, RefineRegion,
     ResistorEdge, Solver, Terminal,
@@ -2554,42 +2554,16 @@ fn parse_json(text: &str) -> serde_json::Result<Value> {
 }
 
 /// The vectors of the ASCII raw file `raw` that ngspice wrote for one
-/// operating point, by name: the `Variables:` section lists them in order,
-/// and the `Values:` section one line per value, the first behind the point
-/// index.
+/// operating point, by name.
 fn raw_point(raw: &str) -> Vec<(String, f64)> {
     assert!(raw.contains("No. Points: 1\n"), "{raw}");
-    let header = raw
-        .split_once("Variables:\n")
-        .expect("no Variables section")
-        .1;
-    let names: Vec<String> = header
-        .split_once("\nValues:\n")
-        .expect("no Values section")
-        .0
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.split('\t')
-                .nth(2)
-                .expect("a variable line")
-                .to_string()
-        })
-        .collect();
-    let values = raw.split_once("Values:\n").unwrap().1;
-    let mut lines = values.lines().filter(|line| !line.trim().is_empty());
-    let first = lines.next().unwrap();
-    let mut point = vec![first
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .parse::<f64>()
-        .unwrap()];
-    for line in lines {
-        point.push(line.trim().parse::<f64>().unwrap());
-    }
-    assert_eq!(point.len(), names.len(), "{raw}");
-    names.into_iter().zip(point).collect()
+    assert!(raw.contains("Flags: real\n"), "{raw}");
+    let Raw { names, points } = common::parse_raw(raw);
+    assert_eq!(points.len(), 1, "{raw}");
+    names
+        .into_iter()
+        .zip(points[0].iter().map(|value| value[0]))
+        .collect()
 }
 
 /// The current entering each port of the written subcircuit `text` when

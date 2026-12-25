@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 mod common;
 
-use common::{ngspice_on_path, ngspice_raw};
+use common::{ngspice_on_path, ngspice_raw, parse_raw, Raw};
 use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, Admittance, Backside, Boundary, Error,
@@ -5194,41 +5194,18 @@ fn ngspice_ac_currents(text: &str, driven: usize, frequency_hz: f64) -> Vec<Phas
         deck
     });
     assert!(raw.contains("Flags: complex\n"), "{raw}");
-    let header = raw
-        .split_once("Variables:\n")
-        .expect("no Variables section")
-        .1;
-    let count = header
-        .split_once("\nValues:\n")
-        .expect("no Values section")
-        .0
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
+    let Raw { names, points } = parse_raw(&raw);
     // The frequency and the current of every source.
-    assert_eq!(count, ports.len() + 1, "{raw}");
-    // One point: its index and then one value per variable, every value a
-    // pair `real,imaginary` without a space.
-    let tokens: Vec<&str> = raw
-        .split_once("Values:\n")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .collect();
-    assert_eq!(tokens.len(), count + 1, "{raw}");
-    let pair = |token: &str| -> Phasor {
-        let (re, im) = token
-            .split_once(',')
-            .unwrap_or_else(|| panic!("no pair in {token:?}"));
-        [re.parse().unwrap(), im.parse().unwrap()]
-    };
-    let frequency = pair(tokens[1]);
+    assert_eq!(names.len(), ports.len() + 1, "{raw}");
+    assert_eq!(points.len(), 1, "{raw}");
+    let point = &points[0];
+    let frequency = point[0];
     assert!(
         (frequency[0] - frequency_hz).abs() <= 1e-12 * frequency_hz && frequency[1] == 0.0,
         "{frequency:?} Hz against {frequency_hz}"
     );
     (0..ports.len())
-        .map(|p| [-pair(tokens[2 + p])[0], -pair(tokens[2 + p])[1]])
+        .map(|p| [-point[1 + p][0], -point[1 + p][1]])
         .collect()
 }
 

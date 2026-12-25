@@ -475,41 +475,17 @@ fn deck(network: &Network, ports: &[&str], volts: &[f64], raw: &Path) -> String 
 fn ngspice_ac(network: &Network, ports: &[&str], volts: &[f64]) -> Vec<(f64, Vec<Complex>)> {
     let text = common::ngspice_raw(|raw| deck(network, ports, volts, raw));
     assert!(text.contains("Flags: complex\n"), "{text}");
-    let header = text
-        .split_once("Variables:\n")
-        .expect("no Variables section")
-        .1;
-    let count = header
-        .split_once("\nValues:\n")
-        .expect("no Values section")
-        .0
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    // Each point is its index and then one value per variable, every
-    // value a pair `real,imaginary` without a space.
-    let tokens: Vec<&str> = text
-        .split_once("Values:\n")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .collect();
-    let pair = |token: &str| {
-        let (re, im) = token
-            .split_once(',')
-            .unwrap_or_else(|| panic!("no pair in {token:?}"));
-        Complex::new(re.parse().unwrap(), im.parse().unwrap())
-    };
-    assert_eq!(tokens.len() % (count + 1), 0, "{text}");
-    let points: Vec<(f64, Vec<Complex>)> = tokens
-        .chunks(count + 1)
+    let complex = |[re, im]: [f64; 2]| Complex::new(re, im);
+    let points: Vec<(f64, Vec<Complex>)> = common::parse_raw(&text)
+        .points
+        .iter()
         .map(|point| {
-            let frequency = pair(point[1]).re;
+            let frequency = point[0][0];
             // ngspice reports the current through a source from its
             // positive to its negative node, so the current entering the
             // port is its negative.
             let currents = (0..ports.len())
-                .map(|p| pair(point[2 + p]).scale(-1.0))
+                .map(|p| complex(point[1 + p]).scale(-1.0))
                 .collect();
             (frequency, currents)
         })
