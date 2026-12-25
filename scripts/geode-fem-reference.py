@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Regenerate the `geode-fem` capacitance reference of `pex`.
+
+Solves the cases of `pex/tests/geode_fem.rs` with `geode`, the command-line
+driver of geode-fem, outside the test suite, and writes the fixture the test
+reads, `pex/tests/fixtures/geode-fem.json`. The test needs neither `geode`
+nor a mesher; run this only to regenerate the fixture:
+
+    geode=.../geode gmsh=.../gmsh scripts/geode-fem-reference.py \
+        --work /tmp/pex-geode --output pex/tests/fixtures/geode-fem.json
+
+Each case is solved on three meshes in two boxes, once with the outer walls
+of the box grounded and once with them left natural.  Lengths are
+micrometres, capacitances farads.  `--oracle-check` refuses a `geode` that
+is not the commit the fixture was made with; `--cases`, `--only` and
+`--keep` serve a partial run and are not used for the committed fixture.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+OXIDE = 3.9
+AIR = 1.0
+
+# The three cases.  `wires` are boxes `[x0, y0, x1, y1, z_bottom, z_top]`,
+# one terminal each, in the order the fixture reports; `dielectrics` are
+# `[z_bottom, z_top, eps_r]`, the stack above the ground plane at `z = 0`,
+# the slab without a top reaching the top of the box.
+CASES = [
+    {
+        "name": "parallel",
+        "description": "two thick parallel wires over a ground plane in one dielectric",
+        "wires": {
+            "left": [0.0, 0.0, 10.0, 1.0, 0.5, 1.0],
+            "right": [0.0, 2.0, 10.0, 3.0, 0.5, 1.0],
+        },
+        "dielectrics": [[0.0, None, OXIDE]],
+    },
+    {
+        "name": "parallel-dielectric",
+        "description": "the same pair in oxide, air above their top face",
+        "wires": {
+            "left": [0.0, 0.0, 10.0, 1.0, 0.5, 1.0],
+            "right": [0.0, 2.0, 10.0, 3.0, 0.5, 1.0],
+        },
+        "dielectrics": [[0.0, 1.0, OXIDE], [1.0, None, AIR]],
+    },
+    {
+        "name": "crossing",
+        "description": "two thick wires crossing at right angles on two layers",
+        "wires": {
+            "along_x": [0.0, 4.5, 10.0, 5.5, 0.5, 1.0],
+            "along_y": [4.7, 0.0, 5.3, 10.0, 1.4, 1.8],
+        },
+        "dielectrics": [[0.0, None, OXIDE]],
+    },
+]
+
+# The outer box: `margin` is the lateral distance from the wires to the
+# side walls, `top` the height of the top wall over the ground plane.
+BOXES = [
+    {"name": "near", "margin": 5.0, "top": 5.0},
+    {"name": "far", "margin": 20.0, "top": 20.0},
+]
+
+# The meshes, coarse to fine: `size` is the target on the wires and within
+# `near` of them, `size_max` the size reached at `far` from every conductor.
+MESHES = [
+    {"name": "coarse", "size": 0.4, "size_max": 4.0},
+    {"name": "medium", "size": 0.2, "size_max": 4.0},
+    {"name": "fine", "size": 0.1, "size_max": 4.0},
+]
+NEAR = 1.0
+FAR = 3.0
+
+# The ground plane of the natural-walls box is a zero-thickness sheet at
+# `z = 0` over a dead dielectric of thickness `UNDER`, ending `GAP` short of
+# the side walls.
+UNDER = 0.5
+GAP = 0.5
+
+
+def sha256_file(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def run(command):
+    started = time.time()
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(" ".join(command) + "\n" + result.stdout + result.stderr)
+        sys.exit(f"{command[0]} failed with status {result.returncode}")
+    return time.time() - started
+
+
+def extent(case):
+    xs = [w[0] for w in case["wires"].values()] + [w[2] for w in case["wires"].values()]
+    ys = [w[1] for w in case["wires"].values()] + [w[3] for w in case["wires"].values()]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def layout(case, box, mesh, walls):
+    """The `geode mesh` layout of one run."""
+    x0, y0, x1, y1 = extent(case)
+    top = box["top"]
+    margin = box["margin"]
+    dielectrics = []
+    conductors = []
+    ground = []
+    if walls == "natural":
+        # The ground plane is a sheet of its own: the outer walls, the
+        # bottom one included, are left out of `ground`.
+        dielectrics.append({"name": "under", "z_bottom": -UNDER,
+                            "thickness": UNDER, "eps_r": [OXIDE, 0.0]})
+        margin = GAP
+        conductors.append({
+            "name": "gnd",
+            "z_bottom": 0.0,
+            "thickness": 0.0,
+            "mesh_size": mesh["size_max"],
+            "polygons": [{"outer": [[x0 - box["margin"] + GAP, y0 - box["margin"] + GAP],
+                                    [x1 + box["margin"] - GAP, y0 - box["margin"] + GAP],
+                                    [x1 + box["margin"] - GAP, y1 + box["margin"] - GAP],
+                                    [x0 - box["margin"] + GAP, y1 + box["margin"] - GAP]]}],
+        })
+        ground.append("gnd")
+    previous = 0.0
+    for index, (bottom, upper, eps_r) in enumerate(case["dielectrics"]):
+        dielectrics.append({"name": f"layer{index}", "z_bottom": bottom,
+                            "thickness": (upper if upper is not None else top) - bottom,
+                            "eps_r": [eps_r, 0.0]})
+        previous = upper
+    assert previous is None or previous < top
+    for name, (a, b, c, d, z_bottom, z_top) in case["wires"].items():
+        conductors.append({
+            "name": name,
+            "z_bottom": z_bottom,
+            "thickness": z_top - z_bottom,
+            "polygons": [{"outer": [[a, b], [c, b], [c, d], [a, d]]}],
+        })
+    return {
+        "schema_version": 1,
+        "description": f"pex geode-fem reference, case {case['name']}, "
+                       f"{box['name']} box, {mesh['name']} mesh, {walls} walls",
+        "length_unit_m": 1e-6,
+        "dielectrics": dielectrics,
+        "conductors": conductors,
+        "ground": ground,
+        "margin": margin,
+        "mesh": {"size_max": mesh["size_max"], "size_conductor": mesh["size"],
+                 "near_distance": NEAR, "far_distance": FAR},
+    }
+
+
+def solve_case(case, geode, gmsh, work, threads, only=None, keep=False):
+    """Every run of one case: box, walls and mesh."""
+    runs = []
+    for box in BOXES:
+        for walls in ("grounded", "natural"):
+            for mesh in MESHES:
+                stem = f"{case['name']}-{box['name']}-{walls}-{mesh['name']}"
+                if only and stem not in only:
+                    continue
+                directory = os.path.join(work, stem)
+                os.makedirs(directory, exist_ok=True)
+                path = os.path.join(directory, "layout.json")
+                spec_layout = layout(case, box, mesh, walls)
+                with open(path, "w") as handle:
+                    json.dump(spec_layout, handle, indent=1)
+                msh = os.path.join(directory, "mesh.msh")
+                spec = os.path.join(directory, "spec.json")
+                report = os.path.join(directory, "mesh.json")
+                meshed = run([geode, "mesh", path, "--analysis", "capacitance",
+                              "--mesh-out", msh, "--spec-out", spec, "--gmsh", gmsh,
+                              "-o", report])
+                if walls == "natural":
+                    # The starter spec grounds `outer_boundary` as well:
+                    # leave those walls natural, keeping the ground plane.
+                    with open(spec) as handle:
+                        started = json.load(handle)
+                    started["capacitance"]["ground"] = spec_layout["ground"]
+                    with open(spec, "w") as handle:
+                        json.dump(started, handle, indent=1)
+                os.remove(report)
+                cap = os.path.join(directory, "capacitance.json")
+                solved = run([geode, "capacitance", spec, "-o", cap, "--threads", str(threads)])
+                with open(cap) as handle:
+                    capacitance = json.load(handle)
+                if capacitance["status"] != "ok" or capacitance["max_rel_asymmetry"] != 0.0:
+                    sys.exit(f"{stem}: {capacitance['status']}")
+                runs.append({
+                    "box": box["name"],
+                    "walls": walls,
+                    "mesh": mesh["name"],
+                    "terminals": capacitance["terminals"],
+                    "n_nodes": capacitance["mesh"]["n_nodes"],
+                    "n_tets": capacitance["mesh"]["n_tets"],
+                    "n_dof": capacitance["capacitance"]["n_dof"],
+                    "layout_sha256": sha256_file(path),
+                    "mesh_sha256": capacitance["mesh"]["sha256"],
+                    "c_farad": capacitance["c_farad"],
+                    "wall_time_s": round(meshed + solved, 2),
+                })
+                print(stem, capacitance["capacitance"]["n_dof"],
+                      capacitance["c_farad"][0][0] * 1e15, flush=True)
+                if not keep:
+                    shutil.rmtree(directory, ignore_errors=True)
+    return runs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--geode", default=os.environ.get("GEODE", "geode"))
+    parser.add_argument("--gmsh", default=os.environ.get("GEODE_GMSH", "gmsh"))
+    parser.add_argument("--work", required=True, help="scratch directory of the meshes")
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--cases", nargs="*", help="cases to solve (default: all)")
+    parser.add_argument("--only", nargs="*", help="run stems to solve (default: all)")
+    parser.add_argument("--output", help="write the fixture here (default: print it)")
+    parser.add_argument("--keep", action="store_true", help="keep every mesh and spec")
+    parser.add_argument("--oracle-check", action="store_true",
+                        help="fail unless `geode --version` reports the pinned oracle")
+    args = parser.parse_args()
+
+    version = subprocess.run([args.geode, "--version"], capture_output=True, text=True)
+    version = version.stdout.strip()
+    match = version.split("(")[-1].rstrip(")")
+    if args.oracle_check and version != f"geode {ORACLE['version']} ({ORACLE['git_sha']})":
+        sys.exit(f"oracle is {version!r}, the fixture was made with {ORACLE}")
+    gmsh_version = subprocess.run([args.gmsh, "--version"], capture_output=True, text=True)
+    os.makedirs(args.work, exist_ok=True)
+
+    fixture = {
+        "schema_version": 1,
+        "oracle": dict(ORACLE, git_sha=match, version_reported=version,
+                       mesher_version=gmsh_version.stdout.strip()),
+        "units": {"length": "um", "capacitance": "F"},
+        "boxes": BOXES,
+        "meshes": [dict(m, near_distance=NEAR, far_distance=FAR) for m in MESHES],
+        "natural_walls": {"under": UNDER, "gap": GAP},
+        "cases": [],
+    }
+    for case in CASES:
+        if args.cases and case["name"] not in args.cases:
+            continue
+        record = {k: v for k, v in case.items()}
+        record["runs"] = solve_case(case, args.geode, args.gmsh, args.work,
+                                    args.threads, args.only, args.keep)
+        fixture["cases"].append(record)
+    text = json.dumps(fixture, indent=1) + "\n"
+    if args.output:
+        with open(args.output, "w") as handle:
+            handle.write(text)
+    else:
+        sys.stdout.write(text)
+
+
+ORACLE = {
+    "program": "geode",
+    "repository": "https://github.com/2AMLogic/geode-fem",
+    "version": "0.10.0",
+    "git_sha": "2241f4cb7492",
+    "commit": "2241f4cb74928870b27a9a9a250b68a7da042fc1",
+    "commands": [
+        "geode mesh <layout.json> --analysis capacitance --mesh-out <mesh.msh> --spec-out <spec.json>",
+        "geode capacitance <spec.json> --threads 2 -o <report.json>",
+    ],
+    "command": "scripts/geode-fem-reference.py --geode geode --gmsh gmsh --work <dir> "
+               "--output pex/tests/fixtures/geode-fem.json",
+}
+
+if __name__ == "__main__":
+    main()

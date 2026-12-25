@@ -42,10 +42,19 @@ Not yet on `main`, although the README names them:
 - End-to-end layout extraction is "still planned"
   ([README](README.md), current status): nothing builds the nets and their
   sheets from a layout, and GDS/OASIS ingestion is not filed.
-- Validation against 3D field-solver references and Magic reference runs
+- Validation against Magic reference runs
   ([README §Correctness](README.md#correctness)). The only external
   programs the tests call today are ngspice, for the written subcircuits,
-  and OpenSTA, for the written SPEF file.
+  and OpenSTA, for the written SPEF file. The field solutions of
+  `geode-fem` for thick wires, a pair over a ground plane in one and in
+  two dielectrics and a pair crossing on two layers, are a committed
+  reference the capacitance solve is held to (#91,
+  `pex/tests/fixtures/geode-fem.json`); they were solved outside the test
+  suite and are agreed with to 1.3 to 2.4 % on the self entries, as far
+  as the reference's mesh error of about 4 % allows. Thin sheets are
+  covered by closed forms and published strip values. Not yet compared
+  with a field solver: conductive substrates, the stackups of a real
+  process, and resistance.
 - [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
   `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
   not exist. Nothing has needed the spec route so far.
@@ -89,9 +98,11 @@ network and a description of its nets, and nothing builds these from a layout.
   [`docs/design/structure-file-reader-rules.md`](docs/design/structure-file-reader-rules.md).
 - **Floating-fill awareness in windowed extraction, and 3D capacitance**
   (plan item 4, beyond what #39 scopes).
-- **Field-calibrated validation**: comparisons with `geode-fem` electrostatic
-  solves and Magic / ngspice reference runs, plus passivity, conservation,
-  reciprocity and mesh-refinement convergence for every kernel
+- **Field-calibrated validation**: further comparisons with `geode-fem`
+  electrostatic solves (conductive substrates, the stackups of a real
+  process, and a finer reference mesh than the about 4 % of #91) and Magic /
+  ngspice reference runs, plus passivity, conservation, reciprocity and
+  mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
 - **Remaining resistance work.** Plan item 3 is still marked partially
   implemented; the README's kernel list includes via arrays, and no open

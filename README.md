@@ -99,6 +99,25 @@ The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
 
+`cargo test --test geode_fem -- --nocapture` compares the capacitance solve
+with `geode-fem` field solutions for conductors of finite thickness, the
+shapes the closed forms and the published strip values do not cover: two
+thick wires side by side over a ground plane in one dielectric, the same pair
+with air above the oxide, and two thick wires that cross at right angles on
+two layers. The reference matrices were solved with `geode` on tetrahedral
+meshes outside the test suite and are committed in
+`pex/tests/fixtures/geode-fem.json`, with the script that regenerates them,
+`scripts/geode-fem-reference.py`; the test calls neither program. Every
+entry agrees within the sum of the panel error and the reference's mesh and
+box error: `pex` is 1.3 to 2.4 % under the reference on the self entries,
+where the mesh error of the reference is 3.6 to 4.0 %, and two negative
+controls, one uniform dielectric for the stratified pair and the layers'
+heights exchanged for the crossing wires, are refused. The table and how
+each error is derived are in the documentation of
+[`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
+solver: conductive substrates, the stackups of a real process, resistance,
+and Magic reference runs.
+
 `cargo test --test resistance -- spice subckt subcircuit json ngspice` checks
 the writers of `pex::spice`: the resistor cards of a written subcircuit
 rebuild the extracted conductance matrix, every resistance reads back bit for

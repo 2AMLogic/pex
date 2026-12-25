@@ -405,6 +405,80 @@
 //! shifted in space within 1e-5, where the tensor rules land on other
 //! panels.
 //!
+//! # Field-solver reference
+//!
+//! `cargo test --test geode_fem -- --nocapture` compares the solve with
+//! the field solutions of `geode-fem` for conductors of finite thickness,
+//! the shapes the closed forms and the published strip values above do
+//! not cover. The reference is `pex/tests/fixtures/geode-fem.json`: three
+//! cases solved with `geode` 0.10.0 (`2241f4cb7492`) and Gmsh 5.0.0
+//! outside the test suite, each on three tetrahedral meshes of 0.4, 0.2
+//! and 0.1 µm on the conductors, in two boxes whose side and top walls
+//! are 5 and 20 µm from the wires, the walls grounded and then natural.
+//! `scripts/geode-fem-reference.py` regenerates it; the test calls
+//! neither program, and derives the reference and its error from the
+//! committed series. Lengths are micrometres, capacitances femtofarads;
+//! the ground plane is at zero and `ε_r` 3.9 below.
+//!
+//! | Case | Wires | Panels | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
+//! |------|-------|--------|-------|-------|-------------|------------|-------------|------------|-----------|
+//! | Parallel | two 10 by 1 by 0.5, 1 apart, 0.5 over ground | 560, 1056, 1648 | self | 2.0367 | 2.0696 | −1.59 % | 0.41 % | 3.7 % | 0.05 % |
+//! | Parallel | the same | the same | coupling | −0.3062 | −0.3059 | −0.10 % | 0.72 % | 6.7 % | 0.23 % |
+//! | Parallel under air | the same in oxide to their top face, `ε_r` 1 above | 44, 84 | self | 1.6650 | 1.7053 | −2.36 % | 0.13 % | 3.6 % | 0.02 % |
+//! | Parallel under air | the same | the same | coupling | −0.1872 | −0.1899 | +1.41 % | 0.11 % | 7.1 % | 0.07 % |
+//! | Crossing | a 10 by 1 by 0.5 over a 0.6 by 10 by 0.4 at right angles, 0.5 and 1.4 over ground | 560, 1056, 1648 | self, along `x` | 2.1256 | 2.1537 | −1.31 % | 0.42 % | 3.9 % | 0.02 % |
+//! | Crossing | the same | the same | coupling | −0.3134 | −0.3144 | +0.30 % | 0.58 % | 6.5 % | 0.29 % |
+//! | Crossing | the same | the same | self, along `y` | 1.1742 | 1.1986 | −2.04 % | 0.31 % | 4.0 % | 0.13 % |
+//!
+//! Every entry is held to the sum of its panel error and its reference
+//! error, the mesh and the box error together, a self and a coupling
+//! entry each to its own. Neither error is read off the difference.
+//!
+//! *The box.* `pex` has an unbounded ground plane and is open above;
+//! `geode` closes the dielectric in a box. Grounded walls add
+//! capacitance and natural ones, which carry no charge, remove it, so a
+//! self entry of the box brackets that of the open problem: a potential
+//! admissible in the open problem restricts to one admissible in the
+//! natural box, and one admissible in the grounded box extends by zero
+//! to one admissible in the open problem. The reference is the middle of
+//! the bracket of the far box and half its width the box error; at the
+//! finest mesh the bracket of the near box, 2.2 % wide on the self
+//! entries of the parallel pair, contains that of the far box, at most
+//! 0.1 % wide.
+//!
+//! *The mesh error.* The three meshes give a Richardson extrapolation
+//! per wall condition: the mesh halves at each step, and the series
+//! converges at an observed order of 1.2 to 1.6, from above, so the fine
+//! value is taken back along its last change. The mesh error is that
+//! last change, 3.6 to 7.1 %, the larger of the two wall conditions: on
+//! these sharp-edged wires the 0.4 µm mesh is 13 to 15 % over the fine
+//! one on the self entries, and the 0.1 µm mesh, with 81 000 to 99 000
+//! degrees of freedom, is not converged.
+//!
+//! *The panel error.* The last change of the `pex` refinement series,
+//! times two: cells of 0.5 µm graded one, two and three levels towards
+//! every edge for the homogeneous cases, and for the stratified case,
+//! whose wall panels are integrated pair by pair and take minutes, even
+//! cells of 2 and 1 µm. The stratified series barely moves, 44 to 84
+//! panels, too coarse to show what the graded series shows: its panel
+//! error is a floor, and the bound of that case is the mesh error of the
+//! reference.
+//!
+//! As found, `pex` lies 1.3 to 2.4 % under the reference on the self
+//! entries and 0.3 to 1.4 % from it on the couplings, within the combined
+//! error of every case. On the homogeneous cases `pex` is within 0.4 %
+//! of its own limit; the comparison is bounded by the mesh error of the
+//! reference, and a mesh finer than 0.1 µm is needed to state the
+//! agreement below 2 %.
+//!
+//! Two negative controls hold the comparison to refuse a wrong model:
+//! the stratified pair solved as if the oxide filled all space moves a
+//! self entry 4.8 times and a coupling entry 8.0 times its bound, and the
+//! crossing wires with the heights of their layers exchanged 8.5 and 2.0
+//! times. Not compared with a field solver: conductive substrates, the
+//! stackups of a real process, resistance, and thin sheets, which the
+//! closed forms and the published strip values cover.
+//!
 //! # Example
 //!
 //! ```

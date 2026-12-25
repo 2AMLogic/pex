@@ -1,0 +1,1060 @@
+{
+ "schema_version": 1,
+ "oracle": {
+  "program": "geode",
+  "repository": "https://github.com/2AMLogic/geode-fem",
+  "version": "0.10.0",
+  "git_sha": "2241f4cb7492",
+  "commit": "2241f4cb74928870b27a9a9a250b68a7da042fc1",
+  "commands": [
+   "geode mesh <layout.json> --analysis capacitance --mesh-out <mesh.msh> --spec-out <spec.json>",
+   "geode capacitance <spec.json> --threads 2 -o <report.json>"
+  ],
+  "command": "scripts/geode-fem-reference.py --geode geode --gmsh gmsh --work <dir> --output pex/tests/fixtures/geode-fem.json",
+  "version_reported": "geode 0.10.0 (2241f4cb7492)",
+  "mesher_version": "5.0.0"
+ },
+ "units": {
+  "length": "um",
+  "capacitance": "F"
+ },
+ "boxes": [
+  {
+   "name": "near",
+   "margin": 5.0,
+   "top": 5.0
+  },
+  {
+   "name": "far",
+   "margin": 20.0,
+   "top": 20.0
+  }
+ ],
+ "meshes": [
+  {
+   "name": "coarse",
+   "size": 0.4,
+   "size_max": 4.0,
+   "near_distance": 1.0,
+   "far_distance": 3.0
+  },
+  {
+   "name": "medium",
+   "size": 0.2,
+   "size_max": 4.0,
+   "near_distance": 1.0,
+   "far_distance": 3.0
+  },
+  {
+   "name": "fine",
+   "size": 0.1,
+   "size_max": 4.0,
+   "near_distance": 1.0,
+   "far_distance": 3.0
+  }
+ ],
+ "natural_walls": {
+  "under": 0.5,
+  "gap": 0.5
+ },
+ "cases": [
+  {
+   "name": "parallel",
+   "description": "two thick parallel wires over a ground plane in one dielectric",
+   "wires": {
+    "left": [
+     0.0,
+     0.0,
+     10.0,
+     1.0,
+     0.5,
+     1.0
+    ],
+    "right": [
+     0.0,
+     2.0,
+     10.0,
+     3.0,
+     0.5,
+     1.0
+    ]
+   },
+   "dielectrics": [
+    [
+     0.0,
+     null,
+     3.9
+    ]
+   ],
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 2027,
+     "n_tets": 9436,
+     "n_dof": 2027,
+     "layout_sha256": "51d45da2e0a65d2d18f89ba68b04a9b2922284de26a91ac8f5f5403e06553376",
+     "mesh_sha256": "96fecc8ab900cb45b0053ee781535c7311a16cabee0f0c5cb0f545de75ba4d08",
+     "c_farad": [
+      [
+       2.4144588091617596e-15,
+       -3.797458104702454e-16
+      ],
+      [
+       -3.797458104702454e-16,
+       2.425244387760634e-15
+      ]
+     ],
+     "wall_time_s": 0.27
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 11471,
+     "n_tets": 64811,
+     "n_dof": 11471,
+     "layout_sha256": "f09dd39e01f241b7fa12625067a3f5b0d523d4b2dda03c07b7934811fbab9d14",
+     "mesh_sha256": "8a3c6d4b198520fb05f5d6abd2edeee30c2f51cca7925a6c4e29edc1b6f76dbe",
+     "c_farad": [
+      [
+       2.2055080249830373e-15,
+       -3.171241455685331e-16
+      ],
+      [
+       -3.171241455685331e-16,
+       2.205739752796328e-15
+      ]
+     ],
+     "wall_time_s": 1.42
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 80524,
+     "n_tets": 478011,
+     "n_dof": 80524,
+     "layout_sha256": "a29118e13993b4ce8b90b82e3f3d60da8ce7f834618f74db4389308f702676f6",
+     "mesh_sha256": "d359896282e51f78d3fe5257d275bb955ece1788aaada6f590a573ceb752c8e4",
+     "c_farad": [
+      [
+       2.1288549785068076e-15,
+       -2.978508081176121e-16
+      ],
+      [
+       -2.978508081176121e-16,
+       2.129027690081303e-15
+      ]
+     ],
+     "wall_time_s": 17.13
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 2247,
+     "n_tets": 10728,
+     "n_dof": 2247,
+     "layout_sha256": "a2494004170573aa4c5dcd22122685b007978003446b891275117a3f9e1517e4",
+     "mesh_sha256": "84d44e5d922d9bc9abea0234a025ed9abf00a65bad2a6520209a52b0d33f8264",
+     "c_farad": [
+      [
+       2.3486281488367157e-15,
+       -4.2710098743345307e-16
+      ],
+      [
+       -4.2710098743345307e-16,
+       2.3663807762620487e-15
+      ]
+     ],
+     "wall_time_s": 0.4
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 12666,
+     "n_tets": 67828,
+     "n_dof": 12666,
+     "layout_sha256": "3103d288976fa1d0c32ebdd34d2b90faadf4592b47302bf1ba73e3eedc4af8ab",
+     "mesh_sha256": "e7365ae54a22ecc58e708aefa071ea2f8b1179ee1cbdead4d0ec1bb7ccd09425",
+     "c_farad": [
+      [
+       2.157881212392239e-15,
+       -3.555242598584608e-16
+      ],
+      [
+       -3.555242598584608e-16,
+       2.1552279759423568e-15
+      ]
+     ],
+     "wall_time_s": 1.99
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 84434,
+     "n_tets": 486802,
+     "n_dof": 84434,
+     "layout_sha256": "dc0ab8acf38dc5a4ab791776043598a6e115a20f0388487d91e1e8e4b06dc018",
+     "mesh_sha256": "42b10e14ac761e3b89c4e24f6a5e7bdda658cc8f762a533e91f8d18b345748d2",
+     "c_farad": [
+      [
+       2.082222839737052e-15,
+       -3.340991509347068e-16
+      ],
+      [
+       -3.340991509347068e-16,
+       2.0835003316907486e-15
+      ]
+     ],
+     "wall_time_s": 21.0
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 2845,
+     "n_tets": 12725,
+     "n_dof": 2845,
+     "layout_sha256": "e97891294b8bdfa50afa4e3451c160e2bee6300c464494b5bdcf9a6c0e3d2a59",
+     "mesh_sha256": "baddc82127b4b9eb4d2b5e6722feaccac39764dd1c2d2c0886c8b9e8a6925478",
+     "c_farad": [
+      [
+       2.41675216035978e-15,
+       -3.984897842116974e-16
+      ],
+      [
+       -3.984897842116974e-16,
+       2.4034412965044303e-15
+      ]
+     ],
+     "wall_time_s": 0.3
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 12263,
+     "n_tets": 67877,
+     "n_dof": 12263,
+     "layout_sha256": "aa012e90e60683dd8daf9698c74e9888f1812f018d8c777c20feb631ccd8154f",
+     "mesh_sha256": "675ba852073645e9f16321ffe8357ca6a012f468f928fed7fbc8d9403bee6442",
+     "c_farad": [
+      [
+       2.183146015433343e-15,
+       -3.3546452710388233e-16
+      ],
+      [
+       -3.3546452710388233e-16,
+       2.184586274398603e-15
+      ]
+     ],
+     "wall_time_s": 1.51
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 81308,
+     "n_tets": 481039,
+     "n_dof": 81308,
+     "layout_sha256": "8f8c9c5667c06c88a6d90ef8b4d77a443c9606094853a8f8558d18ce5b88b8f0",
+     "mesh_sha256": "45fb4185e54f66f33925bf4c4ebe8951614c402c909df98cbce7d6798d05d211",
+     "c_farad": [
+      [
+       2.108702135417695e-15,
+       -3.14901341818701e-16
+      ],
+      [
+       -3.14901341818701e-16,
+       2.1095894410268856e-15
+      ]
+     ],
+     "wall_time_s": 16.73
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 3383,
+     "n_tets": 16123,
+     "n_dof": 3383,
+     "layout_sha256": "26440b9bed3093c2cfd32debdd3d0e93fe60f57ce3c690b59775ce965853e245",
+     "mesh_sha256": "f1cce827e370f50b1f9419d6fa08cee3e43dac13d04377ab36e3876bb784c7ae",
+     "c_farad": [
+      [
+       2.3884922056427602e-15,
+       -4.022583035481879e-16
+      ],
+      [
+       -4.022583035481879e-16,
+       2.418144925558119e-15
+      ]
+     ],
+     "wall_time_s": 0.43
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 13128,
+     "n_tets": 72224,
+     "n_dof": 13128,
+     "layout_sha256": "77d76cef156e903a57ca70121d84667c607fcdad06b58dc46d8bfb5d21f5492e",
+     "mesh_sha256": "5b59c7b2f89f15b66f6755ca9ea88b4465c6e58f16ae15be75eb928bda7b8116",
+     "c_farad": [
+      [
+       2.1821610581245973e-15,
+       -3.3689496687817273e-16
+      ],
+      [
+       -3.3689496687817273e-16,
+       2.1849269331587126e-15
+      ]
+     ],
+     "wall_time_s": 1.48
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 81474,
+     "n_tets": 481994,
+     "n_dof": 81474,
+     "layout_sha256": "62e742f394ee59fd6c0ddbd2ff09ef3dde8ebeca6341dde8eac07f9730eeaf60",
+     "mesh_sha256": "210b377aca737a42173416e67fb5a992bde6b8c26698cf24418610413cd249f0",
+     "c_farad": [
+      [
+       2.1075294397999566e-15,
+       -3.162837234364337e-16
+      ],
+      [
+       -3.162837234364337e-16,
+       2.1074553333236873e-15
+      ]
+     ],
+     "wall_time_s": 17.54
+    }
+   ]
+  },
+  {
+   "name": "parallel-dielectric",
+   "description": "the same pair in oxide, air above their top face",
+   "wires": {
+    "left": [
+     0.0,
+     0.0,
+     10.0,
+     1.0,
+     0.5,
+     1.0
+    ],
+    "right": [
+     0.0,
+     2.0,
+     10.0,
+     3.0,
+     0.5,
+     1.0
+    ]
+   },
+   "dielectrics": [
+    [
+     0.0,
+     1.0,
+     3.9
+    ],
+    [
+     1.0,
+     null,
+     1.0
+    ]
+   ],
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 2051,
+     "n_tets": 9434,
+     "n_dof": 2051,
+     "layout_sha256": "73ad0743c94a35392e7d39c617c97c484e4db81df149e62b4d474bcb0e89aedc",
+     "mesh_sha256": "c500d0a77617a4ea47f018e8eb2f79df1dbdfc1cb3c91541c60128772dc1c7c9",
+     "c_farad": [
+      [
+       1.98032161777753e-15,
+       -2.4792079430155177e-16
+      ],
+      [
+       -2.4792079430155177e-16,
+       1.972017600779611e-15
+      ]
+     ],
+     "wall_time_s": 0.27
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 11494,
+     "n_tets": 64666,
+     "n_dof": 11494,
+     "layout_sha256": "7d37386d18f2b3cb96c0e7fd3899c65c51ca0d01f8b3a80356d005fffd9dbb41",
+     "mesh_sha256": "aae9d6a84b1572e2f77f8882d1e32b1b576a4107da837fabe859562c79900a36",
+     "c_farad": [
+      [
+       1.7949701350811296e-15,
+       -2.022243032708908e-16
+      ],
+      [
+       -2.022243032708908e-16,
+       1.793808512662611e-15
+      ]
+     ],
+     "wall_time_s": 1.45
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 81127,
+     "n_tets": 480935,
+     "n_dof": 81127,
+     "layout_sha256": "b637ebcc826cd48110b3617d3b0b10f8c2ec4c20ba54b89446ff35eba789f0b7",
+     "mesh_sha256": "11b8e893b1ff4ec9c75099527bd743386fa03ab9f07410fad93b45f12165df05",
+     "c_farad": [
+      [
+       1.7382387727804977e-15,
+       -1.9152907280545005e-16
+      ],
+      [
+       -1.9152907280545005e-16,
+       1.7392930160188335e-15
+      ]
+     ],
+     "wall_time_s": 16.8
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 2239,
+     "n_tets": 10627,
+     "n_dof": 2239,
+     "layout_sha256": "38e668a5c81bff24cf8748ac2c61439dbfdd6b116e6335cd29d067cde297084c",
+     "mesh_sha256": "c20bfcbe1953681d1750365a772632430a6f4936b6493932414e7e85aaf1a8d3",
+     "c_farad": [
+      [
+       1.9566263947880858e-15,
+       -2.578639386252372e-16
+      ],
+      [
+       -2.578639386252372e-16,
+       1.9581100508115014e-15
+      ]
+     ],
+     "wall_time_s": 0.44
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 12703,
+     "n_tets": 67919,
+     "n_dof": 12703,
+     "layout_sha256": "98f6f9be81fd9c1b72abefa519f5ac688f80764dd65a30ec56fef0bbf4bbd36f",
+     "mesh_sha256": "6b91ed85f3f5e750a10cc5e0890006138c53fa45b932839339af0aa6825eac4e",
+     "c_farad": [
+      [
+       1.7877292313774684e-15,
+       -2.1190635981639382e-16
+      ],
+      [
+       -2.1190635981639382e-16,
+       1.7891085543258658e-15
+      ]
+     ],
+     "wall_time_s": 1.99
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 84893,
+     "n_tets": 488905,
+     "n_dof": 84893,
+     "layout_sha256": "291c156ca4b38f278ad347c60558e3564d868fd7972895f6d080784b1bb33ad9",
+     "mesh_sha256": "d6d4d9718e838a1aa7c7a7a206af91826966e59c6ac15a0c8d27753430ccc70a",
+     "c_farad": [
+      [
+       1.7314517447858344e-15,
+       -1.9864612168941294e-16
+      ],
+      [
+       -1.9864612168941294e-16,
+       1.7315707172513924e-15
+      ]
+     ],
+     "wall_time_s": 21.08
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 3085,
+     "n_tets": 13942,
+     "n_dof": 3085,
+     "layout_sha256": "99833d28ed3bc3068f2923ea57d4e4ee3c2f3812d7ef72ff898eeaaba2edd062",
+     "mesh_sha256": "568f5cbf2645dc8cc4b2e309b7c9fdb4f21840c8a348c63aca8c4db0b48f0601",
+     "c_farad": [
+      [
+       1.9631389325928225e-15,
+       -2.502883544762256e-16
+      ],
+      [
+       -2.502883544762256e-16,
+       1.9717684668280266e-15
+      ]
+     ],
+     "wall_time_s": 0.66
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 12709,
+     "n_tets": 70399,
+     "n_dof": 12709,
+     "layout_sha256": "eca11e90fce455ff97578063ced00ea12e9ab6e5582bbd91d6437f4cd56675ba",
+     "mesh_sha256": "3a12f3ea3a602eb74284aa25e2ef68658b5fa6a80ba15ae16a214628c3a06fca",
+     "c_farad": [
+      [
+       1.7907800937973357e-15,
+       -2.0852986594929535e-16
+      ],
+      [
+       -2.0852986594929535e-16,
+       1.7918454768539215e-15
+      ]
+     ],
+     "wall_time_s": 2.32
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 82404,
+     "n_tets": 487099,
+     "n_dof": 82404,
+     "layout_sha256": "50f3f58fe35af5db0cdf605ad3a0c49c3e90130d95b72c30e14a2184f6d60d7b",
+     "mesh_sha256": "654bb4ff30a0de950a5945a6c384984d523693dc233a7967a18974bb793dec38",
+     "c_farad": [
+      [
+       1.734779286590348e-15,
+       -1.950125269373581e-16
+      ],
+      [
+       -1.950125269373581e-16,
+       1.7345775789011062e-15
+      ]
+     ],
+     "wall_time_s": 17.98
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 3601,
+     "n_tets": 17184,
+     "n_dof": 3601,
+     "layout_sha256": "160c93a6d5c58ebe1c5408c6b1f6e8ccbfe64059a6a04787e674c3ad0b9c3b2f",
+     "mesh_sha256": "01b8db50dd18154afc483fb1b8359fec34f7a7a3a7412326c9960b291be5549b",
+     "c_farad": [
+      [
+       1.969813369967966e-15,
+       -2.5422355755530375e-16
+      ],
+      [
+       -2.5422355755530375e-16,
+       1.9743451742856974e-15
+      ]
+     ],
+     "wall_time_s": 0.68
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 13432,
+     "n_tets": 73744,
+     "n_dof": 13432,
+     "layout_sha256": "d324c954607e8c312c55acfd986895dbef580e9a718da7559cf9f8f1b479ec5d",
+     "mesh_sha256": "199c50a5138a48e877968c0c658961ceda7d7bb46705698fb603d3fbab753378",
+     "c_farad": [
+      [
+       1.794692134301275e-15,
+       -2.071906036888386e-16
+      ],
+      [
+       -2.071906036888386e-16,
+       1.794409201381828e-15
+      ]
+     ],
+     "wall_time_s": 1.36
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 82691,
+     "n_tets": 488915,
+     "n_dof": 82691,
+     "layout_sha256": "2f378815831e84f21ae3a51b07b91c4916ad881d479500b9ee45a4d5fab0a1a8",
+     "mesh_sha256": "96eba6973e0794c6ac49f703da029c6ad132ff3a6f49cc461a9043d0ef44e620",
+     "c_farad": [
+      [
+       1.7340254428276145e-15,
+       -1.9526918253135435e-16
+      ],
+      [
+       -1.9526918253135435e-16,
+       1.7340156040765692e-15
+      ]
+     ],
+     "wall_time_s": 19.54
+    }
+   ]
+  },
+  {
+   "name": "crossing",
+   "description": "two thick wires crossing at right angles on two layers",
+   "wires": {
+    "along_x": [
+     0.0,
+     4.5,
+     10.0,
+     5.5,
+     0.5,
+     1.0
+    ],
+    "along_y": [
+     4.7,
+     0.0,
+     5.3,
+     10.0,
+     1.4,
+     1.8
+    ]
+   },
+   "dielectrics": [
+    [
+     0.0,
+     null,
+     3.9
+    ]
+   ],
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 2167,
+     "n_tets": 10829,
+     "n_dof": 2167,
+     "layout_sha256": "5c274a34493e67648a5c74953cb2dd82271b7d651f7151c6f28600aa52b481a8",
+     "mesh_sha256": "a9d2ede90ba1d598f675e0214764260884ceabfb074742a102106323b45a7c6e",
+     "c_farad": [
+      [
+       2.544921591444807e-15,
+       -3.826514130335387e-16
+      ],
+      [
+       -3.826514130335387e-16,
+       1.4525795740135672e-15
+      ]
+     ],
+     "wall_time_s": 0.3
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 12690,
+     "n_tets": 70948,
+     "n_dof": 12690,
+     "layout_sha256": "4f88fc244abc324d6a899a33e8e3800b0950c1bb77146401a4faea2e79b11120",
+     "mesh_sha256": "92ba324c962e4664f1d5b39866d59a966a1ba42f8ddb0341fba3af33270baf8d",
+     "c_farad": [
+      [
+       2.2978580772364563e-15,
+       -3.234759857015931e-16
+      ],
+      [
+       -3.234759857015931e-16,
+       1.3224489133661437e-15
+      ]
+     ],
+     "wall_time_s": 1.22
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 86807,
+     "n_tets": 520653,
+     "n_dof": 86807,
+     "layout_sha256": "131fa2384e0923075b5e1d03421727e9d44bda6de99a4c878352d2c372683fe0",
+     "mesh_sha256": "3b8140b24ae2e346406d90de377d11e406b3d7fded9352ee3b461542bce5a416",
+     "c_farad": [
+      [
+       2.213432641326925e-15,
+       -3.049753529638589e-16
+      ],
+      [
+       -3.049753529638589e-16,
+       1.2745390211902077e-15
+      ]
+     ],
+     "wall_time_s": 14.63
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 2365,
+     "n_tets": 12205,
+     "n_dof": 2365,
+     "layout_sha256": "db25898b8aa3df652a1599f4eaf1d7ce2d2889537b5be77bba64a66e7de47504",
+     "mesh_sha256": "f486feac57a61e56ad0e55c850069ed0689ee47c227812d229300b8b32becfbe",
+     "c_farad": [
+      [
+       2.508636677943176e-15,
+       -4.3131696213350896e-16
+      ],
+      [
+       -4.3131696213350896e-16,
+       1.3670226964269371e-15
+      ]
+     ],
+     "wall_time_s": 0.29
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 13766,
+     "n_tets": 78185,
+     "n_dof": 13766,
+     "layout_sha256": "3ab72c6621342970e325f9fbc95a6ff0987306b65b8ec65997214a392e469d28",
+     "mesh_sha256": "3bd477e19cabd57da9e05be8f4bd67003cb038977328a5e3ef90258ae515ec0f",
+     "c_farad": [
+      [
+       2.2670887503502623e-15,
+       -3.6412207808802487e-16
+      ],
+      [
+       -3.6412207808802487e-16,
+       1.2396089256143407e-15
+      ]
+     ],
+     "wall_time_s": 1.38
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 97376,
+     "n_tets": 581460,
+     "n_dof": 97376,
+     "layout_sha256": "ed9d5599b48540d7093aefa9da60c69a64a62159c669c579ca04493fc0ea654b",
+     "mesh_sha256": "5e6fe0f8004582aff617cf30ba56a7e9bccb9b60f803f03e36f8ae776ec2dd82",
+     "c_farad": [
+      [
+       2.1844744406218056e-15,
+       -3.4233993215478034e-16
+      ],
+      [
+       -3.4233993215478034e-16,
+       1.194123922205984e-15
+      ]
+     ],
+     "wall_time_s": 13.51
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 3118,
+     "n_tets": 14684,
+     "n_dof": 3118,
+     "layout_sha256": "8a943b896130a35168f915845712017c2a0389456725f2d93fde6b5c1e8c8f1f",
+     "mesh_sha256": "cfdf6f9841ec9bf50789ddceaed4f5f78ff5489c5605bdb05687dfaf20ccb04a",
+     "c_farad": [
+      [
+       2.5058755659432335e-15,
+       -4.0133551442735083e-16
+      ],
+      [
+       -4.0133551442735083e-16,
+       1.3987488021640822e-15
+      ]
+     ],
+     "wall_time_s": 0.31
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 13606,
+     "n_tets": 74509,
+     "n_dof": 13606,
+     "layout_sha256": "d729239718420ebc1b533e88e3984254bd2f0316c84fe0d0f7200d464c1e3b5a",
+     "mesh_sha256": "9bdf7cc7e865958decb3992b9ac955b847cab22de9c1909efcc9472770958066",
+     "c_farad": [
+      [
+       2.282617847886858e-15,
+       -3.4565632092792875e-16
+      ],
+      [
+       -3.4565632092792875e-16,
+       1.2813094616562283e-15
+      ]
+     ],
+     "wall_time_s": 1.31
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 89226,
+     "n_tets": 524653,
+     "n_dof": 89226,
+     "layout_sha256": "815895110db823d113f8e4cfb984b8725d97ea7ca9b8ebe3c227b9c206bb6320",
+     "mesh_sha256": "bb2640e64bb81a73dd2d51fe23d1fddae581277141270c006852fd9e2ece35e3",
+     "c_farad": [
+      [
+       2.199008766322769e-15,
+       -3.2513592342791025e-16
+      ],
+      [
+       -3.2513592342791025e-16,
+       1.2339438976176868e-15
+      ]
+     ],
+     "wall_time_s": 13.56
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 3513,
+     "n_tets": 17187,
+     "n_dof": 3513,
+     "layout_sha256": "9e6aaf9b4042776d1ca7213fded0f0470946c127bfd603b9529b2353b3b8e18d",
+     "mesh_sha256": "968d3d15a486cc78c08b9ecd8b39e93ef50b049aceb5a981c480654642617005",
+     "c_farad": [
+      [
+       2.5200202604476374e-15,
+       -4.003198235450547e-16
+      ],
+      [
+       -4.003198235450547e-16,
+       1.3919364007075956e-15
+      ]
+     ],
+     "wall_time_s": 0.48
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 14180,
+     "n_tets": 78263,
+     "n_dof": 14180,
+     "layout_sha256": "531214eda2a45aa94258a753818cc8b951b4dac0b13d99cdc1a9a3d0284b269f",
+     "mesh_sha256": "7ede225145a283c5c219a5483af66fa3c037ca37d1d8d0ad016ff1b1bde659d4",
+     "c_farad": [
+      [
+       2.280837773331941e-15,
+       -3.4660879073200553e-16
+      ],
+      [
+       -3.4660879073200553e-16,
+       1.278896315508721e-15
+      ]
+     ],
+     "wall_time_s": 1.79
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 98604,
+     "n_tets": 586243,
+     "n_dof": 98604,
+     "layout_sha256": "b59161538af4237cb8e6f4edd97516c10973d7db9ca9f915dfbb275184a2f007",
+     "mesh_sha256": "dca3549d9082a0262626bd5fe257d16f7eb5659e7191aaa78e0dc7e687a6eab0",
+     "c_farad": [
+      [
+       2.1998763715125383e-15,
+       -3.269259123224184e-16
+      ],
+      [
+       -3.269259123224184e-16,
+       1.230812553153977e-15
+      ]
+     ],
+     "wall_time_s": 18.33
+    }
+   ]
+  }
+ ]
+}
