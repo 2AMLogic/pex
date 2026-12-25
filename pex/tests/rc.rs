@@ -19,7 +19,7 @@ mod common;
 #[path = "common/network.rs"]
 mod network;
 
-use common::{ngspice_on_path, ngspice_raw};
+use common::{ngspice_on_path, ngspice_raw, parse_raw, Raw};
 use network::{capacitance, check_invariants, conductance, index, solve_dense};
 use pex::capacitance::{
     mesh as cut_panels, solve, Boundary, Geometry, Maxwell, Medium,
@@ -782,30 +782,11 @@ fn deck(network: &Network, raw: &Path) -> String {
 fn ngspice_tran(network: &Network) -> Vec<(f64, [f64; 3])> {
     let text = ngspice_raw(|raw| deck(network, raw));
     assert!(text.contains("Flags: real\n"), "{text}");
-    let count: usize = text
-        .split_once("No. Variables: ")
-        .expect("no variable count")
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(count, 4, "{text}");
-    let tokens: Vec<&str> = text
-        .split_once("Values:\n")
-        .expect("no Values section")
-        .1
-        .split_whitespace()
-        .collect();
-    // Each point is its index and then one value a variable.
-    assert_eq!(tokens.len() % (count + 1), 0, "{text}");
-    tokens
-        .chunks(count + 1)
-        .map(|point| {
-            let v: Vec<f64> = point[1..].iter().map(|t| t.parse().unwrap()).collect();
-            (v[0], [v[1], v[2], v[3]])
-        })
+    let Raw { names, points } = parse_raw(&text);
+    assert_eq!(names.len(), 4, "{text}");
+    points
+        .iter()
+        .map(|v| (v[0][0], [v[1][0], v[2][0], v[3][0]]))
         .collect()
 }
 
