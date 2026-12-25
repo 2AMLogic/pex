@@ -3,9 +3,10 @@
 //! `pex/tests/capacitance.rs` of a shunt RC network. Each test crate that
 //! needs it declares `mod common;`. The OpenSTA harness of
 //! `pex/tests/spef.rs` is in [`openroad`](openroad.rs), declared by path
-//! by that crate alone. The checks of the invariants of an RC network
-//! shared by `pex/tests/rc.rs` and `pex/tests/reduce.rs` are in
-//! [`network`](network.rs), declared by path by those two crates alone.
+//! by that crate alone. The checks of the invariants of an RC network, and
+//! the dense linear solver, that `pex/tests/rc.rs` and `pex/tests/reduce.rs`
+//! share are in [`network`](network.rs), declared by path by those two
+//! crates alone.
 //!
 //! A deck is run by `ngspice -b` in a private directory under the system
 //! temporary directory, which is removed again whatever ngspice did, and

@@ -20,7 +20,7 @@ mod common;
 mod network;
 
 use common::{ngspice_on_path, ngspice_raw};
-use network::{capacitance, check_invariants, conductance, index};
+use network::{capacitance, check_invariants, conductance, index, solve_dense};
 use pex::capacitance::{
     mesh as cut_panels, solve, Boundary, Geometry, Maxwell, Medium,
     MeshControl as PanelMeshControl, PanelMesh, Shape, SolveControl, SurfaceConvention,
@@ -142,38 +142,6 @@ fn net(id: &str, y: f64, length: f64, cell: f64) -> Sheet {
         &Solver::default(),
     )
     .unwrap()
-}
-
-/// Solves `a x = b` by Gauss elimination with partial pivoting.
-fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
-    let n = b.len();
-    let mut a = a.to_vec();
-    let mut x = b.to_vec();
-    for k in 0..n {
-        let p = (k..n)
-            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
-            .unwrap();
-        assert!(a[p][k].abs() > 0.0, "singular matrix");
-        a.swap(k, p);
-        x.swap(k, p);
-        let (head, tail) = a.split_at_mut(k + 1);
-        let pivot_row = &head[k];
-        for (offset, row) in tail.iter_mut().enumerate() {
-            let i = k + 1 + offset;
-            let f = row[k] / pivot_row[k];
-            for (dst, &src) in row[k..n].iter_mut().zip(&pivot_row[k..n]) {
-                *dst -= f * src;
-            }
-            x[i] -= f * x[k];
-        }
-    }
-    for i in (0..n).rev() {
-        for j in i + 1..n {
-            x[i] -= a[i][j] * x[j];
-        }
-        x[i] /= a[i][i];
-    }
-    x
 }
 
 /// The Elmore delay at every node of `network` for a voltage step at
