@@ -2634,6 +2634,35 @@ fn ngspice_port_currents(text: &str, driven: usize) -> Vec<f64> {
         .collect()
 }
 
+fn check_port_currents(
+    label: &str,
+    text: &str,
+    ports: usize,
+    conductance_at: impl Fn(usize, usize) -> f64,
+) -> f64 {
+    let mut worst = 0.0f64;
+    for driven in 0..ports {
+        let currents = ngspice_port_currents(text, driven);
+        let column: Vec<f64> = (0..ports).map(|s| conductance_at(s, driven)).collect();
+        let scale = column.iter().fold(0.0f64, |m, y| m.max(y.abs()));
+        for s in 0..ports {
+            let relative = (currents[s] - column[s]).abs() / scale;
+            assert!(
+                relative <= 1e-9,
+                "{label}, 1 V on port {driven}: port {s} draws {} A, the matrix \
+                 column says {} A",
+                currents[s],
+                column[s]
+            );
+            worst = worst.max(relative);
+        }
+        eprintln!(
+            "{label}, 1 V on port {driven}: port currents {currents:?} A against {column:?} A"
+        );
+    }
+    worst
+}
+
 #[test]
 fn ngspice_port_currents_match_the_conductance_matrix_columns() {
     // In ngspice, 1 V on one port of the written subcircuit and 0 V on the
@@ -2656,26 +2685,12 @@ fn ngspice_port_currents_match_the_conductance_matrix_columns() {
     let mut worst = 0.0f64;
     for (label, result) in [("plate", &plate), ("bar", &bar)] {
         let text = write_subckt(result, "net").unwrap();
-        let n = result.terminal_count();
-        for driven in 0..n {
-            let currents = ngspice_port_currents(&text, driven);
-            let column: Vec<f64> = (0..n).map(|s| result.conductance_at(s, driven)).collect();
-            let scale = column.iter().fold(0.0f64, |m, y| m.max(y.abs()));
-            for s in 0..n {
-                let relative = (currents[s] - column[s]).abs() / scale;
-                assert!(
-                    relative <= 1e-9,
-                    "{label}, 1 V on port {driven}: port {s} draws {} A, the matrix \
-                     column says {} A",
-                    currents[s],
-                    column[s]
-                );
-                worst = worst.max(relative);
-            }
-            eprintln!(
-                "{label}, 1 V on port {driven}: port currents {currents:?} A against {column:?} A"
-            );
-        }
+        worst = worst.max(check_port_currents(
+            label,
+            &text,
+            result.terminal_count(),
+            |row, column| result.conductance_at(row, column),
+        ));
     }
     eprintln!("largest relative difference of a port current: {worst:e}");
 }
@@ -3464,26 +3479,12 @@ mod multilayer {
         ];
         let mut worst = 0.0f64;
         for (label, (net, text, _)) in cases {
-            let n = net.terminal_count();
-            for driven in 0..n {
-                let currents = ngspice_port_currents(&text, driven);
-                let column: Vec<f64> = (0..n).map(|s| net.conductance_at(s, driven)).collect();
-                let scale = column.iter().fold(0.0f64, |m, y| m.max(y.abs()));
-                for s in 0..n {
-                    let relative = (currents[s] - column[s]).abs() / scale;
-                    assert!(
-                        relative <= 1e-9,
-                        "{label}, 1 V on port {driven}: port {s} draws {} A, the matrix \
-                         column says {} A",
-                        currents[s],
-                        column[s]
-                    );
-                    worst = worst.max(relative);
-                }
-                eprintln!(
-                    "{label}, 1 V on port {driven}: port currents {currents:?} A against {column:?} A"
-                );
-            }
+            worst = worst.max(check_port_currents(
+                label,
+                &text,
+                net.terminal_count(),
+                |row, column| net.conductance_at(row, column),
+            ));
         }
         eprintln!("largest relative difference of a port current: {worst:e}");
     }
