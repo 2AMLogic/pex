@@ -87,6 +87,11 @@ network and a description of its nets, and nothing builds these from a layout.
   `klayout-tools` layout geometry and `capsaicin` / `chronos` simulation and
   timing, and [`CLAUDE.md`](CLAUDE.md) says to consume sibling functionality
   rather than duplicate it.
+- **A reader for the shared dielectric structure file** (plan item 2), not
+  filed. `pex` is to take its dielectric stack from the file and keep
+  `conductors` and `vias` as its process table. Its answers to the six
+  questions of #89, and the reader rules they settle, are in
+  [`docs/design/structure-file-reader-rules.md`](docs/design/structure-file-reader-rules.md).
 - **Windowed coupling and ground capacitance with shield and fill awareness,
   and 3D capacitance** (plan item 4, beyond what #39 scopes).
 - **Field-calibrated validation**: comparisons with `geode-fem` electrostatic
