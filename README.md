@@ -70,8 +70,10 @@ geometry, dielectric stackup descriptions, and
 4. **2.5D and 3D capacitance extractor (partially implemented).** The panel
    solver handles planar stacks with an open or grounded backside: Maxwell
    capacitance between lossless slabs, and frequency-dependent admittance once
-   a slab conducts. Windowed coupling and ground capacitance with shield/fill
-   awareness remain planned.
+   a slab conducts. A windowed solve takes a lossless Maxwell matrix past the
+   dense panel limit, dropping and reporting coupling beyond a halo; it holds
+   every conductor, shield or fill, at a potential. Floating-fill awareness
+   remains planned.
 5. **RC network reduction (TICER, implemented).** `pex::rc` joins a
    resistance mesh per net, on one layer or across layers through vias, with
    the panel charges of one capacitance solve into an RC network, and
