@@ -35,15 +35,14 @@
 //! with `q_pj` the charge on the panel with conductor `j` at one volt and
 //! every other at zero, the sum over the nets: `g_p` is the charge left
 //! when every net is at one volt, the capacitance of the panel to ground,
-//! and `c_pj` its capacitance to the net `j`. The ground capacitances of
-//! the panels at one node are summed into its capacitor to ground.
+//! and `c_pj` its capacitance to the net `j`. Each node sums these signed
+//! shares over its panels, separately for ground and for each other net.
+//! The ground sum gives the node's capacitor to ground.
 //!
-//! Between two nets the coupling of a panel is shared among the nodes of
-//! the other net. The part of the coupling between `i` and `j` that node
-//! `m` of `j` carries is `K_m`, the sum of `c_p'i` over the panels `p'` of
-//! `m`, and `K_j` its sum over the panels of `j`. The panel `p` of `i`
-//! gives `c_pj K_m / K_j` to the branch from its node `k` to `m`, so that
-//! branch is
+//! A node `k` of net `i` shares its coupling to net `j` among the nodes
+//! of `j` in proportion to their coupling back to `i`. Let `K_m` be the
+//! sum of `c_p'i` over the panels `p'` of node `m` of `j`, and `K_j` the
+//! sum of `K_m` over the nodes of `j`. The branch from `k` to `m` is
 //!
 //! ```text
 //!   C_km = ( Σ_p∈k c_pj ) K_m / K_j                                  (2)
@@ -58,16 +57,14 @@
 //! comes from: two uniform wires couple from every node of one to every
 //! node of the other in these proportions.
 //!
-//! Every share (1) is non-negative, else the network could not be passive.
-//! Panels too coarse for the field can leave one negative, and such a
-//! panel is an [`Error::NegativeShare`] that asks for a finer mesh;
-//! nothing is clamped. A share negative within `1e-12` of the largest
-//! diagonal entry of the nets is the rounding of the solve, and is left
-//! out. A wire of finite thickness beside another net has a wall on its
-//! far side whose panels carry a positive charge when the other net is at
-//! one volt: that share is negative at every mesh in the tests, and such a
-//! pair is refused. The nets of a multi-net extraction are to be drawn as
-//! thin sheets ([`SurfaceConvention::ThinSheet`](crate::capacitance::SurfaceConvention::ThinSheet)).
+//! A passive branch needs a non-negative node sum. A negative share on
+//! one panel reduces the sum only at its own node. Dropping it would
+//! overstate the capacitance, and moving it to another node would change
+//! the distribution along the net. A negative value within `1e-12` times
+//! the largest diagonal entry of the nets counts as roundoff and is left
+//! out, first on each panel and then on each node sum. A more negative
+//! sum gives [`Error::NegativeShare`] with the node name and the net it
+//! couples to, or ground.
 //!
 //! # Nets across layers
 //!
@@ -144,6 +141,19 @@
 //! wire as it is on the conductor. A panel over a rectangle terminal
 //! falls to that terminal.
 //!
+//! Two wires of finite thickness can couple even when a panel on the
+//! far side of one has a negative share. Grading panels towards the
+//! edges can also remove negative panel shares. For two copies of the
+//! 100 by 1 µm wire [below](#delay-of-a-wire), `cargo test --test rc thick_wires`
+//! checks gaps of 0.2, 0.5 and 2 µm with 10 µm cells and ungraded panels
+//! of the same pitch, and the 0.5 µm gap again with `edge_grading = 2`.
+//! All give passive networks.
+//!
+//! With finer cells a negative panel can land alone. For the same wires
+//! shortened to 10 µm at a gap of 0.5 µm, two 0.5 µm cells across each
+//! wire work with 0.5 µm panels. With 1 µm panels a node retains a
+//! negative coupling sum and the extraction is refused.
+//!
 //! # Delay of a wire
 //!
 //! A wire driven at one end and open at the other has the Elmore delay
@@ -202,7 +212,7 @@
 //! positive; a [`Maxwell`] that is not a solve of the [`PanelMesh`]; a net
 //! that names no conductor of the mesh, or the conductor of another net; a
 //! panel off the sheet of its net; a layer the stackup does not hold or a
-//! panel on two layers, in [`extract_multilayer`]; a negative share; and a
+//! panel on two layers, in [`extract_multilayer`]; a negative node sum; and a
 //! network that
 //! [`Network::new`] refuses, a terminal name that repeats across the nets
 //! or a cell name.
@@ -304,7 +314,7 @@ use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
 use crate::stackup::Stackup;
 
-/// A share of a panel below zero by more than this fraction of the largest
+/// A share below zero by more than this fraction of the largest
 /// diagonal entry of the nets is not the rounding of the solve.
 const SHARE_FLOOR: f64 = 1e-12;
 
@@ -381,11 +391,11 @@ pub enum Error {
     /// The height of panel `panel` is within more than one of the layers of
     /// its net, and its centroid in a sheet of more than one of them.
     AmbiguousLayer { panel: usize },
-    /// Panel `panel` has a capacitance of `value` farads to ground, or to
-    /// the net of the conductor ID `other`, below zero by more than the `tolerance`
-    /// farads. Refine the mesh.
+    /// The panels at `node` sum to `value` farads to ground (`None`) or
+    /// to conductor `other`, below zero by more than `tolerance` farads.
+    /// Refine the panels or grade them towards the edges.
     NegativeShare {
-        panel: usize,
+        node: String,
         other: Option<String>,
         value: f64,
         tolerance: f64,
@@ -426,22 +436,22 @@ impl std::fmt::Display for Error {
                 "panel {panel} is at the height of two layers of its net with metal at its centroid"
             ),
             Self::NegativeShare {
-                panel,
+                node,
                 other,
                 value,
                 tolerance,
-            } => match other {
-                Some(other) => write!(
+            } => {
+                write!(f, "node {node:?} has negative capacitance to ")?;
+                match other {
+                    Some(other) => write!(f, "conductor {other:?}")?,
+                    None => write!(f, "ground")?,
+                }
+                write!(
                     f,
-                    "panel {panel} has a capacitance of {value:e} F to conductor {other:?}, below \
-                     zero by more than the tolerance {tolerance:e} F; refine the mesh"
-                ),
-                None => write!(
-                    f,
-                    "panel {panel} has a capacitance of {value:e} F to ground, below zero by \
-                     more than the tolerance {tolerance:e} F; refine the mesh"
-                ),
-            },
+                    " after summing its panels ({value:e} F, tolerance {tolerance:e} F). \
+                     Refine or grade the panels"
+                )
+            }
             Self::Network(error) => write!(f, "invalid network: {error}"),
         }
     }
@@ -656,16 +666,22 @@ fn join(
         for &c in &conductor_of {
             own += maxwell.charges[c][p];
         }
-        ground[k] += share(own, floor, p, None)?;
+        ground[k] += rounded(own, floor);
         for (j, &c) in conductor_of.iter().enumerate() {
             if c != panel.conductor {
-                let value = share(-maxwell.charges[c][p], floor, p, Some(nets[j].conductor))?;
                 let to = coupling
                     .entry((i, j))
                     .or_insert_with(|| vec![0.0; cells[i] + terminals[i]]);
-                to[k - offsets[i]] += value;
+                to[k - offsets[i]] += rounded(-maxwell.charges[c][p], floor);
             }
         }
+    }
+
+    // Check both directions before using either one as the weights in (2).
+    check_shares(&mut ground, &nodes, None, floor)?;
+    for (&(i, j), shares) in &mut coupling {
+        let from = &nodes[offsets[i]..offsets[i + 1]];
+        check_shares(shares, from, Some(nets[j].conductor), floor)?;
     }
 
     let mut elements = Vec::new();
@@ -729,17 +745,32 @@ fn join(
     })
 }
 
-/// A share of panel `panel`: `value`, or zero when it is negative within
-/// `floor`, the rounding of the solve. A larger negative share is an error.
-fn share(value: f64, floor: f64, panel: usize, other: Option<&str>) -> Result<f64, Error> {
-    if value < -floor {
-        Err(Error::NegativeShare {
-            panel,
-            other: other.map(str::to_owned),
-            value,
-            tolerance: floor,
-        })
+/// Drop only roundoff, keeping larger negative panel shares in the sum.
+fn rounded(value: f64, floor: f64) -> f64 {
+    if value < 0.0 && value >= -floor {
+        0.0
     } else {
-        Ok(value.max(0.0))
+        value
     }
+}
+
+/// Each node needs a non-negative sum to ground and to each other net.
+fn check_shares(
+    shares: &mut [f64],
+    nodes: &[Node],
+    other: Option<&str>,
+    floor: f64,
+) -> Result<(), Error> {
+    for (share, node) in shares.iter_mut().zip(nodes) {
+        *share = rounded(*share, floor);
+        if *share < 0.0 {
+            return Err(Error::NegativeShare {
+                node: node.name.clone(),
+                other: other.map(str::to_owned),
+                value: *share,
+                tolerance: floor,
+            });
+        }
+    }
+    Ok(())
 }
