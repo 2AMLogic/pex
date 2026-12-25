@@ -13,17 +13,29 @@
 //! calls [`ngspice_on_path`] first and returns, printing that it is
 //! skipped, when ngspice is not installed: the simulator checks are
 //! reproduced where ngspice is on `PATH` and are not required elsewhere.
+//! Where they are required, as in CI, which installs ngspice,
+//! `PEX_REQUIRE_NGSPICE` turns that skip into a failure: a skipped test
+//! prints `ok` as a test that ran does.
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Whether `ngspice` can be started from `PATH`.
+/// Whether `ngspice` can be started from `PATH`. When it is not found and
+/// `PEX_REQUIRE_NGSPICE` is set, panics with a message that names the
+/// variable.
 pub fn ngspice_on_path() -> bool {
     match Command::new("ngspice").arg("--version").output() {
         Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("PEX_REQUIRE_NGSPICE").is_none(),
+                "ngspice is not on PATH and PEX_REQUIRE_NGSPICE is set: install ngspice, or \
+                 unset the variable to skip the simulator checks"
+            );
+            false
+        }
         Err(error) => panic!("cannot start ngspice: {error}"),
     }
 }
@@ -59,4 +71,62 @@ pub fn ngspice_raw(deck: impl FnOnce(&Path) -> String) -> String {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Marks the run of the test binary that
+    /// [`a_missing_ngspice_fails_only_when_it_is_required`] starts, where
+    /// [`ngspice_on_path`] is called alone, under the environment the parent
+    /// chose: the variable is process-wide, so it is set in a child.
+    const CHILD: &str = "PEX_NGSPICE_HARNESS_CHILD";
+
+    #[test]
+    fn a_missing_ngspice_fails_only_when_it_is_required() {
+        if std::env::var_os(CHILD).is_some() {
+            ngspice_on_path();
+            return;
+        }
+        // An empty directory, the whole of the `PATH` of each run started
+        // below.
+        let empty = std::env::temp_dir().join(format!("pex-no-ngspice-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let run = |required: bool| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "common::tests::a_missing_ngspice_fails_only_when_it_is_required",
+                ])
+                .env("PATH", &empty)
+                .env(CHILD, "1")
+                .env_remove("PEX_REQUIRE_NGSPICE");
+            if required {
+                command.env("PEX_REQUIRE_NGSPICE", "1");
+            }
+            let output = command.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status, text)
+        };
+        let skipped = run(false);
+        let refused = run(true);
+        fs::remove_dir_all(&empty).unwrap();
+        assert!(
+            skipped.0.success() && skipped.1.contains("1 passed"),
+            "{}",
+            skipped.1
+        );
+        assert!(
+            !refused.0.success() && refused.1.contains("1 failed"),
+            "{}",
+            refused.1
+        );
+        assert!(refused.1.contains("PEX_REQUIRE_NGSPICE"), "{}", refused.1);
+    }
 }

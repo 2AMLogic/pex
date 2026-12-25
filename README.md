@@ -142,6 +142,20 @@ the written one at the seventh digit. The test skips where the program is
 absent; the capture of the run at OpenROAD `26Q3-1510-g6cb3f2b704` is
 committed in `pex/tests/fixtures/opensta-spef.txt`.
 
+CI runs every check against ngspice: the three above, and that of
+`pex/tests/reduce.rs`, `cargo test --test reduce -- ngspice --nocapture`,
+which compares the AC port currents of a ladder and of its reduction with
+the nodal solves of that file. Each of its runners installs ngspice from the
+Ubuntu package and prints its version. A test that needs ngspice and cannot
+start it prints that it is skipped and passes, which prints `ok` as a test
+that ran does. So CI runs the tests with `PEX_REQUIRE_NGSPICE=1`, which makes
+a missing ngspice a failure that names the variable, and then runs the
+ngspice tests again with their output shown, where the log says what each of
+them measured. Without the variable, a developer who has no ngspice still
+gets the skip. The OpenSTA check is the one check against a simulator that
+CI does not run: no runner installs `openroad`, so it still runs only where
+`openroad` is installed, and the committed capture stands in elsewhere.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
