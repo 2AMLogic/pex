@@ -6,6 +6,15 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #98**: refactor: share the port-current column check between the two ngspice resistance tests
+- **PR #96**: docs: record pex's answers to the structure file v1 questions
+- **PR #94**: ci: run the ngspice tests against an installed ngspice, and fail when it is missing
+- **Issue #97** (closed): Share the port-current column check between the two ngspice resistance tests
+- **Issue #89** (closed): Structure file v1: review the dielectric split, open bottom layer, conductivity, complex eps_r, material references and units for a stackup reader
+- **Issue #90** (closed): Run the ngspice comparison tests in CI, and fail there when ngspice is missing
+
 ### 2026-12-24
 
 - **PR #85**: refactor: keep one copy of each workbench preset request
