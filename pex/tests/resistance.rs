@@ -15,6 +15,7 @@ use pex::resistance::{
     ResistorEdge, Solver, Terminal,
 };
 use pex::spice::{node_names, write_report, write_subckt, Error as SpiceError, Network};
+use pex::verify;
 use serde_json::Value;
 
 const R_SQ: f64 = 0.03;
@@ -432,63 +433,86 @@ fn three_terminal_bar_matches_its_series_network() {
     );
 }
 
-#[test]
-fn three_terminal_plate_is_reciprocal_passive_and_conserving() {
-    // Tolerances, relative to the largest diagonal of the nodal conductance
-    // matrix: reciprocity and zero row sums to 1e-9, branch conductances
-    // non-negative after the solver-tolerance enforcement.
-    let result = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+/// Panics unless the terminal nodal conductance matrix of `result` has the
+/// invariants of a passive resistive network, and returns its largest
+/// diagonal, the scale of the tolerances. [`verify::conductance`] checks
+/// reciprocity, zero row sums and the Gershgorin passivity bound to 1e-9 of
+/// the scale; the signs are checked strictly too, since that check passes an
+/// off-diagonal entry up to the tolerance above zero. The raw matrix was
+/// symmetric to the same tolerance and the passivity enforcement moved no
+/// entry by more than it. The effective resistances are a metric on the
+/// terminals: zero on the diagonal, positive elsewhere and never longer than
+/// the path through a third terminal. `label` names the extraction in
+/// failure messages.
+fn assert_terminal_matrix_invariants(label: &str, result: &Extraction) -> f64 {
     let n = result.terminal_count();
-    let scale = (0..n)
-        .map(|i| result.conductance_at(i, i))
-        .fold(0.0, f64::max);
-    assert!(scale > 0.0);
-    eprintln!("plate diagnostics: {:?}", result.diagnostics);
-
-    for i in 0..n {
-        for j in 0..n {
-            let y_ij = result.conductance_at(i, j);
-            let y_ji = result.conductance_at(j, i);
-            assert!(
-                (y_ij - y_ji).abs() <= 1e-9 * scale,
-                "G[{i}][{j}] = {y_ij}, G[{j}][{i}] = {y_ji}"
-            );
-            if i != j {
-                assert!(
-                    y_ij <= 0.0,
-                    "G[{i}][{j}] = {y_ij} is a negative branch conductance"
-                );
+    let matrix: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| result.conductance_at(i, j)).collect())
+        .collect();
+    let scale = (0..n).map(|i| matrix[i][i]).fold(0.0, f64::max);
+    assert!(scale > 0.0, "{label}: largest diagonal {scale}");
+    let tol = 1e-9 * scale;
+    verify::conductance(&matrix, tol).unwrap_or_else(|error| panic!("{label}: {error}"));
+    for (i, row) in matrix.iter().enumerate() {
+        for (j, &g) in row.iter().enumerate() {
+            if i == j {
+                assert!(g >= 0.0, "{label}: G[{i}][{i}] = {g} is negative");
             } else {
-                assert!(y_ij >= 0.0, "G[{i}][{i}] = {y_ij}");
+                assert!(
+                    g <= 0.0,
+                    "{label}: G[{i}][{j}] = {g}, so the branch conductance is negative"
+                );
             }
         }
-        let row_sum: f64 = (0..n).map(|j| result.conductance_at(i, j)).sum();
-        assert!(row_sum.abs() <= 1e-9 * scale, "row {i} sums to {row_sum}");
     }
-    assert!(result.diagnostics.symmetry_error <= 1e-9 * scale);
-    assert!(result.diagnostics.passivity_correction <= 1e-9 * scale);
+    assert!(
+        result.diagnostics.symmetry_error <= tol,
+        "{label}: symmetry error {}",
+        result.diagnostics.symmetry_error
+    );
+    assert!(
+        result.diagnostics.passivity_correction <= tol,
+        "{label}: passivity correction {}",
+        result.diagnostics.passivity_correction
+    );
+    for i in 0..n {
+        assert_eq!(
+            result.effective_resistance_at(i, i),
+            0.0,
+            "{label}: R[{i}][{i}]"
+        );
+        for j in i + 1..n {
+            let r_ij = result.effective_resistance_at(i, j);
+            assert!(r_ij > 0.0, "{label}: R[{i}][{j}] = {r_ij}");
+            for k in 0..n {
+                let (r_ik, r_jk) = (
+                    result.effective_resistance_at(i, k),
+                    result.effective_resistance_at(j, k),
+                );
+                assert!(
+                    r_ik <= r_ij + r_jk + 1e-9 * r_ij,
+                    "{label}: {r_ik} > {r_ij} + {r_jk}"
+                );
+            }
+        }
+    }
+    scale
+}
 
-    // A unit current into `left` and out of `right` leaves `bottom` floating.
+#[test]
+fn three_terminal_plate_is_reciprocal_passive_and_conserving() {
+    let result = extract(&three_terminal_plate(), &cells(1.0), &Solver::default()).unwrap();
+    let n = result.terminal_count();
+    eprintln!("plate diagnostics: {:?}", result.diagnostics);
+    assert_terminal_matrix_invariants("plate", &result);
+
+    // A unit current into `left` and out of `right` leaves `bottom` floating:
+    // the floating potential pattern that defines R_ij reproduces the
+    // excitation when the nodal matrix is applied to it, so the reduction
+    // holds to solver tolerance.
     let i = 0;
     let j = 1;
     let r_ij = result.effective_resistance_at(i, j);
-    assert!(r_ij > 0.0);
-    for k in 0..n {
-        if k != i && k != j {
-            // Effective resistances are a metric on the terminals.
-            let r_ik = result.effective_resistance_at(i, k);
-            let r_jk = result.effective_resistance_at(j, k);
-            assert!(
-                r_ik <= r_ij + r_jk + 1e-9 * r_ij,
-                "{r_ik} > {r_ij} + {r_jk}"
-            );
-            assert!(r_ik > 0.0 && r_jk > 0.0);
-        }
-        assert_eq!(result.effective_resistance_at(k, k), 0.0);
-    }
-    // The floating potential pattern that defines R_ij reproduces the
-    // excitation when the nodal matrix is applied to it: the reduction holds
-    // to solver tolerance.
     let mut v = vec![0.0; n];
     for (k, v_k) in v.iter_mut().enumerate() {
         *v_k = (result.effective_resistance_at(j, k) - result.effective_resistance_at(i, k)) / 2.0;
@@ -1160,65 +1184,18 @@ fn oblique_triangle() -> Conductor {
 
 #[test]
 fn three_terminal_oblique_polygon_is_reciprocal_passive_and_conserving() {
-    // Tolerances relative to the largest diagonal of the nodal conductance
-    // matrix: reciprocity and zero row sums to 1e-9, no positive branch
-    // conductance, as for the Manhattan plate.
     for h in [f64::INFINITY, 0.5] {
         let result = extract(&oblique_triangle(), &cells(h), &Solver::default()).unwrap();
+        let label = format!("triangle h={h}");
         let n = result.terminal_count();
-        let scale = (0..n)
-            .map(|i| result.conductance_at(i, i))
-            .fold(0.0, f64::max);
-        assert!(scale > 0.0);
-        eprintln!("triangle h={h}: {:?}", result.diagnostics);
-
-        for i in 0..n {
-            for j in 0..n {
-                let y_ij = result.conductance_at(i, j);
-                let y_ji = result.conductance_at(j, i);
-                assert!(
-                    (y_ij - y_ji).abs() <= 1e-9 * scale,
-                    "G[{i}][{j}] = {y_ij}, G[{j}][{i}] = {y_ji}"
-                );
-                if i != j {
-                    assert!(
-                        y_ij <= 0.0,
-                        "G[{i}][{j}] = {y_ij} is a positive branch conductance"
-                    );
-                } else {
-                    assert!(y_ij >= 0.0, "G[{i}][{i}] = {y_ij}");
-                }
-            }
-            let row_sum: f64 = (0..n).map(|j| result.conductance_at(i, j)).sum();
-            assert!(row_sum.abs() <= 1e-9 * scale, "row {i} sums to {row_sum}");
-        }
-        assert!(result.diagnostics.symmetry_error <= 1e-9 * scale);
-        assert!(result.diagnostics.passivity_correction <= 1e-9 * scale);
+        eprintln!("{label}: {:?}", result.diagnostics);
+        let scale = assert_terminal_matrix_invariants(&label, &result);
 
         // Every pair is joined through the metal, so the SPICE network is
         // the complete triangle on the terminals.
         assert_eq!(result.edges.len(), 3);
         for edge in &result.edges {
             assert!(edge.conductance > 0.0, "{edge:?}");
-        }
-
-        // Effective resistances are a metric on the terminals.
-        for i in 0..n {
-            assert_eq!(result.effective_resistance_at(i, i), 0.0);
-            for j in i + 1..n {
-                let r_ij = result.effective_resistance_at(i, j);
-                assert!(r_ij > 0.0, "R[{i}][{j}] = {r_ij}");
-                for k in 0..n {
-                    let (r_ik, r_jk) = (
-                        result.effective_resistance_at(i, k),
-                        result.effective_resistance_at(j, k),
-                    );
-                    assert!(
-                        r_ik <= r_ij + r_jk + 1e-9 * r_ij,
-                        "{r_ik} > {r_ij} + {r_jk}"
-                    );
-                }
-            }
         }
 
         // The matrix is the response of the solved field: with `a` at 1 V
