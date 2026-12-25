@@ -149,11 +149,53 @@
 //! needle extracts: one edge of 5.120000000003334e11 ohm, the `k + 1/3`
 //! squares of its base mesh. `cargo test --test resistance -- --nocapture`
 //! runs these cases.
+//!
+//! # Etch bias
+//!
+//! A conductor is etched wider or narrower than it was drawn, by the etch
+//! bias of its layer, which [`pex::bias`](crate::bias) defines with its
+//! sources. [`extract`] solves the conductor it is given.
+//! [`extract_biased`] solves `conductor` as an etch bias of `etch_bias_um`
+//! micrometres leaves it, on a database unit of `dbu_um` micrometres: the
+//! coordinates of a [`Conductor`] are in any consistent unit and the bias
+//! is a length, so the unit is needed, as it is by
+//! [`extract_multilayer`]. [`Conductor::biased`] moves a conductor for a
+//! caller that assembles its own entries, one bias to a layer.
+//!
+//! *Outline, holes and terminals.* [`bias::apply`] moves the outline and
+//! the holes: each edge by the bias along its outward normal, so a bar
+//! drawn `W` wide is `W + 2 b` wide as etched. Each endpoint of an edge
+//! terminal is a point of the drawn boundary, and the bias takes it where
+//! it takes that point. An endpoint inside an edge moves with the edge,
+//! along its normal alone; an endpoint at a vertex moves as the vertex
+//! does, along the normals of the two edges that meet there. So a contact
+//! covering the middle of an edge keeps its length and slides with the
+//! edge, and a full-width contact on the end of a bar, drawn from corner
+//! to corner, is as long after the bias as the etched end is wide: the
+//! contacts of a bar `L` long are `L + 2 b` apart as etched. A rectangle
+//! terminal is not moved, the metal under it being what is etched; one
+//! the etched conductor no longer enters is the usual
+//! [`Error::TerminalOutsideConductor`]. A terminal the rule leaves off the
+//! boundary, or of no length, is an [`Error::TerminalOffBoundary`] or an
+//! [`Error::DegenerateTerminal`], as a drawn one is. Windows of refinement
+//! are not moved.
+//!
+//! *What is checked.* The etched conductor alone: that it is one region
+//! with the holes drawn, as [`Error::EtchBias`] reports. Nothing is
+//! checked between regions. A [`Conductor`] is one region and
+//! [`extract_multilayer`] takes its entries one by one, so two shapes of
+//! one layer that a positive bias brings together are not seen here;
+//! [`capacitance::mesh`](crate::capacitance::mesh), which sees every
+//! shape, refuses them. `cargo test --test bias -- --nocapture` runs the
+//! checks of the etch bias, on a bar and a slotted strap, against the
+//! same conductors drawn at their final size.
 
 use std::collections::HashMap;
 use std::fmt;
 
-const COORDINATE_LIMIT: i64 = 1 << 40;
+use crate::bias::EtchBias;
+
+pub(crate) const COORDINATE_LIMIT: i64 = 1 << 40;
 
 /// Largest refined mesh this build assembles.
 const MAX_CELLS: usize = 8_000_000;
@@ -216,6 +258,50 @@ pub struct Conductor {
     pub holes: Vec<Vec<Point>>,
     /// In result order. At least two terminals are required across the extraction.
     pub terminals: Vec<Terminal>,
+}
+
+impl Conductor {
+    /// The conductor as its layer etches it: its outline, holes and edge
+    /// terminals moved by an etch bias of `etch_bias_um` micrometres, on a
+    /// database unit of `dbu_um` micrometres. See [Etch bias](#etch-bias)
+    /// for the rule. A bias of zero gives the conductor as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidCoordinateScale`] if `dbu_um` is not finite and
+    /// positive; the faults of the drawn outline [`extract`] reports; and
+    /// [`Error::EtchBias`] for a bias that cannot be applied: one that is
+    /// NaN or infinite, not a whole number of database units, or on an edge
+    /// of another slope, or one that would leave the conductor another
+    /// shape than the one drawn.
+    pub fn biased(&self, etch_bias_um: f64, dbu_um: f64) -> Result<Self, Error> {
+        let bias = EtchBias::new(etch_bias_um, dbu_um)?;
+        if bias.is_zero() {
+            return Ok(self.clone());
+        }
+        let (outline, holes) = validate_region(&self.outline, &self.holes)?;
+        let region = bias.apply(&self.outline, &self.holes)?;
+        let terminals = self
+            .terminals
+            .iter()
+            .map(|terminal| match terminal.shape {
+                TerminalShape::Edge { start, end } => Terminal {
+                    name: terminal.name.clone(),
+                    shape: TerminalShape::Edge {
+                        start: bias.on_boundary(&outline, &holes, start).unwrap_or(start),
+                        end: bias.on_boundary(&outline, &holes, end).unwrap_or(end),
+                    },
+                },
+                TerminalShape::Rect { .. } => terminal.clone(),
+            })
+            .collect();
+        Ok(Self {
+            sheet_resistance: self.sheet_resistance,
+            outline: region.outline,
+            holes: region.holes,
+            terminals,
+        })
+    }
 }
 
 /// How finely one window of the conductor is meshed.
@@ -310,7 +396,8 @@ pub enum Error {
         index: usize,
     },
     TooFewTerminals(usize),
-    /// Multilayer geometry requires a finite, positive micrometre scale.
+    /// A micrometres-per-coordinate-unit scale is not finite and positive:
+    /// multilayer geometry and an etch bias need one.
     InvalidCoordinateScale(f64),
     /// The cut width, conductance or layer pair is invalid.
     InvalidViaCut(usize),
@@ -366,6 +453,11 @@ pub enum Error {
     /// [Resolution](#resolution). Rectangle terminals that touch are an
     /// [`Error::OverlappingTerminals`] instead, reported before the solve.
     UncoupledTerminals,
+    /// The etch bias could not be applied to the conductor, as
+    /// [`Conductor::biased`] reports it: an edge of another slope under a
+    /// nonzero bias, or a bias that would leave the conductor with another
+    /// shape than the one drawn.
+    EtchBias(crate::bias::Error),
     /// The raw Schur complement has `G[row][column] = value` positive,
     /// beyond the solver `tolerance`.
     PassivityViolation {
@@ -463,6 +555,7 @@ impl fmt::Display for Error {
                 "no branch joins the terminals: no conducting cell does, or the solver \
                  stopped before resolving their coupling"
             ),
+            Self::EtchBias(error) => write!(f, "{error}"),
             Self::PassivityViolation {
                 row,
                 column,
@@ -742,7 +835,7 @@ impl Extent {
     }
 }
 
-fn in_range(x: i64, y: i64) -> bool {
+pub(crate) fn in_range(x: i64, y: i64) -> bool {
     x.unsigned_abs() <= COORDINATE_LIMIT as u64 && y.unsigned_abs() <= COORDINATE_LIMIT as u64
 }
 
@@ -758,10 +851,9 @@ fn check_coordinate(p: Point, index: usize) -> Result<(), RegionError> {
 }
 
 /// A fault of one outline-with-holes region, before any extractor adds
-/// its own checks. [`From`] turns each variant into the matching
-/// [`Error`].
+/// its own checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegionError {
+pub enum RegionError {
     /// A coordinate exceeds `2^40` in magnitude, at vertex `index`;
     /// `hole` names the hole for a hole polygon.
     CoordinateOutOfRange {
@@ -792,6 +884,16 @@ impl RegionError {
     }
 }
 
+impl From<crate::bias::Error> for Error {
+    fn from(error: crate::bias::Error) -> Self {
+        match error {
+            crate::bias::Error::InvalidDatabaseUnit(scale) => Error::InvalidCoordinateScale(scale),
+            crate::bias::Error::InvalidRegion(error) => error.into(),
+            error => Error::EtchBias(error),
+        }
+    }
+}
+
 impl From<RegionError> for Error {
     fn from(error: RegionError) -> Self {
         match error {
@@ -809,7 +911,10 @@ impl From<RegionError> for Error {
     }
 }
 
-fn validate_polygon(points: &[Point], hole: Option<usize>) -> Result<Vec<Segment>, RegionError> {
+pub(crate) fn validate_polygon(
+    points: &[Point],
+    hole: Option<usize>,
+) -> Result<Vec<Segment>, RegionError> {
     let degenerate = |index| Err(RegionError::DegeneratePolygon { hole, index });
     if points.len() < 3 {
         return degenerate(points.len());
@@ -1443,6 +1548,24 @@ fn joins_terminals(n_t: usize, edges: &[ResistorEdge]) -> bool {
         }
     }
     reached.iter().all(|&r| r)
+}
+
+/// Extracts the terminal conductance matrix of `conductor` as its layer
+/// etches it: [`Conductor::biased`] moves it by an etch bias of
+/// `etch_bias_um` micrometres, on a database unit of `dbu_um` micrometres,
+/// and [`extract`] solves the result. See [Etch bias](#etch-bias).
+///
+/// # Errors
+///
+/// Those of [`Conductor::biased`] and of [`extract`].
+pub fn extract_biased(
+    conductor: &Conductor,
+    etch_bias_um: f64,
+    dbu_um: f64,
+    mesh: &MeshControl,
+    solver: &Solver,
+) -> Result<Extraction, Error> {
+    extract(&conductor.biased(etch_bias_um, dbu_um)?, mesh, solver)
 }
 
 /// Extracts the terminal conductance matrix of `conductor`.

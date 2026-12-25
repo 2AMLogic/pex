@@ -121,6 +121,15 @@
 //! not the one the panels were cut in or by two extractions of different
 //! shapes, is an [`Error::PanelOffSheet`].
 //!
+//! With a nonzero etch bias the panel mesh is that of the shapes as
+//! etched, since [`capacitance::mesh`](crate::capacitance::mesh) moves
+//! them by the bias of their layers. The sheet of a net is then to be
+//! [`extract_biased`](crate::resistance::extract_biased) or
+//! [`Conductor::biased`](crate::resistance::Conductor::biased) of the same
+//! bias and database unit. Under a sheet left as drawn the panels of a
+//! mesh that moved give another network, their charge landing on cells
+//! that are not under them, or fall off it, an [`Error::PanelOffSheet`].
+//!
 //! # Panels of a thick conductor
 //!
 //! The top, bottom and side panels of a finite-thickness shape are

@@ -1,6 +1,7 @@
 //! Analytic benchmarks and network checks for layout parasitic RC extraction.
 
 pub mod benchmarks;
+pub mod bias;
 pub mod capacitance;
 pub mod rc;
 pub mod reduce;
