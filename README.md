@@ -15,7 +15,9 @@ each layer's sheet resistance, the coordinate scale and the resistance of
 every cut. The `pex::stackup` module loads and validates dielectric, conductor
 and via layers from TOML or JSON, and
 `pex::benchmarks` and `pex::verify` provide analytic RC references and physical
-invariant checks. `pex::capacitance` computes the Maxwell capacitance matrix
+invariant checks. `pex::bias` moves a shape by the etch bias of its layer,
+which `pex::capacitance` applies to every shape and
+`pex::resistance::extract_biased` to a sheet. `pex::capacitance` computes the Maxwell capacitance matrix
 from conductor surface panels, cut evenly or graded towards the conductor
 edges, in homogeneous media and lossless planar
 dielectric stacks, and the complex shunt admittance `Y = G + jωC` of the
@@ -150,6 +152,21 @@ node that stays within `1e-9`, and with ngspice on `PATH` the victim noise
 and the 50 % delay of two coupled wires are the same in the full and the
 reduced network. The mesh and error table is in the documentation of
 [`pex::rc`](pex/src/rc.rs).
+
+`cargo test --test bias -- --nocapture` checks the etch bias. A shape
+biased on its layer meshes and solves as the same shape drawn at its final
+size, panel for panel and bit for bit, and a bar with full-width contacts
+etched either way reads `R_sq (L + 2b) / (W + 2b)` within 1e-9. Every
+refusal has a test: an oblique edge, a bias that is not a whole number of
+database units, a hole closed or let through, a shape split or removed,
+and two conductors the bias brings together. A check that fails if the
+bias were ignored, and one that fails if its sign were reversed, run on
+each path. The unit tests of `pex::bias` hold every shape it accepts
+against its cells moved one by one, an independent reference, and print
+how many of their random shapes they accepted, refused and found removed.
+The definition of the quantity, with its sources, is in the documentation
+of [`pex::bias`](pex/src/bias.rs), and the rule for terminals in that of
+[`pex::resistance`](pex/src/resistance.rs).
 
 `cargo test --test spef` checks the SPEF writer `pex::spef`. A reader
 that follows the module's documentation rebuilds the network from the file:

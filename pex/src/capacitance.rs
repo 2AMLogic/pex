@@ -9,11 +9,12 @@
 //! integer vertices and edges of any slope, exactly as `pex::resistance`
 //! accepts, placed on a named layer that fixes its height and tagged with
 //! the ID of its electrical conductor. Shapes that share an ID are one
-//! equipotential whatever layer they lie on. [`mesh`] cuts every shape
-//! into panels and returns them in a deterministic order, each with its
-//! conductor. It validates geometry alone and solves no field. [`solve`]
-//! takes the panels and a [`Medium`] and returns the capacitance matrix,
-//! as the sections from the field solve on describe.
+//! equipotential whatever layer they lie on. [`mesh`] moves every shape
+//! by the etch bias of its layer, cuts it into panels and returns them in
+//! a deterministic order, each with its conductor. It validates geometry
+//! alone and solves no field. [`solve`] takes the panels and a [`Medium`]
+//! and returns the capacitance matrix, as the sections from the field
+//! solve on describe.
 //!
 //! # Units
 //!
@@ -25,6 +26,18 @@
 //! 1e-12` square metres, so a 10 000 by 5 000 unit rectangle at `dbu_um`
 //! 0.001 covers 50 µm² = 5e-11 m² whatever unit it was drawn in.
 //! Capacitances are in farads and panel charges in coulombs per volt.
+//!
+//! # Etch bias
+//!
+//! A shape is meshed as its layer etches it, not as drawn: before any
+//! other check of its geometry, [`mesh`] moves its outline and holes by
+//! [`ConductorLayer::etch_bias_um`](crate::stackup::ConductorLayer::etch_bias_um)
+//! with [`bias::apply`], which defines the quantity and its refusals, a
+//! database unit being `dbu_um`. The mesh is that of the same shapes
+//! drawn at their final size on layers of zero bias, panel for panel; the
+//! two give the same matrix, bit for bit. A layer of zero bias leaves its
+//! shapes as they are, oblique edges included, and a bias that cannot be
+//! applied is an [`Error::EtchBias`] naming the shape.
 //!
 //! # Surface convention
 //!
@@ -129,6 +142,15 @@
 //! merges them into one polygon first. Shapes on layers apart in height
 //! overlap freely, which is the point of a capacitor. The check is exact
 //! and runs before any panel is cut, so no refinement changes its answer.
+//!
+//! With a nonzero etch bias it runs twice, on the shapes as drawn and
+//! again on them as etched. Shapes that meet as drawn are refused whatever
+//! the bias would do to them: a negative bias that would pull two shapes
+//! of different conductors apart does not make their drawing one the
+//! engine accepts, and shapes of one conductor that touch are not merged
+//! by it. Shapes that meet only as etched are refused the same way, since
+//! the etched metal is what carries the charge: two conductors a positive
+//! bias brings together are shorted.
 //!
 //! # Arithmetic
 //!
@@ -583,6 +605,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fmt;
 
+use crate::bias;
 use crate::resistance::{contains, validate_region, Extent, RegionError, Segment};
 use crate::stackup::{ConductorLayer, Stackup};
 
@@ -634,7 +657,8 @@ pub struct Shape {
     /// [`Error::BlankConductor`].
     pub conductor: String,
     /// Closed simple polygon of integer vertices and edges of any slope,
-    /// either orientation.
+    /// either orientation, as drawn: [`mesh`] moves it by the etch bias
+    /// of `layer`.
     pub outline: Vec<Point>,
     /// Simple polygons strictly inside the outline, cut out of it.
     pub holes: Vec<Vec<Point>>,
@@ -751,6 +775,11 @@ pub enum Error {
     /// overlap in height, and their footprints overlap or touch: a
     /// surface would be counted twice.
     CoincidentConductor { first: usize, second: usize },
+    /// The etch bias of the shape's layer could not be applied to the
+    /// shape, as [`bias::Error`] says: an edge of another slope, a bias
+    /// that is not a whole number of database units, or one that would
+    /// leave the shape another shape than the one drawn.
+    EtchBias { shape: usize, source: bias::Error },
     /// The exact geometry of an edge or a panel of the shape is lost in
     /// the output arithmetic: a panel of positive area collapses to a
     /// line. The mesh is refused, not rounded.
@@ -819,6 +848,9 @@ impl fmt::Display for Error {
                 "shapes {first} and {second} are one conductor but meet where their layers \
                  overlap in height"
             ),
+            Self::EtchBias { shape, source } => {
+                write!(f, "etch bias of shape {shape} cannot be applied: {source}")
+            }
             Self::GeometryOverflow { shape } => write!(
                 f,
                 "a panel of shape {shape} is too small for the floating-point arithmetic"
@@ -1011,13 +1043,14 @@ impl Band {
 
 impl Prepared {
     fn new(
-        shape: &Shape,
+        outline: &[Point],
+        holes: &[Vec<Point>],
         index: usize,
         conductor: usize,
         layer: &ConductorLayer,
     ) -> Result<Self, Error> {
-        let (outline, holes) = validate_region(&shape.outline, &shape.holes)
-            .map_err(|error| Error::of_region(index, error))?;
+        let (outline, holes) =
+            validate_region(outline, holes).map_err(|error| Error::of_region(index, error))?;
         let outline = orient(outline, false);
         let holes: Vec<Vec<Segment>> = holes.into_iter().map(|hole| orient(hole, true)).collect();
         let extent = Extent::of(&outline);
@@ -1542,6 +1575,29 @@ impl Meshing {
     }
 }
 
+/// Refuses two shapes that meet where their layers overlap in height:
+/// different conductors would be shorted, and one conductor would count
+/// one surface twice.
+fn check_contacts(shapes: &[Prepared]) -> Result<(), Error> {
+    for first in 0..shapes.len() {
+        for second in first + 1..shapes.len() {
+            let (a, b) = (&shapes[first], &shapes[second]);
+            let (a_top, b_top) = (
+                a.z_bottom_um + a.thickness_um,
+                b.z_bottom_um + b.thickness_um,
+            );
+            if a.z_bottom_um <= b_top && b.z_bottom_um <= a_top && a.meets(b) {
+                return Err(if a.conductor == b.conductor {
+                    Error::CoincidentConductor { first, second }
+                } else {
+                    Error::IncompatibleOverlap { first, second }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Conductors {
     names: Vec<String>,
@@ -1594,6 +1650,7 @@ fn mesh_within(
         .collect();
     let mut conductors = Conductors::default();
     let mut shapes = Vec::with_capacity(geometry.shapes.len());
+    let mut etch_biases = Vec::with_capacity(geometry.shapes.len());
     for (index, shape) in geometry.shapes.iter().enumerate() {
         if shape.conductor.trim().is_empty() {
             return Err(Error::BlankConductor(index));
@@ -1616,25 +1673,42 @@ fn mesh_within(
             });
         }
         let conductor = conductors.index_of(&shape.conductor);
-        shapes.push(Prepared::new(shape, index, conductor, layer)?);
+        shapes.push(Prepared::new(
+            &shape.outline,
+            &shape.holes,
+            index,
+            conductor,
+            layer,
+        )?);
+        etch_biases.push(layer.etch_bias_um);
     }
 
-    for first in 0..shapes.len() {
-        for second in first + 1..shapes.len() {
-            let (a, b) = (&shapes[first], &shapes[second]);
-            let (a_top, b_top) = (
-                a.z_bottom_um + a.thickness_um,
-                b.z_bottom_um + b.thickness_um,
-            );
-            if a.z_bottom_um <= b_top && b.z_bottom_um <= a_top && a.meets(b) {
-                return Err(if a.conductor == b.conductor {
-                    Error::CoincidentConductor { first, second }
-                } else {
-                    Error::IncompatibleOverlap { first, second }
-                });
+    // Shapes that meet as drawn are refused whatever the bias does to
+    // them; the check on the drawn shapes is that on the biased ones when
+    // no bias is nonzero.
+    if etch_biases.iter().any(|&bias| bias != 0.0) {
+        check_contacts(&shapes)?;
+        for ((shape, &etch_bias_um), prepared) in
+            geometry.shapes.iter().zip(&etch_biases).zip(&mut shapes)
+        {
+            if etch_bias_um == 0.0 {
+                continue;
             }
+            let region = bias::apply(&shape.outline, &shape.holes, etch_bias_um, geometry.dbu_um)
+                .map_err(|source| Error::EtchBias {
+                shape: prepared.index,
+                source,
+            })?;
+            *prepared = Prepared::new(
+                &region.outline,
+                &region.holes,
+                prepared.index,
+                prepared.conductor,
+                layers[shape.layer.as_str()],
+            )?;
         }
     }
+    check_contacts(&shapes)?;
 
     let meshing = Meshing {
         convention: geometry.surface,

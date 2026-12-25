@@ -18,8 +18,15 @@
 //! * a via names two existing, distinct conductors in `lower` and `upper`.
 //!
 //! `etch_bias_um` is signed and has no range rule: it is kept exactly as
-//! written, so a negative bias survives loading. Keys beyond the ones listed
-//! on each layer are ignored.
+//! written, so a negative bias survives loading. It is how far the etch
+//! moves each edge of a shape drawn on the layer, in micrometres, positive
+//! outwards: a line drawn `W` wide is `W + 2 · etch_bias_um` wide as
+//! etched, and a slot drawn `S` wide is `S − 2 · etch_bias_um` wide. That
+//! is the per-edge biasing [`pex::bias`](crate::bias) states with its
+//! sources, and which [`capacitance::mesh`](crate::capacitance::mesh) and
+//! [`resistance::extract_biased`](crate::resistance::extract_biased)
+//! apply; loading only keeps the number. Keys beyond the ones listed on
+//! each layer are ignored.
 //!
 //! # Conductive slabs
 //!
@@ -209,7 +216,9 @@ pub struct ConductorLayer {
     pub thickness_um: f64,
     /// Sheet resistance in ohms per square. Positive on a loaded stackup.
     pub sheet_resistance_ohm_per_sq: f64,
-    /// Signed etch bias in micrometres, kept exactly as written.
+    /// Etch bias in micrometres: how far the etch moves each edge of a
+    /// shape drawn on the layer, positive outwards. Kept exactly as
+    /// written; [`pex::bias`](crate::bias) applies it.
     pub etch_bias_um: f64,
 }
 
