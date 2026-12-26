@@ -30,7 +30,9 @@
 //! conductance matrix is the Schur complement of the cells.
 //!
 //! Each panel gives its capacitance to the node whose cell holds the
-//! centroid of the panel. For a panel of net `i`,
+//! centroid of the panel. That centroid is derived from the vertices, as
+//! the solver derives it, and the stored [`Panel::centroid`] is not read.
+//! For a panel of net `i`,
 //!
 //! ```text
 //!   g_p = Σ_j q_pj,        c_pj = −q_pj                                (1)
@@ -434,7 +436,7 @@ use std::collections::BTreeMap;
 
 use crate::capacitance::windowed::{solve_retaining, Dielectric, OrderedMesh};
 use crate::capacitance::{
-    Maxwell, Medium, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
+    Maxwell, Medium, Panel, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
     WindowError, Windowed,
 };
 use crate::reduce::{Element, Network, Node};
@@ -514,8 +516,8 @@ pub enum Error {
     /// `dbu_um` is not finite and strictly positive.
     InvalidDatabaseUnit(f64),
     /// `maxwell` is not a solve of the panel mesh: its conductors differ,
-    /// a matrix row or a charge column has another length, or an entry is
-    /// not finite.
+    /// a matrix row or a charge column has another length, an entry is
+    /// not finite, or the vertices of a panel of a net make no facet.
     SolveMismatch,
     /// Net `0` names the conductor `1`, which is no conductor of the panel
     /// mesh.
@@ -971,6 +973,22 @@ impl Shares {
     }
 }
 
+/// The node among those of net `i` that holds panel `p`, `metres` being
+/// the database unit. Both joins locate a panel here, by the centroid the
+/// solver derives from its vertices: the stored one can differ from it in
+/// the last bit, which on the face between two cells picks the other node.
+/// `None` for vertices that make no facet.
+fn panel_node(
+    panel: &Panel,
+    i: usize,
+    p: usize,
+    metres: f64,
+    locate: &Locate<'_>,
+) -> Option<Result<usize, Error>> {
+    let [x, y, z] = panel.centroid_from_vertices()?;
+    Some(locate(i, p, x / metres, y / metres, z))
+}
+
 /// Joins the resistive `nets` with the panel charges of `maxwell`: the
 /// [network](#network) of the dense solve.
 fn join(
@@ -1015,8 +1033,8 @@ fn join(
         let Some(i) = i else {
             continue;
         };
-        let [x, y, z] = panel.centroid;
-        let k = layout.offsets[i] + locate(i, p, x / metres, y / metres, z)?;
+        let k = layout.offsets[i]
+            + panel_node(panel, i, p, metres, locate).ok_or(Error::SolveMismatch)??;
         let mut own = 0.0;
         for &c in &conductor_of {
             own += maxwell.charges[c][p];
@@ -1151,14 +1169,13 @@ fn join_windowed(
         let Some(i) = net_of_conductor[panel.conductor] else {
             continue;
         };
-        let [x, y, z] =
-            panel
-                .centroid_from_vertices()
-                .ok_or(Error::Window(WindowError::Solve {
-                    conductor: None,
-                    error: SolveError::InvalidPanel { panel: p },
-                }))?;
-        node_of[p] = Some((i, locate(i, p, x / metres, y / metres, z)?));
+        let k = panel_node(panel, i, p, metres, locate).ok_or(Error::Window(
+            WindowError::Solve {
+                conductor: None,
+                error: SolveError::InvalidPanel { panel: p },
+            },
+        ))??;
+        node_of[p] = Some((i, k));
     }
 
     // The windows come in the canonical order of the solve, so the shares

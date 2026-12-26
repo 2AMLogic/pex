@@ -699,8 +699,9 @@ fn combined(
         let mean = 0.5 * (from_row + from_column);
         matrix[row][column] = mean;
         matrix[column][row] = mean;
+        // Root each diagonal first: their product can leave the range of f64.
         let relative =
-            (from_row - from_column).abs() / (rows[row][row] * rows[column][column]).sqrt();
+            (from_row - from_column).abs() / (rows[row][row].sqrt() * rows[column][column].sqrt());
         if worst.is_none_or(|w| relative > w.relative) {
             worst = Some(Asymmetry {
                 row,

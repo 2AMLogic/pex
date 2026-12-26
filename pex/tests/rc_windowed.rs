@@ -480,6 +480,42 @@ fn a_complete_window_rounds_panel_shares_as_the_dense_join() {
     }
 }
 
+/// A stored centroid computed another way is one bit off the one the solver
+/// derives, and here lies on the face between two cells. Both joins go by
+/// the vertices, so neither moves a capacitor to the other cell.
+#[test]
+fn both_joins_put_a_panel_in_the_same_cell() {
+    let mut panels = thin(bus(1, 4.0, 0.5, 1.0), 2.0);
+    let ids = ids(&[0]);
+    let sheets = sheets(&[0], 4.0, 0.5, 1.0, 1.0);
+    let nets = nets(&ids, &sheets);
+    let control = SolveControl::default();
+    let original = extract(&nets, &panels, &dense(&panels, &GROUNDED), DBU_UM).unwrap();
+    for panel in &mut panels.panels {
+        let x = panel.vertices.iter().map(|v| v[0]);
+        let low = x.clone().fold(f64::INFINITY, f64::min);
+        let high = x.fold(f64::NEG_INFINITY, f64::max);
+        panel.centroid[0] = low.midpoint(high);
+    }
+    let reference = extract(&nets, &panels, &dense(&panels, &GROUNDED), DBU_UM).unwrap();
+    assert_eq!(original, reference);
+    for section in [f64::INFINITY, 1.0] {
+        let found = extract_windowed(
+            &nets,
+            &panels,
+            &GROUNDED,
+            &window(f64::INFINITY, section),
+            &control,
+            DBU_UM,
+        )
+        .unwrap();
+        let keys = |network: &Network| elements(network).into_keys().collect::<Vec<_>>();
+        assert_eq!(keys(&reference.network), keys(&found.extraction.network));
+        let error = difference(&reference.network, &found.extraction.network);
+        assert!(error <= TOLERANCE, "sections of {section}: {error:e}");
+    }
+}
+
 /// Unequal wires 1 mm apart lose different amounts to panel rounding.
 /// The weak branches must agree by name even when the nets trade places.
 #[test]
@@ -574,6 +610,31 @@ fn representable_coupling_survives_extreme_permittivities() {
         assert_eq!(
             elements(&ab.extraction.network),
             elements(&ba.extraction.network)
+        );
+    }
+}
+
+/// The reported asymmetry is a ratio, the same at every permittivity, also
+/// where the product of two diagonal entries leaves the range of f64.
+#[test]
+fn asymmetry_survives_extreme_permittivities() {
+    let panels = thin(bus(3, 4.0, 0.5, 1.0), 0.5);
+    let relative = |epsilon_r: f64| {
+        let medium = Medium {
+            epsilon_r,
+            ..GROUNDED
+        };
+        let control = SolveControl::default();
+        let solve = solve_windowed(&panels, &medium, &window(0.75, 2.0), &control).unwrap();
+        solve.asymmetry.unwrap().relative
+    };
+    let expected = relative(GROUNDED.epsilon_r);
+    assert!(expected > 1e-4, "{expected:e}");
+    for epsilon_r in [1e-155, 1e175] {
+        let found = relative(epsilon_r);
+        assert!(
+            (found - expected).abs() <= 1e-9 * expected,
+            "epsilon_r {epsilon_r:e}: asymmetry {found:e}, expected {expected:e}"
         );
     }
 }
