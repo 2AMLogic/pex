@@ -18,9 +18,11 @@ mod common;
 
 #[path = "common/network.rs"]
 mod network;
+#[path = "common/wire_fixtures.rs"]
+mod wire_fixtures;
 
 use common::{ngspice_on_path, ngspice_raw, parse_raw, Raw};
-use network::{capacitance, check_invariants, conductance, index, solve_dense};
+use network::{capacitance, conductance, index, solve_dense};
 use pex::capacitance::{
     mesh as cut_panels, solve, Boundary, Geometry, Maxwell, Medium,
     MeshControl as PanelMeshControl, PanelMesh, Shape, SolveControl, SurfaceConvention,
@@ -31,10 +33,7 @@ use pex::resistance::{
     extract as sheet_of, Conductor, Extraction as Sheet, MeshControl, Point, Solver, Terminal,
 };
 use pex::stackup::Stackup;
-
-const DBU_UM: f64 = 0.001;
-
-const R_SQ: f64 = 10.0;
+use wire_fixtures::{check, dbu, rect, DBU_UM, R_SQ};
 
 const EPSILON_R: f64 = 3.9;
 
@@ -59,19 +58,6 @@ etch_bias_um = 0.0
 fn stackup() -> &'static Stackup {
     static ONCE: OnceLock<Stackup> = OnceLock::new();
     ONCE.get_or_init(|| Stackup::from_toml(STACKUP).unwrap())
-}
-
-fn dbu(um: f64) -> i64 {
-    (um / DBU_UM).round() as i64
-}
-
-fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
-    vec![
-        Point::new(dbu(x0), dbu(y0)),
-        Point::new(dbu(x1), dbu(y0)),
-        Point::new(dbu(x1), dbu(y1)),
-        Point::new(dbu(x0), dbu(y1)),
-    ]
 }
 
 /// A wire `length` by 1 µm with its bottom edge at `y`, with full-width end
@@ -249,24 +235,6 @@ fn midpoint_node(wire: &Wire, length: f64) -> (usize, f64) {
 fn delay_error(wire: &Wire, node: usize, expected: f64) -> f64 {
     let driver = wire.extraction.nets[0].terminals[0];
     elmore(&wire.extraction.network, driver, &[])[node] / expected - 1.0
-}
-
-/// Tolerances of [`check_invariants`] from the scale of the network.
-fn check(network: &Network) {
-    let scale = |conductance: bool| {
-        network
-            .elements()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    (conductance, e.kind),
-                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
-                )
-            })
-            .map(|e| e.kind.value())
-            .fold(0.0, f64::max)
-    };
-    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
 }
 
 #[test]
@@ -1258,6 +1226,7 @@ fn a_tapered_wire_locates_its_panels_along_its_sloped_edges() {
 
 /// Nets across layers: two wires, `M1` under `M2`, and a third layer `M3`.
 mod multilayer {
+    use super::wire_fixtures::multilayer::{process, run, Run, RSQ, R_VIA};
     use super::*;
     use pex::rc::{extract_multilayer, MultilayerNet};
     use pex::resistance::{
@@ -1267,110 +1236,6 @@ mod multilayer {
     use pex::spef::{self, Connection, Design, Direction, Pin};
     use pex::spice::write_network_subckt;
     use pex::stackup::ViaLayer;
-
-    const RSQ: [f64; 3] = [10.0, 5.0, 2.0];
-    const R_VIA: f64 = 100.0;
-
-    /// Thin sheets are at 0.5, 1.3 and 2.1 µm above the ground plane.
-    fn process() -> &'static Stackup {
-        static ONCE: OnceLock<Stackup> = OnceLock::new();
-        ONCE.get_or_init(|| {
-            let mut text = String::from(
-                "[[dielectrics]]\nz_bottom_um = 0.0\nthickness_um = 0.35\nepsilon_r = 3.9\n",
-            );
-            for (i, rsq) in RSQ.iter().enumerate() {
-                write!(
-                    text,
-                    "[[conductors]]\nname = \"M{n}\"\ngds_layer = {n}\ngds_datatype = 0\n\
-                     z_bottom_um = {z}\nthickness_um = 0.3\n\
-                     sheet_resistance_ohm_per_sq = {rsq}\netch_bias_um = 0.0\n",
-                    n = i + 1,
-                    z = 0.35 + 0.8 * i as f64,
-                )
-                .unwrap();
-            }
-            for n in 1..3 {
-                write!(
-                    text,
-                    "[[vias]]\nlower = \"M{n}\"\nupper = \"M{}\"\n\
-                     resistance_per_cut_ohm = {R_VIA}\ncut_width_um = 1.0\n",
-                    n + 1
-                )
-                .unwrap();
-            }
-            Stackup::from_toml(&text).unwrap()
-        })
-    }
-
-    /// One wire 1 µm wide of a net: its layer (from 0), its ends along `x`,
-    /// its bottom edge `y`, and the terminals at its left and right ends.
-    #[derive(Clone, Copy)]
-    struct Run {
-        layer: usize,
-        x: [f64; 2],
-        y: f64,
-        terminals: [Option<&'static str>; 2],
-    }
-
-    fn run(layer: usize, x0: f64, x1: f64, y: f64) -> Run {
-        Run {
-            layer,
-            x: [x0, x1],
-            y,
-            terminals: [None, None],
-        }
-    }
-
-    impl Run {
-        fn left(mut self, name: &'static str) -> Self {
-            self.terminals[0] = Some(name);
-            self
-        }
-
-        fn right(mut self, name: &'static str) -> Self {
-            self.terminals[1] = Some(name);
-            self
-        }
-
-        fn name(&self) -> String {
-            format!("M{}", self.layer + 1)
-        }
-
-        fn conductor(&self) -> Conductor {
-            let [x0, x1] = self.x;
-            let (low, high) = (dbu(self.y), dbu(self.y + 1.0));
-            let mut terminals = Vec::new();
-            if let Some(name) = self.terminals[0] {
-                terminals.push(Terminal::edge(
-                    name,
-                    Point::new(dbu(x0), low),
-                    Point::new(dbu(x0), high),
-                ));
-            }
-            if let Some(name) = self.terminals[1] {
-                terminals.push(Terminal::edge(
-                    name,
-                    Point::new(dbu(x1), high),
-                    Point::new(dbu(x1), low),
-                ));
-            }
-            Conductor {
-                sheet_resistance: RSQ[self.layer],
-                outline: rect(x0, self.y, x1, self.y + 1.0),
-                holes: Vec::new(),
-                terminals,
-            }
-        }
-
-        fn shape(&self, conductor: &str) -> Shape {
-            Shape {
-                layer: self.name(),
-                conductor: conductor.into(),
-                outline: rect(self.x[0], self.y, self.x[1], self.y + 1.0),
-                holes: Vec::new(),
-            }
-        }
-    }
 
     /// The cuts `(lower layer from 0, x of the centre, y of the wire)`, and
     /// the mesh of `cell` µm with grid lines on the edges of every cut.

@@ -6,7 +6,10 @@
 //! by that crate alone. The checks of the invariants of an RC network, and
 //! the dense linear solver, that `pex/tests/rc.rs` and `pex/tests/reduce.rs`
 //! share are in [`network`](network.rs), declared by path by those two
-//! crates alone.
+//! crates alone. The wire fixtures, and the tolerance rule of those
+//! checks, that `pex/tests/rc.rs` and `pex/tests/rc_windowed.rs` share
+//! are in [`wire_fixtures`](wire_fixtures.rs), declared by path by those
+//! two crates alone.
 //!
 //! A deck is run by `ngspice -b` in a private directory under the system
 //! temporary directory, which is removed again whatever ngspice did, and
