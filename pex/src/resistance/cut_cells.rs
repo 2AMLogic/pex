@@ -659,6 +659,14 @@ pub(super) struct Landing {
     pub nodes: Vec<Node>,
 }
 
+/// Whether a gap of `num / den` layout units, `den > 0`, is shorter than
+/// half the `width_um` square footprint of a cut on a database unit of
+/// `dbu_um`: exactly `2 * num * dbu_um < den * width_um`, both factors of
+/// each product taken exactly. A gap that is not positive is inside.
+pub(crate) fn footprint_reaches(num: i128, den: i128, dbu_um: f64, width_um: f64) -> bool {
+    num <= 0 || scaled_length(2 * num as u128, dbu_um) < scaled_length(den as u128, width_um)
+}
+
 /// Exact `units * um` as a lexicographically ordered (exponent, high, low)
 /// key. Both factors are positive and `um` is finite. All keys omit the
 /// same binary64 exponent bias and mantissa scale.
@@ -686,9 +694,7 @@ impl Landing {
     /// A positive gap `num / den` in layout units is inside the footprint
     /// exactly when `2 * num * dbu_um < den * width_um`. Equality is tangency.
     fn reaches(&self, num: i128, den: i128) -> bool {
-        num <= 0
-            || scaled_length(2 * num as u128, self.dbu_um)
-                < scaled_length(den as u128, self.width_um)
+        footprint_reaches(num, den, self.dbu_um, self.width_um)
     }
 
     fn overlaps_box(&self, grid: &GridCell) -> bool {

@@ -1388,6 +1388,7 @@ fn check_terminals<'a>(terminals: impl Iterator<Item = &'a Terminal> + Clone) ->
 
 mod cut_cells;
 mod stitch;
+pub(crate) use cut_cells::footprint_reaches;
 pub(crate) use stitch::LayerLocator;
 pub use stitch::{
     extract_multilayer, extract_multilayer_mesh, solve_multilayer_field, MultilayerExtraction,
