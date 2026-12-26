@@ -381,13 +381,13 @@ pub enum Error {
         hole: Option<usize>,
         index: usize,
     },
-    /// Two outline edges that are not neighbours meet; `first` and `second`
+    /// Two nonadjacent edges of a ring meet. `first` and `second`
     /// are their indices.
     SelfIntersecting {
         first: usize,
         second: usize,
     },
-    /// Hole `hole` touches the outline or another hole.
+    /// Hole `hole` is outside the outline, touches a boundary or overlaps another hole.
     HoleTouchesBoundary {
         hole: usize,
     },
@@ -485,11 +485,12 @@ impl fmt::Display for Error {
                     .unwrap_or_else(|| "outline".into())
             ),
             Self::SelfIntersecting { first, second } => {
-                write!(f, "outline edges {first} and {second} cross or touch")
+                write!(f, "ring edges {first} and {second} cross or touch")
             }
-            Self::HoleTouchesBoundary { hole } => {
-                write!(f, "hole {hole} touches the outline or another hole")
-            }
+            Self::HoleTouchesBoundary { hole } => write!(
+                f,
+                "hole {hole} must lie strictly inside the outline and be disjoint from every other hole"
+            ),
             Self::BlankTerminalName(i) => write!(f, "terminal {i} has an empty name"),
             Self::DuplicateTerminal { index } => {
                 write!(f, "terminal {index} repeats an earlier name")
@@ -763,7 +764,7 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
-    fn side(self, p: Point) -> i128 {
+    pub(crate) fn side(self, p: Point) -> i128 {
         i128::from(self.b.x - self.a.x) * i128::from(p.y - self.a.y)
             - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
     }
@@ -865,10 +866,10 @@ pub enum RegionError {
     /// edge, at vertex `index`; `hole` names the hole for a hole
     /// polygon.
     DegeneratePolygon { hole: Option<usize>, index: usize },
-    /// Two outline edges that are not neighbours meet; `first` and
+    /// Two nonadjacent edges of a ring meet. `first` and
     /// `second` are their indices.
     SelfIntersecting { first: usize, second: usize },
-    /// Hole `hole` touches the outline or another hole.
+    /// Hole `hole` is outside the outline, touches a boundary or overlaps another hole.
     HoleTouchesBoundary { hole: usize },
 }
 
@@ -1305,15 +1306,26 @@ pub(crate) fn validate_region(
     outline: &[Point],
     holes: &[Vec<Point>],
 ) -> Result<(Vec<Segment>, Vec<Vec<Segment>>), RegionError> {
-    let outline = validate_polygon(outline, None)?;
+    validate_region_with(outline, holes, |_, source| source)
+}
+
+/// As `validate_region`, with the input ring index available to the caller
+/// even for faults such as self-intersections that only name edge indices.
+pub(crate) fn validate_region_with<E>(
+    outline: &[Point],
+    holes: &[Vec<Point>],
+    invalid: impl Fn(Option<usize>, RegionError) -> E,
+) -> Result<(Vec<Segment>, Vec<Vec<Segment>>), E> {
+    let outline = validate_polygon(outline, None).map_err(|e| invalid(None, e))?;
     let mut validated: Vec<Vec<Segment>> = Vec::with_capacity(holes.len());
     let mut extents: Vec<Extent> = Vec::with_capacity(holes.len());
     for (h, hole) in holes.iter().enumerate() {
-        let segments = validate_polygon(hole, Some(h))?;
+        let in_hole = |source| invalid(Some(h), source);
+        let segments = validate_polygon(hole, Some(h)).map_err(in_hole)?;
         if outline.iter().any(|o| segments.iter().any(|s| o.meets(*s)))
             || !contains(&outline, segments[0].a)
         {
-            return Err(RegionError::HoleTouchesBoundary { hole: h });
+            return Err(in_hole(RegionError::HoleTouchesBoundary { hole: h }));
         }
         let extent = Extent::of(&segments);
         for (other, earlier) in validated.iter().zip(&extents) {
@@ -1322,7 +1334,7 @@ pub(crate) fn validate_region(
                     || contains(&segments, other[0].a)
                     || contains(other, segments[0].a))
             {
-                return Err(RegionError::HoleTouchesBoundary { hole: h });
+                return Err(in_hole(RegionError::HoleTouchesBoundary { hole: h }));
             }
         }
         validated.push(segments);

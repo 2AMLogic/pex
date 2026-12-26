@@ -304,6 +304,84 @@ fn holes_of_shapes_merge_and_orientation_does_not_matter() {
 }
 
 #[test]
+fn large_crossing_rectangles_merge_exactly() {
+    let stack = stackup(0.0);
+    for k in [1_i64 << 33, 1_i64 << 39] {
+        let shapes = vec![
+            shape("M1", None, rect(-2 * k, -k, 2 * k, k)),
+            shape("M1", None, rect(-k, -2 * k, k, 2 * k)),
+        ];
+        let nets = layout(shapes, vec![], vec![]).resolve(&stack).unwrap();
+        let shapes = nets.shapes();
+        assert_eq!(shapes.len(), 1);
+        assert!(shapes[0].holes.is_empty());
+        assert_eq!(
+            shapes[0].outline,
+            points(&[
+                (-k, -2 * k),
+                (k, -2 * k),
+                (k, -k),
+                (2 * k, -k),
+                (2 * k, k),
+                (k, k),
+                (k, 2 * k),
+                (-k, 2 * k),
+                (-k, k),
+                (-2 * k, k),
+                (-2 * k, -k),
+                (-k, -k),
+            ])
+        );
+    }
+}
+
+#[test]
+fn invalid_holes_are_reported_on_the_input_shape() {
+    let stack = stackup(0.0);
+    let inside = rect(2, 2, 8, 8);
+    for (holes, hole) in [
+        (vec![rect(20, 20, 30, 30)], 0),             // outside
+        (vec![rect(0, 3, 4, 7)], 0),                 // touching the outline
+        (vec![inside.clone(), rect(4, 4, 9, 9)], 1), // overlapping holes
+        (vec![inside, rect(3, 3, 6, 6)], 1),         // nested holes
+    ] {
+        let mut invalid = shape("M1", None, rect(0, 0, 10, 10));
+        invalid.holes = holes;
+        // Another drawing over the whole region cannot repair an invalid input.
+        let cover = shape("M1", None, rect(-10, -10, 40, 40));
+        let error = layout(vec![cover, invalid], vec![], vec![])
+            .resolve(&stack)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error::InvalidRing {
+                layer: "M1".into(),
+                shape: 1,
+                hole: Some(hole),
+                source: resistance::RegionError::HoleTouchesBoundary { hole },
+            }
+        );
+    }
+    let mut invalid = shape("M2", None, rect(0, 0, 100, 100));
+    invalid.holes = vec![
+        rect(1, 1, 5, 5),
+        points(&[(20, 20), (40, 40), (40, 20), (20, 40)]),
+    ];
+    let error = layout(vec![invalid], vec![], vec![])
+        .resolve(&stack)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::InvalidRing {
+            shape: 0,
+            hole: Some(1),
+            source: resistance::RegionError::SelfIntersecting { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn sloped_edges_merge_where_they_cross_on_the_grid() {
     let stack = stackup(0.0);
     // Two diamonds of 45 degree edges overlapping: their edges cross at
@@ -524,6 +602,58 @@ fn a_via_joins_layers_and_layers_crossing_without_one_stay_apart() {
 }
 
 #[test]
+fn each_physical_via_cut_contributes_once() {
+    let stack = stackup(0.0);
+    let shapes = vec![
+        shape("M1", None, rect(0, 0, 1000, 1000)),
+        shape("M2", None, rect(0, 0, 1000, 1000)),
+    ];
+    // The terminals cover the pads. Only the 2 ohm cuts contribute resistance.
+    let pins = vec![
+        pin("a", "M1", 0, 0, 1000, 1000),
+        pin("b", "M2", 0, 0, 1000, 1000),
+    ];
+    let a = cut(0, 250, 500);
+    let b = cut(0, 750, 500);
+    for (drawn, count, ohms) in [
+        (vec![a], 1, 2.0),
+        (vec![a, a], 1, 2.0),
+        (vec![b, a, b], 2, 1.0),
+    ] {
+        let nets = layout(shapes.clone(), drawn, pins.clone())
+            .resolve(&stack)
+            .unwrap();
+        let sheets = nets.conductors(0, false).unwrap();
+        let network = resistance::extract_multilayer(
+            &layers(&sheets.layers),
+            &sheets.cuts,
+            nets.dbu_um(),
+            &resistance::MeshControl::default(),
+            &Solver::default(),
+        )
+        .unwrap();
+        let r = network.effective_resistance_at(0, 1);
+        assert!(
+            (r - ohms).abs() < 1e-12,
+            "expected {ohms} ohm for {count} physical cuts, got {r}"
+        );
+        assert_eq!(nets.nets()[0].cuts.len(), count);
+        assert_eq!(sheets.cuts.len(), count);
+    }
+
+    // Vertically aligned cuts on different via layers are distinct.
+    let mut pads = shapes;
+    pads.push(shape("M3", None, rect(0, 0, 1000, 1000)));
+    let nets = layout(pads, vec![a, cut(1, 250, 500), a], vec![])
+        .resolve(&stack)
+        .unwrap();
+    assert_eq!(nets.nets().len(), 1);
+    let cuts = &nets.nets()[0].cuts;
+    assert_eq!(cuts.len(), 2);
+    assert_eq!((cuts[0].via, cuts[1].via), (0, 1));
+}
+
+#[test]
 fn two_named_nets_that_connect_are_a_short() {
     let stack = stackup(0.0);
     let abutting = vec![
@@ -661,6 +791,24 @@ fn a_pin_off_metal_and_a_cut_without_a_landing_are_named_errors() {
 }
 
 #[test]
+fn pin_patches_must_have_positive_area() {
+    let stack = stackup(0.0);
+    let metal = shape("M1", None, rect(0, 0, 100, 100));
+    for (x, y) in [(20, 20), (20, 70), (70, 20)] {
+        let pins = vec![pin("p", "M1", x, y, 20, 20)];
+        let error = layout(vec![metal.clone()], vec![], pins)
+            .resolve(&stack)
+            .unwrap_err();
+        assert_eq!(error, Error::ZeroAreaPin { pin: 0 });
+    }
+    let pins = vec![pin("p", "M1", 70, 70, 20, 20)];
+    let nets = layout(vec![metal], vec![], pins).resolve(&stack).unwrap();
+    let pin = nets.nets()[0].pins().next().unwrap();
+    assert_eq!(pin.min, Point::new(20, 20));
+    assert_eq!(pin.max, Point::new(70, 70));
+}
+
+#[test]
 fn blank_and_repeated_names_and_unknown_layers_are_refused() {
     let stack = stackup(0.0);
     let wire = shape("M1", None, rect(0, 0, 1000, 200));
@@ -716,7 +864,7 @@ fn blank_and_repeated_names_and_unknown_layers_are_refused() {
     .unwrap_err();
     assert_eq!(error, Error::BlankNet { shape: 0 });
 
-    // A self-intersecting ring, and a derived name a given one took.
+    // A self-intersecting outline.
     let bow = points(&[(0, 0), (100, 100), (100, 0), (0, 100)]);
     let error = layout(vec![shape("M1", None, bow)], vec![], vec![])
         .resolve(&stack)
@@ -725,13 +873,34 @@ fn blank_and_repeated_names_and_unknown_layers_are_refused() {
         matches!(error, Error::InvalidRing { shape: 0, .. }),
         "{error}"
     );
-    let taken = vec![
-        shape("M1", Some("net1"), rect(0, 0, 100, 100)),
-        shape("M1", None, rect(1000, 0, 1100, 100)),
-        shape("M2", None, rect(2000, 0, 2100, 100)),
+}
+
+#[test]
+fn derived_names_skip_supplied_names_in_canonical_order() {
+    let stack = stackup(0.0);
+    let mut shapes = vec![
+        shape("M1", None, rect(0, 0, 100, 100)),
+        shape("M1", None, rect(200, 0, 300, 100)),
+        shape("M2", Some("net2"), rect(0, 0, 100, 100)),
+        shape("M2", Some("net0"), rect(200, 0, 300, 100)),
     ];
-    let error = layout(taken, vec![], vec![]).resolve(&stack).unwrap_err();
-    assert_eq!(error, Error::DuplicateNet("net1".into()));
+    let nets = layout(shapes.clone(), vec![], vec![])
+        .resolve(&stack)
+        .unwrap();
+    assert_eq!(nets.nets().len(), 4);
+    assert_eq!(
+        nets.net("net1").unwrap().regions[0].region.outline,
+        shapes[0].outline
+    );
+    assert_eq!(
+        nets.net("net3").unwrap().regions[0].region.outline,
+        shapes[1].outline
+    );
+    shapes.reverse();
+    assert_eq!(
+        layout(shapes, vec![], vec![]).resolve(&stack).unwrap(),
+        nets
+    );
 }
 
 #[test]
@@ -746,7 +915,7 @@ fn a_net_no_cut_joins_is_kept_as_one_net() {
         vec![],
         vec![
             pin("p", "M1", 10, 10, 20, 20),
-            pin("q", "M2", 10, 10, 20, 20),
+            pin("q", "M1", 80, 10, 90, 20),
         ],
     )
     .resolve(&stack)
@@ -760,9 +929,18 @@ fn a_net_no_cut_joins_is_kept_as_one_net() {
             .collect::<Vec<_>>(),
         ["a", "a"]
     );
-    // The capacitance solve holds both at one potential; the resistance
-    // extraction refuses the unjoined layer.
+    // Both terminals are on M1. Terminal extraction can solve for them,
+    // while the mesh extraction checks connectivity of every layer entry.
     let sheets = nets.conductors(0, false).unwrap();
+    let network = resistance::extract_multilayer(
+        &layers(&sheets.layers),
+        &sheets.cuts,
+        nets.dbu_um(),
+        &resistance::MeshControl::default(),
+        &Solver::default(),
+    )
+    .unwrap();
+    assert_eq!(network.terminals, ["p", "q"]);
     let error = resistance::extract_multilayer_mesh(
         &layers(&sheets.layers),
         &sheets.cuts,

@@ -6,9 +6,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bias::Region;
-use crate::resistance::{validate_polygon, validate_region, Point, RegionError, Segment};
+use crate::capacitance::orient;
+use crate::resistance::{validate_region_with, Point, RegionError, Segment};
 
-use super::Error;
+use super::{on_segment, Error, Shape};
 
 /// An exact rational height, `num / den` with `den > 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,20 +65,6 @@ fn key(p: Point) -> Key {
     (p.x, p.y)
 }
 
-/// Twice the cross product `(b - a) x (p - a)`, exactly.
-fn side(a: Point, b: Point, p: Point) -> i128 {
-    i128::from(b.x - a.x) * i128::from(p.y - a.y) - i128::from(b.y - a.y) * i128::from(p.x - a.x)
-}
-
-/// Whether `p` lies on the segment `ab`, its endpoints included.
-fn on_segment(p: Point, a: Point, b: Point) -> bool {
-    side(a, b, p) == 0
-        && p.x >= a.x.min(b.x)
-        && p.x <= a.x.max(b.x)
-        && p.y >= a.y.min(b.y)
-        && p.y <= a.y.max(b.y)
-}
-
 /// The point where the properly crossing segments `e` and `f` meet, `None`
 /// unless it is a database point. Both are in range for the arithmetic:
 /// a numerator is below `2^122`.
@@ -100,15 +87,6 @@ fn twice_area(ring: &[Point]) -> i128 {
         .sum::<i128>()
         + i128::from(ring[ring.len() - 1].x) * i128::from(ring[0].y)
         - i128::from(ring[0].x) * i128::from(ring[ring.len() - 1].y)
-}
-
-/// One ring of an input shape, as [`merge`] is given it.
-pub(crate) struct Ring<'a> {
-    /// Index of the shape among those of the layer.
-    pub shape: usize,
-    /// Index of the hole in its shape, `None` for the outline.
-    pub hole: Option<usize>,
-    pub points: &'a [Point],
 }
 
 /// One piece of an edge, between two consecutive points where another
@@ -248,40 +226,33 @@ impl Slab {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidRing`] for a ring that is not simple or has a
-/// coordinate beyond the limit; [`Error::OffGridCrossing`] where edges of
-/// two shapes cross off the database grid; [`Error::PinchPoint`] where the
-/// boundary of the union passes a vertex twice, so it is not one outline
-/// with holes apart from each other; and [`Error::InvalidRegion`] for a
-/// merged region the engines would not take, which the steps rule out.
-pub(crate) fn merge(rings: &[Ring<'_>], layer: &str) -> Result<Merged, Error> {
-    let shapes = rings.iter().map(|ring| ring.shape + 1).max().unwrap_or(0);
-    let mut groups = Groups::with_count(shapes);
+/// [`Error::InvalidRing`] for an invalid outline or hole, including a
+/// hole outside the outline or touching another ring. [`Error::OffGridCrossing`]
+/// identifies two shapes whose edges cross off the database grid, and
+/// [`Error::PinchPoint`] a vertex the boundary of the union passes twice.
+pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, Error> {
+    let mut groups = Groups::with_count(shapes.len());
 
-    // Every ring simple, and drawn with the metal of its shape on the left
-    // of each of its edges: counter-clockwise outlines, clockwise holes.
+    // Validate each whole shape before orienting its edges with metal on
+    // the left: counter-clockwise outlines, clockwise holes.
     let mut edges: Vec<(Segment, usize)> = Vec::new();
-    for ring in rings {
-        let segments =
-            validate_polygon(ring.points, ring.hole).map_err(|source| Error::InvalidRing {
-                layer: layer.to_owned(),
-                shape: ring.shape,
-                hole: ring.hole,
-                source,
+    for (local, &(index, shape)) in shapes.iter().enumerate() {
+        let (outline, holes) =
+            validate_region_with(&shape.outline, &shape.holes, |hole, source| {
+                Error::InvalidRing {
+                    layer: layer.to_owned(),
+                    shape: index,
+                    hole,
+                    source,
+                }
             })?;
-        let mut vertices: Vec<Point> = segments.iter().map(|s| s.a).collect();
-        if (twice_area(&vertices) < 0) != ring.hole.is_some() {
-            vertices.reverse();
+        for (ring, segments) in std::iter::once(outline).chain(holes).enumerate() {
+            edges.extend(
+                orient(segments, ring > 0)
+                    .into_iter()
+                    .map(|edge| (edge, local)),
+            );
         }
-        edges.extend(vertices.iter().enumerate().map(|(i, &a)| {
-            (
-                Segment {
-                    a,
-                    b: vertices[(i + 1) % vertices.len()],
-                },
-                ring.shape,
-            )
-        }));
     }
 
     // Where each edge is cut: at every endpoint of another edge on it and
@@ -291,33 +262,31 @@ pub(crate) fn merge(rings: &[Ring<'_>], layer: &str) -> Result<Merged, Error> {
     for first in 0..edges.len() {
         for second in first + 1..edges.len() {
             let (e, f) = (edges[first].0, edges[second].0);
-            if e.a.x.min(e.b.x) > f.a.x.max(f.b.x)
-                || f.a.x.min(f.b.x) > e.a.x.max(e.b.x)
-                || e.a.y.min(e.b.y) > f.a.y.max(f.b.y)
-                || f.a.y.min(f.b.y) > e.a.y.max(e.b.y)
-            {
+            if !e.meets(f) {
                 continue;
             }
+            let mut at_endpoint = false;
             for p in [f.a, f.b] {
-                if on_segment(p, e.a, e.b) {
+                if on_segment(p, e) {
                     splits[first].push(p);
+                    at_endpoint = true;
                 }
             }
             for p in [e.a, e.b] {
-                if on_segment(p, f.a, f.b) {
+                if on_segment(p, f) {
                     splits[second].push(p);
+                    at_endpoint = true;
                 }
             }
-            if side(e.a, e.b, f.a) * side(e.a, e.b, f.b) < 0
-                && side(f.a, f.b, e.a) * side(f.a, f.b, e.b) < 0
-            {
+            // The remaining intersections lie strictly inside both edges.
+            if !at_endpoint {
                 match crossing(e, f) {
                     Some(p) => {
                         splits[first].push(p);
                         splits[second].push(p);
                     }
                     None => {
-                        let pair = (edges[first].1, edges[second].1);
+                        let pair = (shapes[edges[first].1].0, shapes[edges[second].1].0);
                         off_grid = Some(off_grid.map_or(pair, |best| best.min(pair)));
                     }
                 }
@@ -417,7 +386,7 @@ pub(crate) fn merge(rings: &[Ring<'_>], layer: &str) -> Result<Merged, Error> {
     // that of their heights anywhere strictly inside it. Crossing an atom
     // upwards enters or leaves the metal of one shape; the shapes covering
     // each band are the running count.
-    let mut counts = vec![0u32; shapes];
+    let mut counts = vec![0u32; shapes.len()];
     for (k, slab) in slabs.iter_mut().enumerate() {
         let (left, right) = (i128::from(xs[k]), i128::from(xs[k + 1]));
         let middle = left + right;
@@ -581,8 +550,8 @@ pub(crate) fn merge(rings: &[Ring<'_>], layer: &str) -> Result<Merged, Error> {
         }
     }
 
-    // One region per group of shapes, checked as the engines check it, in
-    // canonical order.
+    // One region per group of shapes, in canonical order. The caller
+    // validates these regions when it prepares their edges for landing tests.
     let mut regions: Vec<Region> = Vec::with_capacity(outlines.len());
     let mut shapes_of: Vec<Vec<usize>> = vec![Vec::new(); outlines.len()];
     let mut index_of: HashMap<usize, usize> = HashMap::new();
@@ -590,20 +559,14 @@ pub(crate) fn merge(rings: &[Ring<'_>], layer: &str) -> Result<Merged, Error> {
         let mut holes = holes.remove(&root).unwrap_or_default();
         holes.sort_by_key(|hole| canonical(hole));
         let holes: Vec<Vec<Point>> = holes.iter().map(|hole| turn(hole)).collect();
-        if let Err(source) = validate_region(&outline, &holes) {
-            return Err(Error::InvalidRegion {
-                layer: layer.to_owned(),
-                source,
-            });
-        }
         index_of.insert(root, regions.len());
         regions.push(Region {
             outline: turn(&outline),
             holes,
         });
     }
-    for shape in 0..shapes {
-        let root = groups.root(shape);
+    for (local, &(shape, _)) in shapes.iter().enumerate() {
+        let root = groups.root(local);
         if let Some(&index) = index_of.get(&root) {
             shapes_of[index].push(shape);
         }
@@ -649,11 +612,11 @@ fn straight(ring: Vec<Point>) -> Vec<Point> {
     let count = ring.len();
     (0..count)
         .filter(|&i| {
-            side(
-                ring[(i + count - 1) % count],
-                ring[i],
-                ring[(i + 1) % count],
-            ) != 0
+            let edge = Segment {
+                a: ring[(i + count - 1) % count],
+                b: ring[i],
+            };
+            edge.side(ring[(i + 1) % count]) != 0
         })
         .map(|i| ring[i])
         .collect()

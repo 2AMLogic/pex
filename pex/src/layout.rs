@@ -56,22 +56,27 @@
 //! touch. Layers that cross without a cut stay apart.
 //!
 //! The connected groups of one layer, joined through cuts across layers,
-//! are nets. A net takes the name its shapes carry. A group with no named
-//! shape is `net0`, `net1`, ... in the order of its first region, by
-//! layer name then outline, and a given name that would repeat another is
-//! an [`Error::DuplicateNet`]. Two names on one net are a short, an
-//! [`Error::Short`]. A net whose regions no chain of cuts joins is kept
-//! as one net, at one potential for the capacitance solve; resistance
-//! extraction refuses it with [`resistance::Error::UnjoinedLayer`].
+//! are nets. Two supplied names in one connected group give [`Error::Short`].
+//! Unnamed groups receive the first available names in the sequence `net0`,
+//! `net1`, ... in order of their first region (layer name, then outline).
+//! All supplied names are reserved before these names are assigned.
+//!
+//! Disconnected regions with the same supplied name share one potential
+//! in the capacitance solve. [`resistance::extract_multilayer_mesh`] checks
+//! that cuts join all entries and returns [`resistance::Error::UnjoinedLayer`]
+//! for a disconnected entry. [`resistance::extract_multilayer`] solves for
+//! the terminals and can succeed with an unjoined entry.
 //!
 //! # Pins and landings
 //!
-//! A pin's patch lies on exactly one region of its layer in positive
-//! area, an [`Error::PinOffMetal`] or an [`Error::AmbiguousPin`]
-//! otherwise, and its name is unique and not blank. A cut lands on
-//! exactly one region on each of its two layers, an
-//! [`Error::MissingLanding`] or an [`Error::AmbiguousLanding`]
-//! otherwise.
+//! A pin needs a unique, nonblank name. A patch of zero width or height
+//! gives [`Error::ZeroAreaPin`]. Its positive-area overlap must select
+//! exactly one region on the pin's layer. Zero matches give [`Error::PinOffMetal`]
+//! and multiple matches give [`Error::AmbiguousPin`].
+//!
+//! A cut lands on exactly one region on each of its two layers. Zero matches
+//! give [`Error::MissingLanding`] and multiple matches give [`Error::AmbiguousLanding`].
+//! Repeated cuts at the same centre on the same via layer resolve to one physical cut.
 //!
 //! # Etch bias
 //!
@@ -232,7 +237,7 @@ pub struct Layout {
     pub dbu_um: f64,
     /// The shapes, in any order.
     pub shapes: Vec<Shape>,
-    /// The via cuts, in any order.
+    /// The via cuts, in any order. Repeated entries describe one physical cut.
     pub cuts: Vec<Cut>,
     /// The pins, in any order.
     pub pins: Vec<Pin>,
@@ -333,10 +338,12 @@ pub enum Error {
     DuplicatePin(usize),
     /// A corner of the pin's patch is beyond the `2^40` limit.
     PinCoordinate { pin: usize, value: i64 },
+    /// The pin has zero width or height.
+    ZeroAreaPin { pin: usize },
     /// The centre of the cut is beyond the `2^40` limit.
     CutCoordinate { cut: usize, value: i64 },
-    /// A ring of the shape is not one [`resistance`] takes: not simple,
-    /// degenerate, or with a coordinate beyond the limit.
+    /// The outline or a hole is invalid, including a hole outside the
+    /// outline, touching another ring or enclosing another hole.
     InvalidRing {
         layer: String,
         shape: usize,
@@ -373,8 +380,6 @@ pub enum Error {
     PinOffMetal { pin: usize },
     /// The pin's patch lies on more than one region of its layer.
     AmbiguousPin { pin: usize },
-    /// A derived net name repeats a given one.
-    DuplicateNet(String),
     /// Two shapes of different given names connect.
     Short { first: String, second: String },
     /// The etch bias could not be applied to a sheet, as
@@ -408,6 +413,7 @@ impl fmt::Display for Error {
                 f,
                 "coordinate {value} of pin {pin} exceeds the +/-2^40 limit"
             ),
+            Self::ZeroAreaPin { pin } => write!(f, "pin {pin} has a zero-area patch"),
             Self::CutCoordinate { cut, value } => write!(
                 f,
                 "coordinate {value} of cut {cut} exceeds the +/-2^40 limit"
@@ -467,7 +473,6 @@ impl fmt::Display for Error {
             Self::AmbiguousPin { pin } => {
                 write!(f, "pin {pin} lies on more than one region of its layer")
             }
-            Self::DuplicateNet(name) => write!(f, "net name `{name}` is not unique"),
             Self::Short { first, second } => {
                 write!(f, "nets `{first}` and `{second}` are connected: a short")
             }
@@ -539,9 +544,7 @@ impl MergedRegion {
 
 /// Whether `p` lies on the segment `s`, its endpoints included.
 fn on_segment(p: Point, s: Segment) -> bool {
-    let cross = i128::from(s.b.x - s.a.x) * i128::from(p.y - s.a.y)
-        - i128::from(s.b.y - s.a.y) * i128::from(p.x - s.a.x);
-    cross == 0
+    s.side(p) == 0
         && p.x >= s.a.x.min(s.b.x)
         && p.x <= s.a.x.max(s.b.x)
         && p.y >= s.a.y.min(s.b.y)
@@ -580,10 +583,9 @@ impl Layout {
     ///
     /// # Errors
     ///
-    /// Every fault is an [`Error`], and nothing is returned for a layout
-    /// with one: a shape, pin or cut naming no layer, an invalid ring, a
-    /// crossing off the database grid, a pinch point, a corner contact, a
-    /// short, a pin off metal, a cut without a landing, a duplicate name.
+    /// Returns an [`Error`] for unknown layers, invalid outlines or holes,
+    /// off-grid crossings, pinch points, corner contacts, shorts, invalid
+    /// pins or via cuts, and missing or ambiguous landings.
     pub fn resolve<'a>(&self, stackup: &'a Stackup) -> Result<Nets<'a>, Error> {
         if !(self.dbu_um.is_finite() && self.dbu_um > 0.0) {
             return Err(Error::InvalidDatabaseUnit(self.dbu_um));
@@ -593,7 +595,7 @@ impl Layout {
             .iter()
             .map(|layer| (layer.name.as_str(), layer))
             .collect();
-        let mut by_layer: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut by_layer: BTreeMap<&str, Vec<(usize, &Shape)>> = BTreeMap::new();
         for (index, shape) in self.shapes.iter().enumerate() {
             let layer =
                 layers
@@ -605,7 +607,10 @@ impl Layout {
             if shape.net.as_ref().is_some_and(|net| net.trim().is_empty()) {
                 return Err(Error::BlankNet { shape: index });
             }
-            by_layer.entry(layer.name.as_str()).or_default().push(index);
+            by_layer
+                .entry(layer.name.as_str())
+                .or_default()
+                .push((index, shape));
         }
 
         // The regions of every layer, by layer name then outline, the
@@ -614,29 +619,7 @@ impl Layout {
         let mut region_of: Vec<Option<usize>> = vec![None; self.shapes.len()];
         let mut contacts: Vec<(usize, usize, Point)> = Vec::new();
         for (name, shapes) in &by_layer {
-            let rings: Vec<merge::Ring<'_>> = shapes
-                .iter()
-                .flat_map(|&index| {
-                    let shape = &self.shapes[index];
-                    let outline = merge::Ring {
-                        shape: index,
-                        hole: None,
-                        points: &shape.outline,
-                    };
-                    let holes =
-                        shape
-                            .holes
-                            .iter()
-                            .enumerate()
-                            .map(move |(h, points)| merge::Ring {
-                                shape: index,
-                                hole: Some(h),
-                                points,
-                            });
-                    std::iter::once(outline).chain(holes)
-                })
-                .collect();
-            let merged = merge::merge(&rings, name)?;
+            let merged = merge::merge(shapes, name)?;
             let first = regions.len();
             for (region, members) in merged.regions.iter().zip(&merged.shapes_of) {
                 for &shape in members {
@@ -657,7 +640,7 @@ impl Layout {
         }
 
         // Each pin on one region of its layer.
-        let mut pins_of: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+        let mut pins_of: Vec<Vec<NetPin>> = vec![Vec::new(); regions.len()];
         let mut names: HashSet<&str> = HashSet::new();
         for (index, pin) in self.pins.iter().enumerate() {
             if pin.name.trim().is_empty() {
@@ -680,10 +663,12 @@ impl Layout {
                     });
                 }
             }
-            let patch = Patch::Rect {
-                min: Point::new(pin.min.x.min(pin.max.x), pin.min.y.min(pin.max.y)),
-                max: Point::new(pin.min.x.max(pin.max.x), pin.min.y.max(pin.max.y)),
-            };
+            let min = Point::new(pin.min.x.min(pin.max.x), pin.min.y.min(pin.max.y));
+            let max = Point::new(pin.min.x.max(pin.max.x), pin.min.y.max(pin.max.y));
+            if min.x == max.x || min.y == max.y {
+                return Err(Error::ZeroAreaPin { pin: index });
+            }
+            let patch = Patch::Rect { min, max };
             let on: Vec<usize> = regions
                 .iter()
                 .enumerate()
@@ -692,7 +677,11 @@ impl Layout {
                 .collect();
             match on.as_slice() {
                 [] => return Err(Error::PinOffMetal { pin: index }),
-                [one] => pins_of[*one].push(index),
+                [one] => pins_of[*one].push(NetPin {
+                    name: pin.name.clone(),
+                    min,
+                    max,
+                }),
                 _ => return Err(Error::AmbiguousPin { pin: index }),
             }
         }
@@ -700,7 +689,11 @@ impl Layout {
         // Each cut on one region below and one above, joining them.
         let mut groups = Groups::with_count(regions.len());
         let mut cuts: Vec<(usize, usize, usize)> = Vec::new();
+        let mut seen_cuts = HashSet::new();
         for (index, cut) in self.cuts.iter().enumerate() {
+            if !seen_cuts.insert((cut.via, cut.centre.x, cut.centre.y)) {
+                continue;
+            }
             let via = stackup
                 .vias
                 .get(cut.via)
@@ -751,50 +744,39 @@ impl Layout {
 
         // The name of each group of regions: the one its shapes carry,
         // or a derived one, in the order of the first region of a group.
-        let mut given: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-        let named: Vec<(usize, String)> = self
-            .shapes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, shape)| shape.net.clone().map(|name| (index, name)))
-            .collect();
-        for (shape, name) in named {
-            let region = region_of[shape].expect("every shape lies on a region");
-            given.entry(groups.root(region)).or_default().insert(name);
+        let mut given: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        for (index, shape) in self.shapes.iter().enumerate() {
+            if let Some(name) = shape.net.as_deref() {
+                let region = region_of[index].expect("every shape lies on a region");
+                given.entry(groups.root(region)).or_default().insert(name);
+            }
         }
         for names in given.values() {
-            if names.len() > 1 {
-                let mut names = names.iter().cloned();
+            let mut names = names.iter();
+            if let (Some(&first), Some(&second)) = (names.next(), names.next()) {
                 return Err(Error::Short {
-                    first: names.next().unwrap_or_default(),
-                    second: names.next().unwrap_or_default(),
+                    first: first.to_owned(),
+                    second: second.to_owned(),
                 });
             }
         }
-        let mut taken: HashSet<String> = given.values().flatten().cloned().collect();
+        let reserved: HashSet<&str> = given.values().flatten().copied().collect();
         let mut name_of: HashMap<usize, String> = HashMap::new();
-        let mut derived = 0;
+        let mut derived = 0_usize;
         for region in 0..regions.len() {
             let root = groups.root(region);
             if name_of.contains_key(&root) {
                 continue;
             }
             let name = match given.get(&root).and_then(|names| names.iter().next()) {
-                Some(name) => name.clone(),
-                None => {
-                    let name = loop {
-                        let candidate = format!("net{derived}");
-                        derived += 1;
-                        if taken.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                        // A derived name is free unless a given one took it.
-                        if given.values().flatten().any(|n| n == &candidate) {
-                            return Err(Error::DuplicateNet(candidate));
-                        }
-                    };
-                    name
-                }
+                Some(&name) => name.to_owned(),
+                None => loop {
+                    let candidate = format!("net{derived}");
+                    derived += 1;
+                    if !reserved.contains(candidate.as_str()) {
+                        break candidate;
+                    }
+                },
             };
             name_of.insert(root, name);
         }
@@ -816,7 +798,7 @@ impl Layout {
 
         let mut nets: BTreeMap<String, Net> = BTreeMap::new();
         let mut position: Vec<usize> = vec![0; regions.len()];
-        for (region, merged) in regions.iter().enumerate() {
+        for (region, (merged, mut pins)) in regions.iter().zip(pins_of).enumerate() {
             let name = name_of[&groups.root(region)].clone();
             let net = nets.entry(name.clone()).or_insert_with(|| Net {
                 name,
@@ -824,17 +806,6 @@ impl Layout {
                 cuts: Vec::new(),
             });
             position[region] = net.regions.len();
-            let mut pins: Vec<NetPin> = pins_of[region]
-                .iter()
-                .map(|&p| {
-                    let pin = &self.pins[p];
-                    NetPin {
-                        name: pin.name.clone(),
-                        min: Point::new(pin.min.x.min(pin.max.x), pin.min.y.min(pin.max.y)),
-                        max: Point::new(pin.min.x.max(pin.max.x), pin.min.y.max(pin.max.y)),
-                    }
-                })
-                .collect();
             pins.sort_by(|a, b| a.name.cmp(&b.name));
             net.regions.push(NetRegion {
                 layer: merged.layer.clone(),
