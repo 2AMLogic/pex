@@ -2,7 +2,9 @@
 //! resistance mesh of each net, and [`extract_multilayer`] the stitched
 //! meshes of nets that cross layers through vias, with the panel charges of
 //! one capacitance solve of the same shapes, into one [`Network`] that a
-//! caller reduces with [`Network::reduce`].
+//! caller reduces with [`Network::reduce`]. [`extract_windowed`] and its
+//! forms build the network from a windowed solve, which takes a mesh
+//! above the dense limit: see [Windows](#windows).
 //!
 //! # Input
 //!
@@ -11,7 +13,9 @@
 //! of the [`PanelMesh`]. The [`Maxwell`] result is a solve of that mesh, in
 //! any dielectric: what is used is the charge of every panel, which
 //! [`capacitance::solve`](crate::capacitance::solve) and
-//! [`solve_stratified`](crate::capacitance::solve_stratified) return. A
+//! [`solve_stratified`](crate::capacitance::solve_stratified) return; or,
+//! through [Windows](#windows), a windowed solve gives those charges
+//! window by window. A
 //! conductor of the solve that no net names is held quiet: with it at zero
 //! volts, a net charges its self-capacitance, the diagonal entry of the
 //! matrix.
@@ -206,13 +210,85 @@
 //! delay of 15.083 ps, the same in the reduced network within 1e-6 and
 //! 1e-4.
 //!
+//! # Windows
+//!
+//! A mesh above the dense limit of 8192 panels has no [`Maxwell`].
+//! [`extract_windowed`] builds the network of the same [`Net`]s from a
+//! windowed solve of the mesh, as
+//! [`solve_windowed`](crate::capacitance::solve_windowed) makes it: the
+//! [`Medium`], the halo and section side of a [`WindowControl`] and the
+//! [`SolveControl`] take the place of `maxwell`.
+//! [`extract_windowed_stratified`] is its form in dielectric slabs,
+//! [`extract_windowed_multilayer`] and
+//! [`extract_windowed_multilayer_stratified`] those of nets across layers.
+//! The result, a [`WindowedExtraction`], holds the [`Extraction`] and the
+//! [`Windowed`] solve: its matrix over every conductor of the mesh, and
+//! the pairs whose coupling the halo dropped, by conductor through
+//! [`Windowed::dropped_pairs`]. Nothing of the dense path changes: with a
+//! [`Maxwell`] the network is built as [above](#network).
+//!
+//! A window solve holds one section of one conductor at one volt, every
+//! other panel of the window at zero, and gives the charge of each panel
+//! of the window. As each window is solved, the charge `q` on a panel of
+//! a net is filed at once under the node `k` that holds the panel, and
+//! then dropped: `q` to the ground share of `k` whatever net's section
+//! was excited, and `−q` to the share of `k` against net `j` when the
+//! section was net `j`'s. The node of every panel of a net is found before
+//! the first window is solved. A panel of a conductor no net names files
+//! nothing, as a window that excites such a conductor. No charge is kept
+//! per panel and no table over conductors and panels is formed: what is
+//! kept is one share a node and one vector a pair of nets that a window
+//! held together. The windows come in the order of the solve, which does
+//! not depend on the order of the shapes, so the same shapes drawn in any
+//! order give the same network bit for bit.
+//!
+//! The rows of two nets come from different windows and give two
+//! estimates of one coupling, whose mean the windowed matrix `W` holds.
+//! The shares the nodes of net `i` file against net `j` sum to one
+//! estimate, those of `j` against `i` to the other. Each vector is scaled,
+//! in proportion, to the mean coupling `K_ij = −W[i][j]`,
+//!
+//! ```text
+//!   c'_kj = c_kj · K_ij / Σ_k c_kj                                       (3)
+//! ```
+//!
+//! and the ground share of `k` gives up what its shares against the other
+//! nets gained, so that the node keeps charging `g_k + Σ_j c'_kj`, the
+//! charge of its panels with their own net at one volt. With `c'` for
+//! `c`, (2) forms the branches. Summed over the nodes of each net, the
+//! capacitances are then the windowed matrix on the nets, the conductors
+//! no net names held quiet as in the dense path; a pair the halo dropped
+//! has no shares and no branch.
+//!
+//! With an infinite halo every window is the whole mesh, and the sections
+//! of a conductor add up to its excitation, so the two estimates agree
+//! and the network is that of the dense path, within the roundoff of
+//! another order of the panels. `cargo test --test rc_windowed -- \
+//! --nocapture` holds every element to 1e-9 of the dense one: nine thin
+//! lines of 10 µm over a ground plane and in the open, each whole and in
+//! sections of 2.5 and 1 µm; a two-layer net beside a victim, in one
+//! dielectric and in slabs; and four lines in dielectric slabs in sections
+//! of 2 µm. The largest relative difference measured is 8.1e-15. The same
+//! shapes in another order give the same network bit for bit, and the nets
+//! in another order the same elements by node name, within 1.31e-16. With
+//! a finite halo the capacitances summed over the nodes of each net are
+//! the windowed matrix of the result within 1e-9 of its largest diagonal
+//! entry: at halos of 1.5 and 0.5 µm, where the asymmetry of the estimates
+//! is 2.2e-3 and 2.9e-3, measured 3.9e-16. A bus of 260 lines of 8320
+//! panels, three neighbouring lines as nets, gives a network of 30 nodes at
+//! a halo of 2.5 µm.
+//!
 //! # Errors
 //!
 //! Nothing is built on a fault: a `dbu_um` that is not finite and
 //! positive; a [`Maxwell`] that is not a solve of the [`PanelMesh`]; a net
 //! that names no conductor of the mesh, or the conductor of another net; a
 //! panel off the sheet of its net; a layer the stackup does not hold or a
-//! panel on two layers, in [`extract_multilayer`]; a negative node sum; and a
+//! panel on two layers, in [`extract_multilayer`]; a negative node sum; a
+//! windowed solve that fails, a matrix that breaks an invariant included,
+//! as an [`Error::Window`]; a coupling the windowed matrix has and the
+//! nodes of one of its two nets do not carry, an
+//! [`Error::InconsistentCoupling`]; and a
 //! network that
 //! [`Network::new`] refuses, a terminal name that repeats across the nets
 //! or a cell name.
@@ -305,11 +381,48 @@
 //! // Every cell is far quicker than 1 fs: only the terminals remain.
 //! let reduction = extraction.network.reduce(1e-15).unwrap();
 //! assert_eq!(reduction.network.nodes().len(), 2);
+//!
+//! // The same network from a windowed solve in sections of 5 µm. The mesh
+//! // is small, so an infinite halo takes it whole and nothing is dropped.
+//! use pex::capacitance::WindowControl;
+//! use pex::rc::extract_windowed;
+//! let windowed = extract_windowed(
+//!     &[Net {
+//!         conductor: "w",
+//!         sheet: &sheet,
+//!     }],
+//!     &panels,
+//!     &medium,
+//!     &WindowControl {
+//!         halo_um: f64::INFINITY,
+//!         section_um: 5.0,
+//!     },
+//!     &SolveControl::default(),
+//!     0.001,
+//! )
+//! .unwrap();
+//! assert!(windowed.solve.complete);
+//! assert_eq!(windowed.extraction.nets[0].cells, [0, 1, 2, 3]);
+//! // The net's capacitances to ground sum to the windowed matrix, here of
+//! // one conductor.
+//! let ground: f64 = windowed
+//!     .extraction
+//!     .network
+//!     .elements()
+//!     .iter()
+//!     .filter(|e| e.b.is_none())
+//!     .map(|e| e.kind.value())
+//!     .sum();
+//! assert!((ground - windowed.solve.matrix[0][0]).abs() < 1e-12 * ground);
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::capacitance::{Maxwell, Panel, PanelMesh};
+use crate::capacitance::windowed::{solve_retaining, Dielectric};
+use crate::capacitance::{
+    Maxwell, Medium, Panel, PanelMesh, SolveControl, StratifiedMedium, WindowControl, WindowError,
+    Windowed,
+};
 use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
 use crate::stackup::Stackup;
@@ -367,6 +480,20 @@ pub struct Extraction {
     pub nets: Vec<NetNodes>,
 }
 
+/// Result of [`extract_windowed`], [`extract_windowed_stratified`],
+/// [`extract_windowed_multilayer`] and
+/// [`extract_windowed_multilayer_stratified`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowedExtraction {
+    /// The network of every net and the nodes of each net, as
+    /// [`extract`] gives them.
+    pub extraction: Extraction,
+    /// The windowed solve the network was built from: its matrix over
+    /// every conductor of the mesh, the pairs whose coupling was dropped
+    /// and the asymmetry of the estimates.
+    pub solve: Windowed,
+}
+
 /// Why no [`Network`] was built.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -392,13 +519,29 @@ pub enum Error {
     /// its net, and its centroid in a sheet of more than one of them.
     AmbiguousLayer { panel: usize },
     /// The panels at `node` sum to `value` farads to ground (`None`) or
-    /// to conductor `other`, below zero by more than `tolerance` farads.
-    /// Refine the panels or grade them towards the edges.
+    /// to conductor `other`, below zero by more than `tolerance` farads;
+    /// from a windowed solve, after the shares were scaled, see
+    /// [Windows](#windows). Refine the panels or grade them towards the
+    /// edges.
     NegativeShare {
         node: String,
         other: Option<String>,
         value: f64,
         tolerance: f64,
+    },
+    /// The windowed solve failed: an invalid control, a window above the
+    /// dense limit or that does not solve, or a matrix that breaks an
+    /// invariant.
+    Window(WindowError),
+    /// The nodes of net `net` share `value` farads with the conductor
+    /// `other` of another net, which is not positive, while the windowed
+    /// matrix couples the two by `coupling` farads: its two estimates of
+    /// the coupling disagree. Widen the halo or refine the panels.
+    InconsistentCoupling {
+        net: usize,
+        other: String,
+        value: f64,
+        coupling: f64,
     },
     /// [`Network::new`] refused the nodes or the elements: a terminal name
     /// that repeats across the nets or a cell name, or a value that is not
@@ -452,6 +595,18 @@ impl std::fmt::Display for Error {
                      Refine or grade the panels"
                 )
             }
+            Self::Window(error) => write!(f, "the windowed solve failed: {error}"),
+            Self::InconsistentCoupling {
+                net,
+                other,
+                value,
+                coupling,
+            } => write!(
+                f,
+                "the nodes of net {net} share {value:e} F with conductor {other:?}, which is \
+                 not positive, while the windowed matrix couples the two by {coupling:e} F. \
+                 Widen the halo or refine the panels"
+            ),
             Self::Network(error) => write!(f, "invalid network: {error}"),
         }
     }
@@ -473,29 +628,8 @@ pub fn extract(
     maxwell: &Maxwell,
     dbu_um: f64,
 ) -> Result<Extraction, Error> {
-    let locators: Vec<_> = nets.iter().map(|net| net.sheet.locator()).collect();
-    let parts = nets
-        .iter()
-        .map(|net| Part {
-            conductor: net.conductor,
-            cells: (0..net.sheet.unknowns())
-                .map(|k| format!("{}:{k}", net.conductor))
-                .collect(),
-            terminals: &net.sheet.terminals,
-            links: net.sheet.links().collect(),
-        })
-        .collect();
-    join(
-        parts,
-        panels,
-        maxwell,
-        dbu_um,
-        |n, p, _, x, y| match locators[n].locate(x, y) {
-            Some(Location::Unknown(k)) => Ok(k),
-            Some(Location::Terminal(t)) => Ok(nets[n].sheet.unknowns() + t),
-            None => Err(Error::PanelOffSheet { panel: p }),
-        },
-    )
+    let (parts, locate) = sheets(nets);
+    join(parts, panels, maxwell, dbu_um, locate.as_ref())
 }
 
 /// [`extract`] for nets that cross layers: see [Nets across
@@ -513,8 +647,170 @@ pub fn extract_multilayer(
     stackup: &Stackup,
     dbu_um: f64,
 ) -> Result<Extraction, Error> {
+    let (parts, locate) = stitched(nets, stackup)?;
+    join(parts, panels, maxwell, dbu_um, locate.as_ref())
+}
+
+/// [`extract`] from a windowed solve of `panels` in the homogeneous
+/// `medium`, with the halo and the section side of `window`: see
+/// [Windows](#windows).
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_windowed(
+    nets: &[Net<'_>],
+    panels: &PanelMesh,
+    medium: &Medium,
+    window: &WindowControl,
+    control: &SolveControl,
+    dbu_um: f64,
+) -> Result<WindowedExtraction, Error> {
+    let (parts, locate) = sheets(nets);
+    join_windowed(
+        parts,
+        panels,
+        &Dielectric::Homogeneous(medium),
+        window,
+        control,
+        dbu_um,
+        locate.as_ref(),
+    )
+}
+
+/// [`extract_windowed`] in dielectric slabs, as
+/// [`solve_windowed_stratified`](crate::capacitance::solve_windowed_stratified)
+/// takes them.
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_windowed_stratified(
+    nets: &[Net<'_>],
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    window: &WindowControl,
+    control: &SolveControl,
+    dbu_um: f64,
+) -> Result<WindowedExtraction, Error> {
+    let (parts, locate) = sheets(nets);
+    join_windowed(
+        parts,
+        panels,
+        &Dielectric::Stratified(medium),
+        window,
+        control,
+        dbu_um,
+        locate.as_ref(),
+    )
+}
+
+/// [`extract_windowed`] for nets that cross layers, as [`extract_multilayer`]
+/// takes them; `stackup` is the one `panels` were cut against.
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_windowed_multilayer(
+    nets: &[MultilayerNet<'_>],
+    panels: &PanelMesh,
+    medium: &Medium,
+    window: &WindowControl,
+    control: &SolveControl,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<WindowedExtraction, Error> {
+    let (parts, locate) = stitched(nets, stackup)?;
+    join_windowed(
+        parts,
+        panels,
+        &Dielectric::Homogeneous(medium),
+        window,
+        control,
+        dbu_um,
+        locate.as_ref(),
+    )
+}
+
+/// [`extract_windowed_stratified`] for nets that cross layers, as
+/// [`extract_multilayer`] takes them; `stackup` is the one `panels` were
+/// cut against.
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_windowed_multilayer_stratified(
+    nets: &[MultilayerNet<'_>],
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    window: &WindowControl,
+    control: &SolveControl,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<WindowedExtraction, Error> {
+    let (parts, locate) = stitched(nets, stackup)?;
+    join_windowed(
+        parts,
+        panels,
+        &Dielectric::Stratified(medium),
+        window,
+        control,
+        dbu_um,
+        locate.as_ref(),
+    )
+}
+
+/// The resistive part of one net. Its nodes are numbered from zero: the
+/// unknowns `cells`, by name, then the `terminals`.
+struct Part<'a> {
+    conductor: &'a str,
+    cells: Vec<String>,
+    terminals: &'a [String],
+    links: Vec<(usize, usize, f64)>,
+}
+
+/// The node of net `n` that holds panel `p`, whose centroid is at `(x, y)`
+/// in coordinate units.
+type Locate<'a> = dyn Fn(usize, usize, &Panel, f64, f64) -> Result<usize, Error> + 'a;
+
+/// The resistive parts of the single-layer `nets`, and where a panel of a
+/// net lies in the sheet of the net.
+fn sheets<'a>(nets: &[Net<'a>]) -> (Vec<Part<'a>>, Box<Locate<'a>>) {
+    let locators: Vec<_> = nets.iter().map(|net| net.sheet.locator()).collect();
+    let unknowns: Vec<usize> = nets.iter().map(|net| net.sheet.unknowns()).collect();
+    let parts = nets
+        .iter()
+        .map(|net| Part {
+            conductor: net.conductor,
+            cells: (0..net.sheet.unknowns())
+                .map(|k| format!("{}:{k}", net.conductor))
+                .collect(),
+            terminals: &net.sheet.terminals,
+            links: net.sheet.links().collect(),
+        })
+        .collect();
+    let locate = move |n: usize, p: usize, _: &Panel, x: f64, y: f64| match locators[n].locate(x, y)
+    {
+        Some(Location::Unknown(k)) => Ok(k),
+        Some(Location::Terminal(t)) => Ok(unknowns[n] + t),
+        None => Err(Error::PanelOffSheet { panel: p }),
+    };
+    (parts, Box::new(locate))
+}
+
+/// The resistive parts of the `nets` across layers, and where a panel of a
+/// net lies, in the sheets of its own layer alone, as
+/// [Nets across layers](#nets-across-layers) describes.
+fn stitched<'a>(
+    nets: &[MultilayerNet<'a>],
+    stackup: &Stackup,
+) -> Result<(Vec<Part<'a>>, Box<Locate<'a>>), Error> {
     // The layer entries of each net, each with its height range in metres.
-    let mut entries: Vec<Vec<(LayerLocator<'_>, [f64; 2])>> = Vec::with_capacity(nets.len());
+    let mut entries: Vec<Vec<(LayerLocator<'a>, [f64; 2])>> = Vec::with_capacity(nets.len());
     for (n, net) in nets.iter().enumerate() {
         let mut layers = Vec::new();
         for locator in net.extraction.locators() {
@@ -550,7 +846,7 @@ pub fn extract_multilayer(
             links: net.extraction.links().to_vec(),
         })
         .collect();
-    join(parts, panels, maxwell, dbu_um, |n, p, panel, x, y| {
+    let locate = move |n: usize, p: usize, panel: &Panel, x: f64, y: f64| -> Result<usize, Error> {
         let z = panel.centroid[2];
         let mut found: Option<(&str, usize)> = None;
         for (entry, [low, high]) in &entries[n] {
@@ -571,51 +867,18 @@ pub fn extract_multilayer(
         found
             .map(|(_, node)| node)
             .ok_or(Error::PanelOffSheet { panel: p })
-    })
+    };
+    Ok((parts, Box::new(locate)))
 }
 
-/// The resistive part of one net. Its nodes are numbered from zero: the
-/// unknowns `cells`, by name, then the `terminals`.
-struct Part<'a> {
-    conductor: &'a str,
-    cells: Vec<String>,
-    terminals: &'a [String],
-    links: Vec<(usize, usize, f64)>,
-}
-
-/// Joins the resistive `nets` with the panel charges. `locate` gives the
-/// node of net `n` that holds panel `p`, whose centroid is at `(x, y)` in
-/// coordinate units.
-fn join(
-    nets: Vec<Part<'_>>,
+/// Nets and conductors of the panel mesh are numbered independently:
+/// `net_of_conductor` maps a conductor to its net, `conductor_of` a net to
+/// its conductor, and every other index below is that of a net.
+fn conductors(
+    nets: &[Part<'_>],
     panels: &PanelMesh,
-    maxwell: &Maxwell,
-    dbu_um: f64,
-    locate: impl Fn(usize, usize, &Panel, f64, f64) -> Result<usize, Error>,
-) -> Result<Extraction, Error> {
-    if !(dbu_um.is_finite() && dbu_um > 0.0) {
-        return Err(Error::InvalidDatabaseUnit(dbu_um));
-    }
-    let conductors = panels.conductors.len();
-    let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
-    if maxwell.conductors != panels.conductors
-        || maxwell.matrix.len() != conductors
-        || maxwell
-            .matrix
-            .iter()
-            .any(|row| row.len() != conductors || !finite(row))
-        || maxwell.charges.len() != conductors
-        || maxwell
-            .charges
-            .iter()
-            .any(|column| column.len() != panels.panels.len() || !finite(column))
-    {
-        return Err(Error::SolveMismatch);
-    }
-    // Nets and conductors of the panel mesh are numbered independently:
-    // `net_of_conductor` maps a conductor to its net, `conductor_of` a net
-    // to its conductor, and every other index below is that of a net.
-    let mut net_of_conductor = vec![None; conductors];
+) -> Result<(Vec<Option<usize>>, Vec<usize>), Error> {
+    let mut net_of_conductor = vec![None; panels.conductors.len()];
     let mut conductor_of = Vec::with_capacity(nets.len());
     for (n, net) in nets.iter().enumerate() {
         let Some(c) = panels.conductors.iter().position(|id| id == net.conductor) else {
@@ -630,58 +893,283 @@ fn join(
         net_of_conductor[c] = Some(n);
         conductor_of.push(c);
     }
+    Ok((net_of_conductor, conductor_of))
+}
+
+/// The nodes of the nets in the network, net after net: the unknowns of a
+/// net, then its terminals. Node `offsets[n]` is the first of net `n`.
+struct Layout {
+    cells: Vec<usize>,
+    terminals: Vec<usize>,
+    offsets: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+impl Layout {
+    fn new(nets: &[Part<'_>]) -> Self {
+        let cells: Vec<usize> = nets.iter().map(|net| net.cells.len()).collect();
+        let terminals: Vec<usize> = nets.iter().map(|net| net.terminals.len()).collect();
+        let mut offsets = vec![0];
+        for n in 0..nets.len() {
+            offsets.push(offsets[n] + cells[n] + terminals[n]);
+        }
+        let mut nodes = Vec::with_capacity(*offsets.last().unwrap());
+        for net in nets {
+            nodes.extend(net.cells.iter().map(Node::new));
+            nodes.extend(net.terminals.iter().map(Node::kept));
+        }
+        Self {
+            cells,
+            terminals,
+            offsets,
+            nodes,
+        }
+    }
+}
+
+/// The capacitance shares of every node, each summed over the panels the
+/// node holds: `ground[k]` to ground, and `coupling[(i, j)][k]` the share
+/// of node `k` of net `i` to net `j`.
+struct Shares {
+    ground: Vec<f64>,
+    coupling: BTreeMap<(usize, usize), Vec<f64>>,
+}
+
+impl Shares {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            ground: vec![0.0; layout.nodes.len()],
+            coupling: BTreeMap::new(),
+        }
+    }
+
+    /// The shares of the nodes of net `i` against net `j`, made where none
+    /// was filed yet.
+    fn against(&mut self, layout: &Layout, i: usize, j: usize) -> &mut Vec<f64> {
+        self.coupling
+            .entry((i, j))
+            .or_insert_with(|| vec![0.0; layout.cells[i] + layout.terminals[i]])
+    }
+}
+
+/// Joins the resistive `nets` with the panel charges of `maxwell`: the
+/// [network](#network) of the dense solve.
+fn join(
+    nets: Vec<Part<'_>>,
+    panels: &PanelMesh,
+    maxwell: &Maxwell,
+    dbu_um: f64,
+    locate: &Locate<'_>,
+) -> Result<Extraction, Error> {
+    if !(dbu_um.is_finite() && dbu_um > 0.0) {
+        return Err(Error::InvalidDatabaseUnit(dbu_um));
+    }
+    let count = panels.conductors.len();
+    let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
+    if maxwell.conductors != panels.conductors
+        || maxwell.matrix.len() != count
+        || maxwell
+            .matrix
+            .iter()
+            .any(|row| row.len() != count || !finite(row))
+        || maxwell.charges.len() != count
+        || maxwell
+            .charges
+            .iter()
+            .any(|column| column.len() != panels.panels.len() || !finite(column))
+    {
+        return Err(Error::SolveMismatch);
+    }
+    let (net_of_conductor, conductor_of) = conductors(&nets, panels)?;
     let floor = SHARE_FLOOR
         * conductor_of
             .iter()
             .map(|&c| maxwell.matrix[c][c])
             .fold(0.0, f64::max);
-
-    // Node `offsets[n]` is the first cell of net `n`; its terminals follow.
-    let cells: Vec<usize> = nets.iter().map(|net| net.cells.len()).collect();
-    let terminals: Vec<usize> = nets.iter().map(|net| net.terminals.len()).collect();
-    let mut offsets = vec![0];
-    for n in 0..nets.len() {
-        offsets.push(offsets[n] + cells[n] + terminals[n]);
-    }
-    let mut nodes = Vec::with_capacity(*offsets.last().unwrap());
-    for net in &nets {
-        nodes.extend(net.cells.iter().map(Node::new));
-        nodes.extend(net.terminals.iter().map(Node::kept));
-    }
+    let layout = Layout::new(&nets);
 
     // Every panel in turn: the node that holds it, then its shares.
     let metres = dbu_um * MICROMETRE;
-    let mut ground = vec![0.0; nodes.len()];
-    // `coupling[(i, j)][k]`: the capacitance of node `k` of net `i` to net
-    // `j`, summed over the panels at the node.
-    let mut coupling: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+    let mut shares = Shares::new(&layout);
     for (p, panel) in panels.panels.iter().enumerate() {
         let i = net_of_conductor[panel.conductor];
         let Some(i) = i else {
             continue;
         };
         let [x, y, _] = panel.centroid;
-        let k = offsets[i] + locate(i, p, panel, x / metres, y / metres)?;
+        let k = layout.offsets[i] + locate(i, p, panel, x / metres, y / metres)?;
         let mut own = 0.0;
         for &c in &conductor_of {
             own += maxwell.charges[c][p];
         }
-        ground[k] += rounded(own, floor);
+        shares.ground[k] += rounded(own, floor);
         for (j, &c) in conductor_of.iter().enumerate() {
             if c != panel.conductor {
-                let to = coupling
-                    .entry((i, j))
-                    .or_insert_with(|| vec![0.0; cells[i] + terminals[i]]);
-                to[k - offsets[i]] += rounded(-maxwell.charges[c][p], floor);
+                let to = shares.against(&layout, i, j);
+                to[k - layout.offsets[i]] += rounded(-maxwell.charges[c][p], floor);
             }
         }
     }
 
+    finish(layout, &nets, shares, floor)
+}
+
+/// Joins the resistive `nets` with a windowed solve of `panels` in
+/// `dielectric`: [Windows](#windows).
+fn join_windowed(
+    nets: Vec<Part<'_>>,
+    panels: &PanelMesh,
+    dielectric: &Dielectric<'_>,
+    window: &WindowControl,
+    control: &SolveControl,
+    dbu_um: f64,
+    locate: &Locate<'_>,
+) -> Result<WindowedExtraction, Error> {
+    if !(dbu_um.is_finite() && dbu_um > 0.0) {
+        return Err(Error::InvalidDatabaseUnit(dbu_um));
+    }
+    let (net_of_conductor, _) = conductors(&nets, panels)?;
+    let layout = Layout::new(&nets);
+
+    // The node of every panel of a net is found before any window is
+    // solved: the net, and the node among those of the net.
+    let metres = dbu_um * MICROMETRE;
+    let mut node_of = vec![None; panels.panels.len()];
+    for (p, panel) in panels.panels.iter().enumerate() {
+        let Some(i) = net_of_conductor[panel.conductor] else {
+            continue;
+        };
+        let [x, y, _] = panel.centroid;
+        node_of[p] = Some((i, locate(i, p, panel, x / metres, y / metres)?));
+    }
+
+    // The charge of every panel of every window is filed at once, then
+    // dropped. The windows come in the canonical order of the solve, so
+    // the shares do not depend on the order of the shapes.
+    let mut shares = Shares::new(&layout);
+    let solve = solve_retaining(panels, dielectric, window, control, |excited, p, charge| {
+        let (Some(j), Some((i, k))) = (net_of_conductor[excited], node_of[p]) else {
+            return;
+        };
+        shares.ground[layout.offsets[i] + k] += charge;
+        if i != j {
+            shares.against(&layout, i, j)[k] -= charge;
+        }
+    })
+    .map_err(Error::Window)?;
+
+    // The matrix follows the conductors in byte order: `sorted[n]` is the
+    // row of net `n`.
+    let nets_by_id: HashMap<&str, usize> = nets
+        .iter()
+        .enumerate()
+        .map(|(n, net)| (net.conductor, n))
+        .collect();
+    let mut sorted = vec![0; nets.len()];
+    for (place, id) in solve.conductors.iter().enumerate() {
+        if let Some(&n) = nets_by_id.get(id.as_str()) {
+            sorted[n] = place;
+        }
+    }
+    let floor = SHARE_FLOOR
+        * sorted
+            .iter()
+            .map(|&s| solve.matrix[s][s])
+            .fold(0.0, f64::max);
+    combine(&nets, &layout, &mut shares, &solve, &sorted, floor)?;
+
+    let extraction = finish(layout, &nets, shares, floor)?;
+    Ok(WindowedExtraction { extraction, solve })
+}
+
+/// Scales the shares the nodes of each pair of nets file against the other
+/// to the coupling of the windowed matrix, (3), and moves what the scaling
+/// took from the ground share of the same nodes.
+fn combine(
+    nets: &[Part<'_>],
+    layout: &Layout,
+    shares: &mut Shares,
+    solve: &Windowed,
+    sorted: &[usize],
+    floor: f64,
+) -> Result<(), Error> {
+    let pairs: Vec<(usize, usize)> = shares
+        .coupling
+        .keys()
+        .copied()
+        .filter(|&(i, j)| i < j)
+        .collect();
+    for (i, j) in pairs {
+        let total = |i: usize, j: usize| {
+            shares
+                .coupling
+                .get(&(i, j))
+                .map(|to| to.iter().sum::<f64>())
+        };
+        let (Some(from_i), Some(from_j)) = (total(i, j), total(j, i)) else {
+            continue;
+        };
+        let coupling = -solve.matrix[sorted[i]][sorted[j]];
+        if from_i <= 0.0 || from_j <= 0.0 {
+            // No node of one net carries the coupling. With none to carry
+            // the pair is roundoff; with some, the estimates disagree.
+            if coupling > floor {
+                let (net, other, value) = if from_i <= 0.0 {
+                    (i, j, from_i)
+                } else {
+                    (j, i, from_j)
+                };
+                return Err(Error::InconsistentCoupling {
+                    net,
+                    other: nets[other].conductor.to_owned(),
+                    value,
+                    coupling,
+                });
+            }
+            continue;
+        }
+        if coupling <= 0.0 {
+            continue;
+        }
+        scale(layout, shares, i, j, coupling / from_i);
+        scale(layout, shares, j, i, coupling / from_j);
+    }
+    Ok(())
+}
+
+/// Multiplies the shares of the nodes of net `i` against net `j` by
+/// `factor`, and adds to the ground share of each what its share lost.
+fn scale(layout: &Layout, shares: &mut Shares, i: usize, j: usize, factor: f64) {
+    let Some(to) = shares.coupling.get_mut(&(i, j)) else {
+        return;
+    };
+    for (k, share) in to.iter_mut().enumerate() {
+        let scaled = *share * factor;
+        shares.ground[layout.offsets[i] + k] += *share - scaled;
+        *share = scaled;
+    }
+}
+
+/// Checks the shares of every node and joins them with the resistive nets
+/// into the network.
+fn finish(
+    layout: Layout,
+    nets: &[Part<'_>],
+    mut shares: Shares,
+    floor: f64,
+) -> Result<Extraction, Error> {
+    let Layout {
+        cells,
+        terminals,
+        offsets,
+        nodes,
+    } = layout;
+
     // Check both directions before using either one as the weights in (2).
-    check_shares(&mut ground, &nodes, None, floor)?;
-    for (&(i, j), shares) in &mut coupling {
+    check_shares(&mut shares.ground, &nodes, None, floor)?;
+    for (&(i, j), to) in &mut shares.coupling {
         let from = &nodes[offsets[i]..offsets[i + 1]];
-        check_shares(shares, from, Some(nets[j].conductor), floor)?;
+        check_shares(to, from, Some(nets[j].conductor), floor)?;
     }
 
     let mut elements = Vec::new();
@@ -694,22 +1182,21 @@ fn join(
             }
         }
     }
-    for (k, &c) in ground.iter().enumerate() {
+    for (k, &c) in shares.ground.iter().enumerate() {
         if c > 0.0 {
             elements.push(Element::capacitance(&nodes[k].name, None, c));
         }
     }
     // Between nets `i` and `j`, the branch from `k` to `m` is (2): the
     // coupling at `k` times the part of it that `m` carries.
-    for (&(i, j), to_ij) in &coupling {
+    for (&(i, j), to_ij) in &shares.coupling {
         if i > j {
             continue;
         }
-        // Every panel of a net files a share, zero or not, against every
-        // other net, so `(j, i)` and a positive total are missing only when
-        // net `j` carries none of this coupling: there is then no node of
-        // `j` to put a branch on.
-        let Some(to_ji) = coupling.get(&(j, i)) else {
+        // The shares of `j` against `i` are missing only where no window
+        // held the two together or where net `j` carries none of this
+        // coupling: there is then no node of `j` to put a branch on.
+        let Some(to_ji) = shares.coupling.get(&(j, i)) else {
             continue;
         };
         let total: f64 = to_ji.iter().sum();
@@ -773,4 +1260,120 @@ fn check_shares(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_TERMINALS: &[String] = &[];
+
+    /// Two nets, `a` of two cells and `b` of one, with the shares their
+    /// nodes filed: `a` gives 2 and 4 F against `b`, `b` gives `v` F
+    /// against `a`.
+    fn filed(against_a: f64) -> (Vec<Part<'static>>, Layout, Shares) {
+        let cells = |name: &str, count: usize| {
+            (0..count)
+                .map(|k| format!("{name}:{k}"))
+                .collect::<Vec<_>>()
+        };
+        let nets = vec![
+            Part {
+                conductor: "a",
+                cells: cells("a", 2),
+                terminals: NO_TERMINALS,
+                links: Vec::new(),
+            },
+            Part {
+                conductor: "b",
+                cells: cells("b", 1),
+                terminals: NO_TERMINALS,
+                links: Vec::new(),
+            },
+        ];
+        let layout = Layout::new(&nets);
+        let mut shares = Shares::new(&layout);
+        shares.ground = vec![10.0, 12.0, 5.0];
+        shares.coupling = BTreeMap::from([((0, 1), vec![2.0, 4.0]), ((1, 0), vec![against_a])]);
+        (nets, layout, shares)
+    }
+
+    /// A windowed solve of `a` and `b` whose matrix couples them by
+    /// `coupling` farads.
+    fn windowed(coupling: f64) -> (Windowed, Vec<usize>) {
+        (
+            Windowed {
+                conductors: vec!["a".into(), "b".into()],
+                matrix: vec![vec![1.0, -coupling], vec![-coupling, 1.0]],
+                control: WindowControl {
+                    halo_um: 1.0,
+                    section_um: 1.0,
+                },
+                windows: 2,
+                largest_window: 2,
+                complete: false,
+                dropped: Vec::new(),
+                asymmetry: None,
+            },
+            vec![0, 1],
+        )
+    }
+
+    #[test]
+    fn shares_are_scaled_to_the_mean_coupling_and_the_ground_follows() {
+        // 6 F from the windows of `a`, 3 F from those of `b`: the mean.
+        let (nets, layout, mut shares) = filed(3.0);
+        let (solve, sorted) = windowed(4.5);
+        combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap();
+        assert_eq!(shares.coupling[&(0, 1)], [1.5, 3.0]);
+        assert_eq!(shares.coupling[&(1, 0)], [4.5]);
+        // Each node keeps the charge of its panels with their own net at
+        // one volt: its ground share gives up what its share gained.
+        assert_eq!(shares.ground, [10.5, 13.0, 3.5]);
+        // Summed over the nodes of a net, ground and couplings are the
+        // charge of its panels with their own net at one volt.
+        assert_eq!(
+            shares.ground[0] + shares.ground[1] + 4.5,
+            10.0 + 12.0 + 2.0 + 4.0
+        );
+        assert_eq!(shares.ground[2] + 4.5, 5.0 + 3.0);
+    }
+
+    #[test]
+    fn a_coupling_one_net_does_not_carry_is_an_error_only_if_the_matrix_has_it() {
+        let (nets, layout, mut shares) = filed(3.0);
+        shares.coupling.insert((0, 1), vec![-1.0, 0.5]);
+        // The nodes of `a` carry −0.5 F: roundoff to a matrix of none.
+        let (solve, sorted) = windowed(0.0);
+        combine(&nets, &layout, &mut shares, &solve, &sorted, 1.0).unwrap();
+        assert_eq!(shares.coupling[&(0, 1)], [-1.0, 0.5]);
+        // Not to a matrix that couples the two.
+        let (solve, sorted) = windowed(1.0);
+        assert_eq!(
+            combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap_err(),
+            Error::InconsistentCoupling {
+                net: 0,
+                other: "b".into(),
+                value: -0.5,
+                coupling: 1.0,
+            }
+        );
+        // The other way round names the other net.
+        let (_, layout, mut shares) = filed(-1.0);
+        assert!(matches!(
+            combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap_err(),
+            Error::InconsistentCoupling {
+                net: 1,
+                other,
+                value: -1.0,
+                coupling: 1.0,
+            } if other == "a"
+        ));
+        // A pair the matrix does not couple, roundoff or not, is left alone.
+        let (_, layout, mut shares) = filed(0.0);
+        let (solve, sorted) = windowed(0.0);
+        combine(&nets, &layout, &mut shares, &solve, &sorted, 0.0).unwrap();
+        assert_eq!(shares.coupling[&(0, 1)], [2.0, 4.0]);
+        assert_eq!(shares.ground, [10.0, 12.0, 5.0]);
+    }
 }

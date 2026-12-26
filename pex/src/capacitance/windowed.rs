@@ -72,8 +72,11 @@
 //! [`Windowed::conductors`] is sorted by ID, and panels are put in an order
 //! of their own before anything is summed, so the same shapes drawn in any
 //! order give the same result bit for bit. A [`Windowed`] holds no panel
-//! charges, so `pex::rc`, which needs those of a [`Maxwell`](super::Maxwell)
-//! over the whole mesh, does not take it.
+//! charges. [`pex::rc`](crate::rc) takes the charge of every panel of every
+//! window as it is solved, in that order, and files it at once under the
+//! node that holds the panel ([windowed](crate::rc#windows)), so the same
+//! shapes give it the same network bit for bit and no table over
+//! conductors and panels is ever formed.
 //!
 //! # Cost and limits
 //!
@@ -178,11 +181,24 @@ pub struct Windowed {
     /// Whether every window held every panel, so nothing was dropped.
     pub complete: bool,
     /// Pairs of conductor indices, lower first, that no window held
-    /// together: their coupling was dropped and reads zero.
+    /// together: their coupling was dropped and reads zero. The indices are
+    /// into `conductors`; [`dropped_pairs`](Self::dropped_pairs) gives the
+    /// conductors by ID.
     pub dropped: Vec<[usize; 2]>,
     /// The largest disagreement before the two estimates of a coupling were
     /// combined; `None` when no pair of conductors shared a window.
     pub asymmetry: Option<Asymmetry>,
+}
+
+impl Windowed {
+    /// The pairs whose coupling was dropped, each the IDs of its two
+    /// conductors, the lower in byte order first; the pairs of
+    /// [`dropped`](Self::dropped) by name.
+    pub fn dropped_pairs(&self) -> impl Iterator<Item = [&str; 2]> + '_ {
+        self.dropped
+            .iter()
+            .map(|&[a, b]| [self.conductors[a].as_str(), self.conductors[b].as_str()])
+    }
 }
 
 /// Why a windowed solve returned no matrix.
@@ -246,6 +262,17 @@ impl std::error::Error for WindowError {
     }
 }
 
+/// The dielectric of a windowed solve: the medium of [`solve_windowed`]
+/// or that of [`solve_windowed_stratified`]. For `pex::rc`, which takes
+/// the charge of every panel of every window through [`solve_retaining`].
+#[derive(Clone, Copy)]
+pub(crate) enum Dielectric<'a> {
+    /// One homogeneous dielectric.
+    Homogeneous(&'a Medium),
+    /// Dielectric slabs.
+    Stratified(&'a StratifiedMedium),
+}
+
 /// [`solve`](super::solve) window by window, as the
 /// [module documentation](self) describes.
 ///
@@ -261,19 +288,13 @@ pub fn solve_windowed(
     window: &WindowControl,
     control: &SolveControl,
 ) -> Result<Windowed, WindowError> {
-    let whole = |error| WindowError::Solve {
-        conductor: None,
-        error,
-    };
-    if !(medium.epsilon_r.is_finite() && medium.epsilon_r > 0.0) {
-        return Err(whole(SolveError::InvalidPermittivity(medium.epsilon_r)));
-    }
-    let ground = match medium.boundary {
-        Boundary::Open => None,
-        Boundary::GroundPlane { z_um } if z_um.is_finite() => Some(z_um * MICROMETRE),
-        Boundary::GroundPlane { z_um } => return Err(whole(SolveError::InvalidGroundPlane(z_um))),
-    };
-    windowed(panels, window, control, ground, medium.epsilon_r, None)
+    solve_retaining(
+        panels,
+        &Dielectric::Homogeneous(medium),
+        window,
+        control,
+        |_, _, _| {},
+    )
 }
 
 /// [`solve_stratified`](super::solve_stratified) window by window, as the
@@ -290,17 +311,87 @@ pub fn solve_windowed_stratified(
     window: &WindowControl,
     control: &SolveControl,
 ) -> Result<Windowed, WindowError> {
-    let insulating;
-    let medium = if medium.is_lossless() {
-        medium
-    } else {
-        insulating = medium.electrostatic();
-        &insulating
+    solve_retaining(
+        panels,
+        &Dielectric::Stratified(medium),
+        window,
+        control,
+        |_, _, _| {},
+    )
+}
+
+/// [`solve_windowed`] or [`solve_windowed_stratified`] by `dielectric`,
+/// and, as each window is solved, `retain` given the charge of every panel
+/// of the window in coulombs: the conductor of the excited section and the
+/// panel, both indices into the input [`PanelMesh`], and the charge, which
+/// is that on the panel with the section alone at one volt and every other
+/// panel of the window at zero. The panels come section by section, in
+/// order of conductor and tile, and within a window in the canonical order,
+/// so the same shapes drawn in any order give the same calls with the same
+/// bits.
+pub(crate) fn solve_retaining(
+    panels: &PanelMesh,
+    dielectric: &Dielectric<'_>,
+    window: &WindowControl,
+    control: &SolveControl,
+    retain: impl FnMut(usize, usize, f64),
+) -> Result<Windowed, WindowError> {
+    let whole = |error| WindowError::Solve {
+        conductor: None,
+        error,
     };
-    if medium.bounds.is_empty() {
-        return windowed(panels, window, control, medium.ground, medium.eps[0], None);
+    match dielectric {
+        Dielectric::Homogeneous(medium) => {
+            if !(medium.epsilon_r.is_finite() && medium.epsilon_r > 0.0) {
+                return Err(whole(SolveError::InvalidPermittivity(medium.epsilon_r)));
+            }
+            let ground = match medium.boundary {
+                Boundary::Open => None,
+                Boundary::GroundPlane { z_um } if z_um.is_finite() => Some(z_um * MICROMETRE),
+                Boundary::GroundPlane { z_um } => {
+                    return Err(whole(SolveError::InvalidGroundPlane(z_um)));
+                }
+            };
+            windowed(
+                panels,
+                window,
+                control,
+                ground,
+                medium.epsilon_r,
+                None,
+                retain,
+            )
+        }
+        Dielectric::Stratified(medium) => {
+            let insulating;
+            let medium = if medium.is_lossless() {
+                medium
+            } else {
+                insulating = medium.electrostatic();
+                &insulating
+            };
+            if medium.bounds.is_empty() {
+                return windowed(
+                    panels,
+                    window,
+                    control,
+                    medium.ground,
+                    medium.eps[0],
+                    None,
+                    retain,
+                );
+            }
+            windowed(
+                panels,
+                window,
+                control,
+                medium.ground,
+                1.0,
+                Some(medium),
+                retain,
+            )
+        }
     }
-    windowed(panels, window, control, medium.ground, 1.0, Some(medium))
 }
 
 /// The bounding box of a facet in the drawing, `[x0, y0, x1, y1]`.
@@ -359,6 +450,7 @@ fn windowed(
     ground: Option<f64>,
     epsilon_scale: f64,
     layered: Option<&StratifiedMedium>,
+    mut retain: impl FnMut(usize, usize, f64),
 ) -> Result<Windowed, WindowError> {
     if window.halo_um.is_nan() || window.halo_um < 0.0 {
         return Err(WindowError::InvalidHalo(window.halo_um));
@@ -468,10 +560,12 @@ fn windowed(
         .map_err(failed)?;
         for ((&panel, x), facet) in section.window.iter().zip(&density).zip(&held) {
             let other = owner[panel];
-            rows[section.conductor][other] += scale * x * facet.area;
+            let charge = scale * x * facet.area;
+            rows[section.conductor][other] += charge;
             if other != section.conductor {
                 shared.insert([section.conductor.min(other), section.conductor.max(other)]);
             }
+            retain(names[section.conductor], input[panel], charge);
         }
         last = Some((&section.window, held, matrix, diagonal));
     }
