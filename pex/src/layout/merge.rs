@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bias::Region;
 use crate::capacitance::orient;
+use crate::groups::Groups;
 use crate::resistance::{validate_region_with, Point, RegionError, Segment};
 
 use super::{on_segment, Error, Shape};
@@ -149,35 +150,11 @@ pub(crate) struct Merged {
     pub shapes_of: Vec<Vec<usize>>,
 }
 
-/// Groups of shapes joined through metal they share.
-#[derive(Default)]
-struct Groups(Vec<usize>);
-
-impl Groups {
-    fn with_count(count: usize) -> Self {
-        Self((0..count).collect())
-    }
-
-    fn root(&mut self, mut node: usize) -> usize {
-        while self.0[node] != node {
-            self.0[node] = self.0[self.0[node]];
-            node = self.0[node];
-        }
-        node
-    }
-
-    /// Joins every shape of `shapes`.
-    fn join_all(&mut self, shapes: impl IntoIterator<Item = usize>) {
-        let mut roots: Vec<usize> = shapes.into_iter().collect();
-        roots.sort_unstable();
-        roots.dedup();
-        if let Some(first) = roots.first().copied() {
-            for other in roots {
-                let (a, b) = (self.root(first), self.root(other));
-                if a != b {
-                    self.0[a.max(b)] = a.min(b);
-                }
-            }
+/// Joins the groups of every shape of `shapes`.
+fn join_all(groups: &mut Groups, shapes: &[usize]) {
+    if let Some(&first) = shapes.first() {
+        for &other in &shapes[1..] {
+            groups.join(first, other);
         }
     }
 }
@@ -352,7 +329,7 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
     // An atom two rings traverse in opposite directions has metal on both
     // sides and is inside the union.
     for entry in shared.into_values() {
-        groups.join_all(entry.shapes);
+        join_all(&mut groups, &entry.shapes);
         if let (Some(forward), Some(backward)) = (entry.forward, entry.backward) {
             unique[forward].buried = true;
             unique[backward].buried = true;
@@ -409,7 +386,7 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
                     let mut joined = band.clone();
                     joined.extend(&previous.shapes);
                     joined.extend(&atom.shapes);
-                    groups.join_all(joined);
+                    join_all(&mut groups, &joined);
                 }
             }
             let (first, below) = (unique[i].first_slab() == Some(k), members.len());
@@ -468,7 +445,7 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
             let mut joined = atom.shapes.clone();
             joined.extend(slabs[x - 1].covering_at(middle, 1));
             joined.extend(slabs[x].covering_at(middle, 0));
-            groups.join_all(joined);
+            join_all(&mut groups, &joined);
             continue;
         }
         let (a, b) = if west {

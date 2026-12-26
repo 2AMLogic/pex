@@ -140,7 +140,8 @@
 use std::fmt;
 
 use crate::resistance::{
-    contains, in_range, validate_polygon, validate_region, Point, RegionError, Segment,
+    contains, in_range, name_of, twice_area, validate_polygon, validate_region, Point, RegionError,
+    Segment,
 };
 
 /// A bias is a whole number of database units when its size in units is
@@ -260,13 +261,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn name_of(hole: Option<usize>) -> String {
-    match hole {
-        Some(hole) => format!("hole {hole}"),
-        None => "the outline".to_owned(),
-    }
-}
 
 /// Applies an etch bias of `etch_bias_um` micrometres to the outline with
 /// holes `outline` and `holes`, whose coordinates are in database units of
@@ -599,13 +593,6 @@ fn points_of(outline: &[Segment], holes: &[Vec<Segment>]) -> Region {
             .map(|ring| ring.iter().map(|s| s.a).collect())
             .collect(),
     }
-}
-
-/// Twice the signed area of `ring`, exactly.
-fn twice_area(ring: &[Segment]) -> i128 {
-    ring.iter()
-        .map(|s| i128::from(s.a.x) * i128::from(s.b.y) - i128::from(s.b.x) * i128::from(s.a.y))
-        .sum()
 }
 
 /// The unit normal of a horizontal or vertical segment, to the right of

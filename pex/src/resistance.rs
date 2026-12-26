@@ -802,6 +802,13 @@ impl Segment {
     }
 }
 
+/// Twice the signed area of `ring`, exactly.
+pub(crate) fn twice_area(ring: &[Segment]) -> i128 {
+    ring.iter()
+        .map(|s| i128::from(s.a.x) * i128::from(s.b.y) - i128::from(s.b.x) * i128::from(s.a.y))
+        .sum()
+}
+
 /// Axis-aligned extent of a validated polygon.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Extent {
@@ -882,6 +889,15 @@ impl RegionError {
             }
             other => other,
         }
+    }
+}
+
+/// The ring a fault is in, for a message: `the outline` for `None`,
+/// `hole N` for `Some(N)`.
+pub(crate) fn name_of(hole: Option<usize>) -> String {
+    match hole {
+        Some(hole) => format!("hole {hole}"),
+        None => "the outline".to_owned(),
     }
 }
 

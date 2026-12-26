@@ -606,7 +606,9 @@ use std::f64::consts::PI;
 use std::fmt;
 
 use crate::bias;
-use crate::resistance::{contains, validate_region, Extent, RegionError, Segment};
+use crate::resistance::{
+    contains, name_of, twice_area, validate_region, Extent, RegionError, Segment,
+};
 use crate::stackup::{ConductorLayer, Stackup};
 
 pub use crate::resistance::Point;
@@ -871,13 +873,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn name_of(hole: Option<usize>) -> String {
-    match hole {
-        Some(hole) => format!("hole {hole}"),
-        None => "the outline".to_owned(),
-    }
-}
 
 impl Error {
     fn of_region(shape: usize, error: RegionError) -> Self {
@@ -1232,13 +1227,6 @@ fn corners(ring: &[Segment]) -> impl Iterator<Item = (Segment, [bool; 2])> + '_ 
             ],
         )
     })
-}
-
-/// Twice the signed area of `ring`, exactly.
-fn twice_area(ring: &[Segment]) -> i128 {
-    ring.iter()
-        .map(|s| i128::from(s.a.x) * i128::from(s.b.y) - i128::from(s.b.x) * i128::from(s.a.y))
-        .sum()
 }
 
 /// `ring` turned round, and turned to start at its lowest vertex, the
