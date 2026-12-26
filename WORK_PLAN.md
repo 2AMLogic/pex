@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T14:00:27Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T16:56:34Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,23 +18,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#117**: Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#68**: Apply the stackup's etch bias to conductor outlines
-- **#92**: Extract an RC network for finite-thickness wires beside another net
+- **#115**: Ingest DEF 5.8 + LEF 5.8 routed wiring and GDSII polygons into pex::rc for end-to-end layout-to-SPEF extraction *(held)*
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#68**: Apply the stackup's etch bias to conductor outlines
-- **#87**: Extract coupling capacitance in windows so that a layout can exceed the dense panel limit
-- **#91**: Compare the capacitance solver with geode-fem field solutions for thick and crossing wires
-- **#92**: Extract an RC network for finite-thickness wires beside another net
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -46,13 +42,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#93**: Build pex-wasm's single-layer and multilayer field samples in one function
+_None._
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#109**: Build pex-wasm's single-layer and multilayer field samples in one function
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -64,14 +60,11 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#68**: Apply the stackup's etch bias to conductor outlines *(curated)*
-- **#87**: Extract coupling capacitance in windows so that a layout can exceed the dense panel limit *(curated)*
-- **#91**: Compare the capacitance solver with geode-fem field solutions for thick and crossing wires *(curated)*
-- **#92**: Extract an RC network for finite-thickness wires beside another net *(curated)*
+- **#117**: Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#127**: Share one union-find and the duplicated name_of/twice_area helpers across the geometry modules *(hermit)*
 
 ## Epics
 
@@ -82,14 +75,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 1 |
+| Very important | 1 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 0 |
+| Held, no other bucket | 3 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 4 |
-| Architect / Hermit proposals | 0 |
+| Curated | 1 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
