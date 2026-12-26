@@ -288,6 +288,35 @@ fn a_halo_short_of_the_nearest_neighbour_drops_the_coupling_and_says_so() {
 }
 
 #[test]
+fn both_windowed_solvers_refuse_ambiguous_conductor_ids() {
+    let mut panels = thin(
+        vec![
+            rect("a", 0.0, 0.0, 4.0, 0.5),
+            rect("far", 0.0, 4.0, 4.0, 4.5),
+            rect("b", 0.0, 1.0, 4.0, 1.5),
+        ],
+        0.5,
+    );
+    // Only the first strip couples to b. The other would report the
+    // same pair of names as dropped.
+    panels.conductors[1] = "a".into();
+    let window = window(0.75, f64::INFINITY);
+    let control = SolveControl::default();
+    let layered = StratifiedMedium::new(&stackup(), 3.0, Backside::Ground).unwrap();
+    let expected = WindowError::DuplicateConductorId {
+        conductor: "a".into(),
+    };
+    assert_eq!(
+        solve_windowed(&panels, &GROUNDED, &window, &control).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        solve_windowed_stratified(&panels, &layered, &window, &control).unwrap_err(),
+        expected
+    );
+}
+
+#[test]
 fn a_grounded_shield_reduces_the_coupling_as_the_dense_solve_says() {
     let line = |name, y| rect(name, 0.0, y, 6.0, y + 0.5);
     let bare = thin(vec![line("a", 0.0), line("b", 2.0)], 0.25);

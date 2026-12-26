@@ -78,7 +78,8 @@ geometry, dielectric stackup descriptions, and
    remains planned.
 5. **RC network reduction (TICER, implemented).** `pex::rc` joins a
    resistance mesh per net, on one layer or across layers through vias, with
-   the panel charges of one capacitance solve into an RC network, and
+   the panel charges of one capacitance solve, dense or windowed over a mesh
+   above the dense panel limit, into an RC network, and
    `pex::reduce` eliminates its internal nodes below a configurable
    time-constant threshold, preserving DC conductance between retained nodes.
    Elimination can change the total coupling capacitance.
@@ -152,6 +153,15 @@ node that stays within `1e-9`, and with ngspice on `PATH` the victim noise
 and the 50 % delay of two coupled wires are the same in the full and the
 reduced network. The mesh and error table is in the documentation of
 [`pex::rc`](pex/src/rc.rs).
+
+`cargo test --test rc_windowed -- --nocapture` checks the network `pex::rc`
+joins from a windowed solve. With an infinite halo every element is that of
+the dense network within `1e-9`, with each conductor whole and in sections;
+with a finite halo the capacitances summed over the nodes of each net are
+the windowed matrix of the result within `1e-9` of its largest diagonal
+entry; a pair the halo dropped is named by conductor and has no branch; the
+same shapes in another order give the same network bit for bit; and a bus
+of 8320 panels above the dense limit gives a network.
 
 `cargo test --test bias -- --nocapture` checks the etch bias. A shape
 biased on its layer meshes and solves as the same shape drawn at its final
