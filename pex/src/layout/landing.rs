@@ -26,28 +26,6 @@ fn dot(n: (i128, i128), x: &Fraction, height: &Fraction) -> Fraction {
     )
 }
 
-/// The larger of two projections that share a denominator, as the two ends
-/// of one edge on an axis do. Only the numerators are compared: the product
-/// the ordering takes on two projections is too large for an `i128`.
-fn farther(a: Fraction, b: Fraction) -> Fraction {
-    debug_assert_eq!(a.den, b.den);
-    if a.num >= b.num {
-        a
-    } else {
-        b
-    }
-}
-
-/// The smaller of two projections that share a denominator.
-fn nearer(a: Fraction, b: Fraction) -> Fraction {
-    debug_assert_eq!(a.den, b.den);
-    if a.num <= b.num {
-        a
-    } else {
-        b
-    }
-}
-
 /// An axis-aligned patch of the layout.
 pub(crate) enum Patch {
     /// A rectangle of integer vertices: the patch of a pin.
@@ -162,8 +140,8 @@ impl Patch {
         }
         let (n, m) = (upward(lower), upward(upper));
         let (lower_line, upper_line) = (dot(n, &a, &l0), dot(m, &a, &u0));
-        let far_above_lower = farther(dot(n, &a, &u0), dot(n, &b, &u1));
-        let far_below_upper = nearer(dot(m, &a, &l0), dot(m, &b, &l1));
+        let far_above_lower = dot(n, &a, &u0).max(dot(n, &b, &u1));
+        let far_below_upper = dot(m, &a, &l0).min(dot(m, &b, &l1));
         !(separates(n, lower_line, far_above_lower) || separates(m, far_below_upper, upper_line))
     }
 }

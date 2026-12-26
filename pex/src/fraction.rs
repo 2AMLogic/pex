@@ -11,8 +11,9 @@ use crate::resistance::Segment;
 /// bounded by `2^40`, so the height of a segment at an integer `x` has a
 /// numerator below `2^83` and a denominator of at most `2^41`, and at a
 /// half-integer `x` twice both: the product of a numerator and a denominator
-/// that orders two of them is below `2^126` and fits an `i128`. Heights are
-/// equal and ordered by value, whatever their terms.
+/// that orders two of them is below `2^126` and fits an `i128`. Differences
+/// and projections can have larger terms. Ordering compares their full
+/// cross-products so equality and order depend only on the value.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fraction {
     pub(crate) num: i128,
@@ -65,9 +66,8 @@ impl Fraction {
         Self::new(i128::from(twice), 2)
     }
 
-    /// `self - other`. The denominator is the product of the two, so a
-    /// difference is converted, or set against an integer, and not ordered
-    /// against another difference.
+    /// `self - other`. The denominator product, numerator cross-products,
+    /// and their difference must fit in `i128`.
     pub(crate) fn minus(self, other: Self) -> Self {
         Self::new(
             self.num * other.den - other.num * self.den,
@@ -83,7 +83,22 @@ impl Fraction {
 
 impl Ord for Fraction {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.num * other.den).cmp(&(other.num * self.den))
+        if self.den == other.den || self.num.is_negative() != other.num.is_negative() {
+            return self.num.cmp(&other.num);
+        }
+
+        // Each denominator is positive. Compare the 256-bit magnitudes
+        // high word first, reversing the result when both values are negative.
+        let magnitude = |num: i128, den: i128| {
+            let (low, high) = num.unsigned_abs().carrying_mul(den as u128, 0);
+            (high, low)
+        };
+        let order = magnitude(self.num, other.den).cmp(&magnitude(other.num, self.den));
+        if self.num.is_negative() {
+            order.reverse()
+        } else {
+            order
+        }
     }
 }
 
@@ -164,5 +179,29 @@ mod tests {
         let falling = segment((-limit, limit), (limit, -limit));
         assert!(Fraction::at(falling, limit - 1) < Fraction::at(rising, limit - 1));
         assert!(Fraction::at_half(falling, twice_x) < Fraction::at_half(rising, twice_x));
+    }
+
+    #[test]
+    fn a_height_difference_orders_exactly_at_the_coordinate_limit() {
+        let limit = COORDINATE_LIMIT;
+        let height = |y| Fraction::at(segment((-limit, y), (limit, y)), 0);
+        let gap = height(32).minus(height(0));
+
+        assert!(gap > height(0));
+        assert_ne!(gap, height(0));
+        assert!(gap > height(1));
+        assert_eq!(gap, height(32));
+    }
+
+    #[test]
+    fn wide_cross_products_preserve_unit_differences_and_signed_equality() {
+        let n = i128::MAX;
+        // These cross-products differ by one. Negating both values reverses the order.
+        assert!(Fraction::new(n, n - 1) < Fraction::new(n - 1, n - 2));
+        assert!(Fraction::new(-n, n - 1) > Fraction::new(1 - n, n - 2));
+        assert_eq!(
+            Fraction::new(i128::MIN, 1 << 126),
+            Fraction::new(i128::MIN / 2, 1 << 125)
+        );
     }
 }
