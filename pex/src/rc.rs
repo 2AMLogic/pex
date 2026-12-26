@@ -788,21 +788,27 @@ pub fn extract_windowed_multilayer_stratified(
 }
 
 /// The resistive part of one net. Its nodes are numbered from zero: the
-/// unknowns `cells`, by name, then the `terminals`.
-struct Part<'a> {
+/// unknowns `cells`, by name, then the `terminals`. `links` are the
+/// conductances `(a, b, g)` of its resistance mesh, each once, read where
+/// the elements are emitted: nothing is collected here.
+struct Part<'a, L> {
     conductor: &'a str,
     cells: Vec<String>,
     terminals: &'a [String],
-    links: Vec<(usize, usize, f64)>,
+    links: L,
 }
 
 /// The node of net `n` that holds panel `p`, with its centroid at `(x, y)`
 /// in database units and height `z` in metres.
 type Locate<'a> = dyn Fn(usize, usize, f64, f64, f64) -> Result<usize, Error> + 'a;
 
+/// The resistive parts of the nets, each with its `L` of links, and where
+/// a panel of a net lies.
+type Parts<'a, L> = (Vec<Part<'a, L>>, Box<Locate<'a>>);
+
 /// The resistive parts of the single-layer `nets`, and where a panel of a
 /// net lies in the sheet of the net.
-fn sheets<'a>(nets: &[Net<'a>]) -> (Vec<Part<'a>>, Box<Locate<'a>>) {
+fn sheets<'a>(nets: &[Net<'a>]) -> Parts<'a, impl Iterator<Item = (usize, usize, f64)> + 'a> {
     let locators: Vec<_> = nets.iter().map(|net| net.sheet.locator()).collect();
     let unknowns: Vec<usize> = nets.iter().map(|net| net.sheet.unknowns()).collect();
     let parts = nets
@@ -813,7 +819,7 @@ fn sheets<'a>(nets: &[Net<'a>]) -> (Vec<Part<'a>>, Box<Locate<'a>>) {
                 .map(|k| format!("{}:{k}", net.conductor))
                 .collect(),
             terminals: &net.sheet.terminals,
-            links: net.sheet.links().collect(),
+            links: net.sheet.links(),
         })
         .collect();
     let locate = move |n: usize, p: usize, x: f64, y: f64, _: f64| match locators[n].locate(x, y) {
@@ -830,7 +836,7 @@ fn sheets<'a>(nets: &[Net<'a>]) -> (Vec<Part<'a>>, Box<Locate<'a>>) {
 fn stitched<'a>(
     nets: &[MultilayerNet<'a>],
     stackup: &Stackup,
-) -> Result<(Vec<Part<'a>>, Box<Locate<'a>>), Error> {
+) -> Result<Parts<'a, impl Iterator<Item = (usize, usize, f64)> + 'a>, Error> {
     // The layer entries of each net, each with its height range in metres.
     let mut entries: Vec<Vec<(LayerLocator<'a>, [f64; 2])>> = Vec::with_capacity(nets.len());
     for (n, net) in nets.iter().enumerate() {
@@ -865,7 +871,7 @@ fn stitched<'a>(
                 .map(|(k, layer)| format!("{}:{layer}:{k}", net.conductor))
                 .collect(),
             terminals: &net.extraction.network.terminals,
-            links: net.extraction.links().to_vec(),
+            links: net.extraction.links().iter().copied(),
         })
         .collect();
     let locate = move |n: usize, p: usize, x: f64, y: f64, z: f64| -> Result<usize, Error> {
@@ -895,8 +901,8 @@ fn stitched<'a>(
 /// Nets and conductors of the panel mesh are numbered independently:
 /// `net_of_conductor` maps a conductor to its net, `conductor_of` a net to
 /// its conductor, and every other index below is that of a net.
-fn conductors(
-    nets: &[Part<'_>],
+fn conductors<L>(
+    nets: &[Part<'_, L>],
     panels: &PanelMesh,
 ) -> Result<(Vec<Option<usize>>, Vec<usize>), Error> {
     let mut net_of_conductor = vec![None; panels.conductors.len()];
@@ -927,7 +933,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(nets: &[Part<'_>]) -> Self {
+    fn new<L>(nets: &[Part<'_, L>]) -> Self {
         let cells: Vec<usize> = nets.iter().map(|net| net.cells.len()).collect();
         let terminals: Vec<usize> = nets.iter().map(|net| net.terminals.len()).collect();
         let mut offsets = vec![0];
@@ -991,8 +997,8 @@ fn panel_node(
 
 /// Joins the resistive `nets` with the panel charges of `maxwell`: the
 /// [network](#network) of the dense solve.
-fn join(
-    nets: Vec<Part<'_>>,
+fn join<L: Iterator<Item = (usize, usize, f64)>>(
+    nets: Vec<Part<'_, L>>,
     panels: &PanelMesh,
     maxwell: &Maxwell,
     dbu_um: f64,
@@ -1048,7 +1054,7 @@ fn join(
         }
     }
 
-    finish(layout, &nets, shares, floor)
+    finish(layout, nets, shares, floor)
 }
 
 /// The panel charges of a windowed solve on their way to the node shares.
@@ -1140,8 +1146,8 @@ impl Filing {
 
 /// Joins the resistive `nets` with a windowed solve of `panels` in
 /// `dielectric`: [Windows](#windows).
-fn join_windowed(
-    nets: Vec<Part<'_>>,
+fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
+    nets: Vec<Part<'_, L>>,
     panels: &PanelMesh,
     dielectric: &Dielectric<'_>,
     window: &WindowControl,
@@ -1214,7 +1220,7 @@ fn join_windowed(
         floor,
     )?;
 
-    let extraction = finish(layout, &nets, shares, floor)?;
+    let extraction = finish(layout, nets, shares, floor)?;
     Ok(WindowedExtraction { extraction, solve })
 }
 
@@ -1223,8 +1229,8 @@ fn join_windowed(
 /// took from the ground share of the same nodes. The factor is that of the
 /// shares before `rounding`, so it is one where both pairs' estimates come
 /// from the same complete window, and the network is then the dense one.
-fn combine(
-    nets: &[Part<'_>],
+fn combine<L>(
+    nets: &[Part<'_, L>],
     layout: &Layout,
     shares: &mut Shares,
     rounding: &BTreeMap<(usize, usize), f64>,
@@ -1290,10 +1296,11 @@ fn scale(layout: &Layout, shares: &mut Shares, i: usize, j: usize, factor: f64) 
 }
 
 /// Checks the shares of every node and joins them with the resistive nets
-/// into the network.
-fn finish(
+/// into the network. The links of every net are read here, once, as its
+/// conductances are emitted.
+fn finish<L: Iterator<Item = (usize, usize, f64)>>(
     layout: Layout,
-    nets: &[Part<'_>],
+    nets: Vec<Part<'_, L>>,
     mut shares: Shares,
     floor: f64,
 ) -> Result<Extraction, Error> {
@@ -1312,8 +1319,8 @@ fn finish(
     }
 
     let mut elements = Vec::new();
-    for (n, net) in nets.iter().enumerate() {
-        for &(a, b, g) in &net.links {
+    for (n, net) in nets.into_iter().enumerate() {
+        for (a, b, g) in net.links {
             if g > 0.0 {
                 let a = &nodes[offsets[n] + a].name;
                 let b = &nodes[offsets[n] + b].name;
@@ -1412,27 +1419,30 @@ mod tests {
 
     const NO_TERMINALS: &[String] = &[];
 
+    /// The names of the `count` unknown cells of net `name`.
+    fn cells(name: &str, count: usize) -> Vec<String> {
+        (0..count).map(|k| format!("{name}:{k}")).collect()
+    }
+
+    /// A net without links, as the nets of [`filed`] are.
+    type Unlinked = std::iter::Empty<(usize, usize, f64)>;
+
     /// Two nets, `a` of two cells and `b` of one, with the shares their
     /// nodes filed: `a` gives 2 and 4 F against `b`, `b` gives `v` F
     /// against `a`.
-    fn filed(against_a: f64) -> (Vec<Part<'static>>, Layout, Shares) {
-        let cells = |name: &str, count: usize| {
-            (0..count)
-                .map(|k| format!("{name}:{k}"))
-                .collect::<Vec<_>>()
-        };
+    fn filed(against_a: f64) -> (Vec<Part<'static, Unlinked>>, Layout, Shares) {
         let nets = vec![
             Part {
                 conductor: "a",
                 cells: cells("a", 2),
                 terminals: NO_TERMINALS,
-                links: Vec::new(),
+                links: std::iter::empty(),
             },
             Part {
                 conductor: "b",
                 cells: cells("b", 1),
                 terminals: NO_TERMINALS,
-                links: Vec::new(),
+                links: std::iter::empty(),
             },
         ];
         let layout = Layout::new(&nets);
@@ -1555,5 +1565,53 @@ mod tests {
         .unwrap();
         assert_eq!(shares.coupling[&(0, 1)], [2.0, 4.0]);
         assert_eq!(shares.ground, [10.0, 12.0, 5.0]);
+    }
+
+    #[test]
+    fn the_links_of_each_net_are_read_once_as_its_conductances_are_emitted() {
+        // Net `a` joins its two cells and its last cell to its terminal; a
+        // link of no conductance is left out. Net `b` joins its two
+        // terminals directly, among the nodes that follow those of `a`.
+        let a_terminals = vec!["a_t".to_owned()];
+        let b_terminals = ["b_s", "b_t"].map(String::from);
+        let nets = vec![
+            Part {
+                conductor: "a",
+                cells: cells("a", 2),
+                terminals: &a_terminals,
+                links: vec![(0, 1, 2.0), (1, 2, 3.0), (0, 2, 0.0)].into_iter(),
+            },
+            Part {
+                conductor: "b",
+                cells: cells("b", 1),
+                terminals: &b_terminals,
+                links: vec![(1, 2, 5.0)].into_iter(),
+            },
+        ];
+        let layout = Layout::new(&nets);
+        let shares = Shares::new(&layout);
+        let found = finish(layout, nets, shares, 0.0).unwrap();
+        assert_eq!(
+            found.nets,
+            [
+                NetNodes {
+                    terminals: vec![2],
+                    cells: vec![0, 1],
+                },
+                NetNodes {
+                    terminals: vec![4, 5],
+                    cells: vec![3],
+                },
+            ]
+        );
+        // No share was filed, so every element is a conductance.
+        assert_eq!(
+            found.network.elements(),
+            [
+                Element::conductance("a:0", Some("a:1"), 2.0),
+                Element::conductance("a:1", Some("a_t"), 3.0),
+                Element::conductance("b_s", Some("b_t"), 5.0),
+            ]
+        );
     }
 }

@@ -26,7 +26,7 @@ use pex::rc::{
     extract_windowed_multilayer_stratified, extract_windowed_stratified, Error, Extraction,
     MultilayerNet, Net, NetNodes, WindowedExtraction,
 };
-use pex::reduce::{Kind, Network};
+use pex::reduce::{Element, Kind, Network};
 use pex::resistance::{
     extract as sheet_of, Conductor, Extraction as Sheet, MeshControl, Point, Solver, Terminal,
 };
@@ -1217,12 +1217,10 @@ mod multilayer {
         }
     }
 
-    /// The stitched extraction of a net of `runs` joined by `cuts`, the
+    /// The stitched extraction of the `layers` joined by `cuts`, the
     /// `(lower layer from 0, x of the centre, y of the wire)`, in a mesh
     /// of `cell` µm.
-    fn build(runs: &[Run], cuts: &[Cut], cell: f64) -> MultilayerExtraction {
-        let conductors: Vec<_> = runs.iter().map(|r| (r.name(), r.conductor())).collect();
-        let layers: Vec<_> = conductors.iter().map(|(n, c)| (n.as_str(), c)).collect();
+    fn stitch(layers: &[(&str, &Conductor)], cuts: &[Cut], cell: f64) -> MultilayerExtraction {
         let vias: &'static [ViaLayer] = &process().vias;
         let max_cell = dbu(cell) as f64;
         let regions = cuts
@@ -1243,13 +1241,21 @@ mod multilayer {
             })
             .collect();
         extract_multilayer_mesh(
-            &layers,
+            layers,
             &cuts,
             DBU_UM,
             &MeshControl { max_cell, regions },
             &Solver::default(),
         )
         .unwrap()
+    }
+
+    /// The stitched extraction of a net of `runs` joined by `cuts`, in a
+    /// mesh of `cell` µm.
+    fn build(runs: &[Run], cuts: &[Cut], cell: f64) -> MultilayerExtraction {
+        let conductors: Vec<_> = runs.iter().map(|r| (r.name(), r.conductor())).collect();
+        let layers: Vec<_> = conductors.iter().map(|(n, c)| (n.as_str(), c)).collect();
+        stitch(&layers, cuts, cell)
     }
 
     /// The panel mesh of the `nets`, each its conductor ID and its runs,
@@ -1319,6 +1325,102 @@ mod multilayer {
         sums_to_matrix(&first, &["a".into()]);
         assert_eq!(bits(&first), bits(&swapped));
         assert_eq!(first, swapped);
+    }
+
+    #[test]
+    fn a_link_between_two_terminals_is_an_element_between_them_in_both_joins() {
+        // A rectangle terminal lies under the landing of each of two cuts
+        // whose footprints touch on `M1`: the sheet from one landing to the
+        // other joins the two terminals, the last of the links of the
+        // extraction. It is one branch between the two kept nodes, in the
+        // dense join and from windows alike.
+        let runs = [run(0, 0.0, 2.0, 5.0), run(1, 0.0, 2.0, 5.0)];
+        let cuts = [(0, 0.5, 5.0), (0, 1.5, 5.0)];
+        let patch = |name: &str, x: f64| {
+            Terminal::rect(
+                name,
+                Point::new(dbu(x), dbu(5.1)),
+                Point::new(dbu(x + 0.3), dbu(5.9)),
+            )
+        };
+        let mut low = runs[0].conductor();
+        low.terminals = vec![patch("p", 0.1), patch("q", 1.6)];
+        let high = runs[1].conductor();
+        let extraction = stitch(&[("M1", &low), ("M2", &high)], &cuts, 0.25);
+        let nets = [MultilayerNet {
+            conductor: "a",
+            extraction: &extraction,
+        }];
+        let panels = mesh_of(&[("a", &runs)], 1.0);
+        let control = SolveControl::default();
+        let dense = extract_multilayer(
+            &nets,
+            &panels,
+            &solve(&panels, &GROUNDED, &control).unwrap(),
+            process(),
+            DBU_UM,
+        )
+        .unwrap();
+        let whole = extract_windowed_multilayer(
+            &nets,
+            &panels,
+            &GROUNDED,
+            &window(f64::INFINITY, 20.0),
+            &control,
+            process(),
+            DBU_UM,
+        )
+        .unwrap()
+        .extraction;
+        let conductances_of = |network: &Network| -> Vec<Element> {
+            network
+                .elements()
+                .into_iter()
+                .filter(|e| matches!(e.kind, Kind::Conductance(_)))
+                .collect()
+        };
+        for found in [&dense, &whole] {
+            check(&found.network);
+            assert_eq!(names(&found.network), ["a:M2:0", "a:M2:1", "p", "q"]);
+            assert_eq!(
+                found.nets,
+                [NetNodes {
+                    terminals: vec![2, 3],
+                    cells: vec![0, 1]
+                }]
+            );
+            let resistive = conductances_of(&found.network);
+            let branches: Vec<_> = resistive
+                .iter()
+                .map(|e| (e.a.as_str(), e.b.as_deref()))
+                .collect();
+            // The landings on `M2`, each cut from its landing, and `p` to `q`.
+            assert_eq!(
+                branches,
+                [
+                    ("a:M2:0", Some("a:M2:1")),
+                    ("a:M2:0", Some("p")),
+                    ("a:M2:1", Some("q")),
+                    ("p", Some("q")),
+                ]
+            );
+            for cut in &resistive[1..3] {
+                assert!((cut.kind.value() * R_VIA - 1.0).abs() <= 1e-12);
+            }
+            // At direct current the resistance from `p` to `q` is that of
+            // the resistance extraction.
+            let g = conductance(&found.network);
+            let inner: Vec<Vec<f64>> = (0..2).map(|k| (0..2).map(|m| g[k][m]).collect()).collect();
+            let x = solve_dense(&inner, &[-g[0][2], -g[1][2]]);
+            let current = g[2][2] + x.iter().zip(0..2).map(|(&v, k)| g[2][k] * v).sum::<f64>();
+            let expected = extraction.network.effective_resistance_at(0, 1);
+            assert!((1.0 / current - expected).abs() <= 1e-9 * expected);
+        }
+        // The resistive elements are the same in both joins, bit for bit.
+        assert_eq!(
+            conductances_of(&dense.network),
+            conductances_of(&whole.network)
+        );
     }
 
     #[test]
