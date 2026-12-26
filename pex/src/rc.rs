@@ -229,18 +229,24 @@
 //!
 //! A window solve holds one section of one conductor at one volt, every
 //! other panel of the window at zero, and gives the charge of each panel
-//! of the window. As each window is solved, the charge `q` on a panel of
-//! a net is filed at once under the node `k` that holds the panel, and
-//! then dropped: `q` to the ground share of `k` whatever net's section
-//! was excited, and `−q` to the share of `k` against net `j` when the
-//! section was net `j`'s. The node of every panel of a net is found before
-//! the first window is solved. A panel of a conductor no net names files
-//! nothing, as a window that excites such a conductor. No charge is kept
-//! per panel and no table over conductors and panels is formed: what is
-//! kept is one share a node and one vector a pair of nets that a window
-//! held together. The windows come in the order of the solve, which does
-//! not depend on the order of the shapes, so the same shapes drawn in any
-//! order give the same network bit for bit.
+//! of the window. The sections of a conductor are solved one after
+//! another, and the charges of a panel of a net are summed over them: the
+//! sum `q` goes to the ground share of the node `k` that holds the panel,
+//! whatever net's sections were excited, and `−q` to the share of `k`
+//! against net `j` when they were net `j`'s. Those shares are rounded
+//! panel by panel as in the dense join, so a negative share is kept aside
+//! until the matrix gives the roundoff of (1). The node of every panel of
+//! a net is found before the first window is solved. A panel of a
+//! conductor no net names files nothing, as a window that excites such a
+//! conductor. No table over conductors and panels is formed: what is kept
+//! is two sums a panel, the negative shares, one share a node and one
+//! vector a pair of nets that a window held together. The windows come in
+//! the order of the solve, which does not depend on the order of the
+//! shapes, so the same shapes drawn in any order give the same network bit
+//! for bit.
+//!
+//! The IDs of the mesh name the rows of the matrix and the dropped pairs,
+//! so one that appears twice is an [`Error::DuplicateConductorId`].
 //!
 //! The rows of two nets come from different windows and give two
 //! estimates of one coupling, whose mean the windowed matrix `W` holds.
@@ -252,12 +258,14 @@
 //!   c'_kj = c_kj · K_ij / Σ_k c_kj                                       (3)
 //! ```
 //!
-//! and the ground share of `k` gives up what its shares against the other
+//! where the sum of the denominator is that before any panel share was
+//! rounded to zero, and the ground share of `k` gives up what its shares against the other
 //! nets gained, so that the node keeps charging `g_k + Σ_j c'_kj`, the
 //! charge of its panels with their own net at one volt. With `c'` for
 //! `c`, (2) forms the branches. Summed over the nodes of each net, the
-//! capacitances are then the windowed matrix on the nets, the conductors
-//! no net names held quiet as in the dense path; a pair the halo dropped
+//! capacitances are then the windowed matrix on the nets, but for the
+//! roundoff left out as in the dense path, the conductors no net names
+//! held quiet as there; a pair the halo dropped
 //! has no shares and no branch.
 //!
 //! With an infinite halo every window is the whole mesh, and the sections
@@ -268,9 +276,10 @@
 //! lines of 10 µm over a ground plane and in the open, each whole and in
 //! sections of 2.5 and 1 µm; a two-layer net beside a victim, in one
 //! dielectric and in slabs; and four lines in dielectric slabs in sections
-//! of 2 µm. The largest relative difference measured is 8.1e-15. The same
+//! of 2 µm; and two wires 1 mm apart, whose panel shares include negative
+//! ones at roundoff. The largest relative difference measured is 8.6e-15. The same
 //! shapes in another order give the same network bit for bit, and the nets
-//! in another order the same elements by node name, within 1.31e-16. With
+//! in another order the same elements by node name, within 2.0e-16. With
 //! a finite halo the capacitances summed over the nodes of each net are
 //! the windowed matrix of the result within 1e-9 of its largest diagonal
 //! entry: at halos of 1.5 and 0.5 µm, where the asymmetry of the estimates
@@ -416,12 +425,12 @@
 //! assert!((ground - windowed.solve.matrix[0][0]).abs() < 1e-12 * ground);
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::capacitance::windowed::{solve_retaining, Dielectric};
 use crate::capacitance::{
-    Maxwell, Medium, Panel, PanelMesh, SolveControl, StratifiedMedium, WindowControl, WindowError,
-    Windowed,
+    Maxwell, Medium, Panel, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
+    WindowError, Windowed,
 };
 use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
@@ -506,6 +515,9 @@ pub enum Error {
     /// Net `0` names the conductor `1`, which is no conductor of the panel
     /// mesh.
     UnknownConductor { net: usize, conductor: String },
+    /// The panel mesh of a windowed extraction holds the ID `conductor`
+    /// more than once, so a name does not say which conductor is meant.
+    DuplicateConductorId { conductor: String },
     /// Net `net` names the conductor of net `first`.
     RepeatedConductor { net: usize, first: usize },
     /// The centroid of panel `panel` lies in no cell of the sheet of its
@@ -561,6 +573,10 @@ impl std::fmt::Display for Error {
             Self::UnknownConductor { net, conductor } => write!(
                 f,
                 "net {net} names conductor {conductor:?}, which the panel mesh does not hold"
+            ),
+            Self::DuplicateConductorId { conductor } => write!(
+                f,
+                "the panel mesh holds conductor {conductor:?} more than once"
             ),
             Self::RepeatedConductor { net, first } => {
                 write!(f, "net {net} names the conductor of net {first}")
@@ -1014,6 +1030,90 @@ fn join(
     finish(layout, &nets, shares, floor)
 }
 
+/// The panel charges of a windowed solve on their way to the node shares.
+/// A panel may take charge from several sections of the excited conductor,
+/// and it is their sum that is rounded, as [`join`] rounds it. The sections
+/// of a conductor come one after another, so one sum a panel is enough.
+struct Filing {
+    /// The net whose sections are being summed in `charge`.
+    excited: Option<usize>,
+    charge: Vec<Option<f64>>,
+    /// The panels with a `charge`, in the order they first took one.
+    touched: Vec<usize>,
+    /// The charge of each panel summed over the nets.
+    own: Vec<f64>,
+    /// Negative coupling shares, `(i, j, node of i, share)`: whether they
+    /// are roundoff is known only with the matrix.
+    negative: Vec<(usize, usize, usize, f64)>,
+}
+
+impl Filing {
+    fn new(panels: usize) -> Self {
+        Self {
+            excited: None,
+            charge: vec![None; panels],
+            touched: Vec::new(),
+            own: vec![0.0; panels],
+            negative: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, p: usize, charge: f64) {
+        let sum = self.charge[p].get_or_insert_with(|| {
+            self.touched.push(p);
+            0.0
+        });
+        *sum += charge;
+    }
+
+    /// Files the sums of the excited net, keeping the negative shares back.
+    fn flush(&mut self, layout: &Layout, node_of: &[Option<(usize, usize)>], shares: &mut Shares) {
+        let Some(j) = self.excited else {
+            return;
+        };
+        for p in self.touched.drain(..) {
+            let (Some(charge), Some((i, k))) = (self.charge[p].take(), node_of[p]) else {
+                continue;
+            };
+            self.own[p] += charge;
+            if i != j {
+                let to = shares.against(layout, i, j);
+                if charge > 0.0 {
+                    self.negative.push((i, j, k, -charge));
+                } else {
+                    to[k] -= charge;
+                }
+            }
+        }
+    }
+
+    /// With the roundoff `floor` known, rounds each panel's shares as
+    /// [`join`] does and files what is left. Returns, for each ordered
+    /// pair of nets, what the rounding added to its coupling shares.
+    fn finish(
+        self,
+        layout: &Layout,
+        node_of: &[Option<(usize, usize)>],
+        shares: &mut Shares,
+        floor: f64,
+    ) -> BTreeMap<(usize, usize), f64> {
+        for (own, node) in self.own.into_iter().zip(node_of) {
+            if let &Some((i, k)) = node {
+                shares.ground[layout.offsets[i] + k] += rounded(own, floor);
+            }
+        }
+        let mut added = BTreeMap::new();
+        for (i, j, k, share) in self.negative {
+            if rounded(share, floor) < 0.0 {
+                shares.against(layout, i, j)[k] += share;
+            } else {
+                *added.entry((i, j)).or_insert(0.0) -= share;
+            }
+        }
+        added
+    }
+}
+
 /// Joins the resistive `nets` with a windowed solve of `panels` in
 /// `dielectric`: [Windows](#windows).
 fn join_windowed(
@@ -1028,6 +1128,13 @@ fn join_windowed(
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
+    // Nets, rows of the matrix and dropped pairs all go by ID.
+    let mut ids = HashSet::new();
+    if let Some(id) = panels.conductors.iter().find(|id| !ids.insert(id.as_str())) {
+        return Err(Error::DuplicateConductorId {
+            conductor: id.clone(),
+        });
+    }
     let (net_of_conductor, _) = conductors(&nets, panels)?;
     let layout = Layout::new(&nets);
 
@@ -1036,27 +1143,39 @@ fn join_windowed(
     let metres = dbu_um * MICROMETRE;
     let mut node_of = vec![None; panels.panels.len()];
     for (p, panel) in panels.panels.iter().enumerate() {
-        let Some(i) = net_of_conductor[panel.conductor] else {
+        // The solver's own check, needed before the index is used.
+        let Some(&net) = net_of_conductor.get(panel.conductor) else {
+            return Err(Error::Window(WindowError::Solve {
+                conductor: None,
+                error: SolveError::UnknownConductor {
+                    panel: p,
+                    conductor: panel.conductor,
+                },
+            }));
+        };
+        let Some(i) = net else {
             continue;
         };
         let [x, y, _] = panel.centroid;
         node_of[p] = Some((i, locate(i, p, panel, x / metres, y / metres)?));
     }
 
-    // The charge of every panel of every window is filed at once, then
-    // dropped. The windows come in the canonical order of the solve, so
-    // the shares do not depend on the order of the shapes.
+    // The windows come in the canonical order of the solve, so the shares
+    // do not depend on the order of the shapes.
     let mut shares = Shares::new(&layout);
+    let mut filing = Filing::new(panels.panels.len());
     let solve = solve_retaining(panels, dielectric, window, control, |excited, p, charge| {
-        let (Some(j), Some((i, k))) = (net_of_conductor[excited], node_of[p]) else {
+        let (Some(j), Some(_)) = (net_of_conductor[excited], node_of[p]) else {
             return;
         };
-        shares.ground[layout.offsets[i] + k] += charge;
-        if i != j {
-            shares.against(&layout, i, j)[k] -= charge;
+        if filing.excited != Some(j) {
+            filing.flush(&layout, &node_of, &mut shares);
+            filing.excited = Some(j);
         }
+        filing.add(p, charge);
     })
     .map_err(Error::Window)?;
+    filing.flush(&layout, &node_of, &mut shares);
 
     // The matrix follows the conductors in byte order: `sorted[n]` is the
     // row of net `n`.
@@ -1076,7 +1195,16 @@ fn join_windowed(
             .iter()
             .map(|&s| solve.matrix[s][s])
             .fold(0.0, f64::max);
-    combine(&nets, &layout, &mut shares, &solve, &sorted, floor)?;
+    let rounding = filing.finish(&layout, &node_of, &mut shares, floor);
+    combine(
+        &nets,
+        &layout,
+        &mut shares,
+        &rounding,
+        &solve,
+        &sorted,
+        floor,
+    )?;
 
     let extraction = finish(layout, &nets, shares, floor)?;
     Ok(WindowedExtraction { extraction, solve })
@@ -1084,11 +1212,14 @@ fn join_windowed(
 
 /// Scales the shares the nodes of each pair of nets file against the other
 /// to the coupling of the windowed matrix, (3), and moves what the scaling
-/// took from the ground share of the same nodes.
+/// took from the ground share of the same nodes. The factor is that of the
+/// shares before `rounding`, so it is one where both pairs' estimates come
+/// from the same complete window, and the network is then the dense one.
 fn combine(
     nets: &[Part<'_>],
     layout: &Layout,
     shares: &mut Shares,
+    rounding: &BTreeMap<(usize, usize), f64>,
     solve: &Windowed,
     sorted: &[usize],
     floor: f64,
@@ -1104,7 +1235,7 @@ fn combine(
             shares
                 .coupling
                 .get(&(i, j))
-                .map(|to| to.iter().sum::<f64>())
+                .map(|to| to.iter().sum::<f64>() - rounding.get(&(i, j)).unwrap_or(&0.0))
         };
         let (Some(from_i), Some(from_j)) = (total(i, j), total(j, i)) else {
             continue;
@@ -1324,7 +1455,16 @@ mod tests {
         // 6 F from the windows of `a`, 3 F from those of `b`: the mean.
         let (nets, layout, mut shares) = filed(3.0);
         let (solve, sorted) = windowed(4.5);
-        combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap();
+        combine(
+            &nets,
+            &layout,
+            &mut shares,
+            &BTreeMap::new(),
+            &solve,
+            &sorted,
+            1e-12,
+        )
+        .unwrap();
         assert_eq!(shares.coupling[&(0, 1)], [1.5, 3.0]);
         assert_eq!(shares.coupling[&(1, 0)], [4.5]);
         // Each node keeps the charge of its panels with their own net at
@@ -1345,12 +1485,30 @@ mod tests {
         shares.coupling.insert((0, 1), vec![-1.0, 0.5]);
         // The nodes of `a` carry −0.5 F: roundoff to a matrix of none.
         let (solve, sorted) = windowed(0.0);
-        combine(&nets, &layout, &mut shares, &solve, &sorted, 1.0).unwrap();
+        combine(
+            &nets,
+            &layout,
+            &mut shares,
+            &BTreeMap::new(),
+            &solve,
+            &sorted,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(shares.coupling[&(0, 1)], [-1.0, 0.5]);
         // Not to a matrix that couples the two.
         let (solve, sorted) = windowed(1.0);
         assert_eq!(
-            combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap_err(),
+            combine(
+                &nets,
+                &layout,
+                &mut shares,
+                &BTreeMap::new(),
+                &solve,
+                &sorted,
+                1e-12
+            )
+            .unwrap_err(),
             Error::InconsistentCoupling {
                 net: 0,
                 other: "b".into(),
@@ -1361,7 +1519,7 @@ mod tests {
         // The other way round names the other net.
         let (_, layout, mut shares) = filed(-1.0);
         assert!(matches!(
-            combine(&nets, &layout, &mut shares, &solve, &sorted, 1e-12).unwrap_err(),
+            combine(&nets, &layout, &mut shares, &BTreeMap::new(), &solve, &sorted, 1e-12).unwrap_err(),
             Error::InconsistentCoupling {
                 net: 1,
                 other,
@@ -1372,7 +1530,16 @@ mod tests {
         // A pair the matrix does not couple, roundoff or not, is left alone.
         let (_, layout, mut shares) = filed(0.0);
         let (solve, sorted) = windowed(0.0);
-        combine(&nets, &layout, &mut shares, &solve, &sorted, 0.0).unwrap();
+        combine(
+            &nets,
+            &layout,
+            &mut shares,
+            &BTreeMap::new(),
+            &solve,
+            &sorted,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(shares.coupling[&(0, 1)], [2.0, 4.0]);
         assert_eq!(shares.ground, [10.0, 12.0, 5.0]);
     }

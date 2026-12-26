@@ -18,7 +18,8 @@ use network::{capacitance, check_invariants, conductance, solve_dense};
 use pex::capacitance::{
     mesh as cut_panels, solve, solve_stratified, solve_windowed, solve_windowed_stratified,
     Backside, Boundary, Geometry, Maxwell, Medium, MeshControl as PanelMeshControl, PanelMesh,
-    Shape, SolveControl, StratifiedMedium, SurfaceConvention, WindowControl, WindowError,
+    Shape, SolveControl, SolveError, StratifiedMedium, SurfaceConvention, WindowControl,
+    WindowError,
 };
 use pex::rc::{
     extract, extract_multilayer, extract_windowed, extract_windowed_multilayer,
@@ -436,6 +437,103 @@ fn an_infinite_halo_gives_the_dense_network_whole_and_in_sections() {
     }
 }
 
+/// Two wires 1 mm apart couple so weakly that the dense join rounds some
+/// negative panel shares to zero; the windowed join rounds the same ones.
+#[test]
+fn a_complete_window_rounds_panel_shares_as_the_dense_join() {
+    let lines = [0, 1];
+    let panels = cut(
+        bus(2, 10.0, 1.0, 1000.0),
+        1.0,
+        SurfaceConvention::FiniteThickness,
+    );
+    let ids = ids(&lines);
+    let control = SolveControl::default();
+    let maxwell = dense(&panels, &GROUNDED);
+    // The fixture does exercise the rounding: some coupling share of a
+    // panel of the first wire is negative and within roundoff.
+    let floor = 1e-12 * maxwell.matrix[0][0].max(maxwell.matrix[1][1]);
+    assert!(panels
+        .panels
+        .iter()
+        .zip(&maxwell.charges[1])
+        .any(|(panel, &q)| panel.conductor == 0 && q > 0.0 && q <= floor));
+    // Whole conductors, then sections of 2.5 um.
+    let sheets = sheets(&lines, 10.0, 1.0, 1000.0, 2.5);
+    let nets = nets(&ids, &sheets);
+    let reference = extract(&nets, &panels, &maxwell, DBU_UM).unwrap();
+    for section in [f64::INFINITY, 2.5] {
+        let found = extract_windowed(
+            &nets,
+            &panels,
+            &GROUNDED,
+            &window(f64::INFINITY, section),
+            &control,
+            DBU_UM,
+        )
+        .unwrap();
+        check(&found.extraction.network);
+        assert!(found.solve.complete);
+        let error = difference(&reference.network, &found.extraction.network);
+        println!("weak coupling, sections of {section} um: {error:.2e}");
+        assert!(error <= TOLERANCE, "sections of {section}: {error:e}");
+    }
+}
+
+/// A mesh built by hand, which the mesher's checks never saw: a panel of a
+/// conductor beyond the list, and an ID held twice.
+#[test]
+fn a_hand_built_mesh_with_bad_conductors_is_refused() {
+    let lines = [0, 1];
+    let panels = thin(bus(3, 4.0, 0.5, 1.0), 0.5);
+    let ids = ids(&lines);
+    let sheets = sheets(&lines, 4.0, 0.5, 1.0, 1.0);
+    let nets = nets(&ids, &sheets);
+    let run = |panels: &PanelMesh| {
+        extract_windowed(
+            &nets,
+            panels,
+            &GROUNDED,
+            &window(0.75, f64::INFINITY),
+            &SolveControl::default(),
+            DBU_UM,
+        )
+        .unwrap_err()
+    };
+    let mut beyond = panels.clone();
+    beyond.panels[5].conductor = 3;
+    assert_eq!(
+        run(&beyond),
+        Error::Window(WindowError::Solve {
+            conductor: None,
+            error: SolveError::UnknownConductor {
+                panel: 5,
+                conductor: 3
+            },
+        })
+    );
+    // The ID of either net, repeated.
+    for (place, id) in [(2, &ids[0]), (2, &ids[1])] {
+        let mut repeated = panels.clone();
+        repeated.conductors[place] = id.clone();
+        assert_eq!(
+            run(&repeated),
+            Error::DuplicateConductorId {
+                conductor: id.clone()
+            }
+        );
+    }
+    // The ID of no net, repeated: it would still name dropped pairs.
+    let mut unnamed = thin(bus(4, 4.0, 0.5, 1.0), 0.5);
+    unnamed.conductors[3] = unnamed.conductors[2].clone();
+    assert_eq!(
+        run(&unnamed),
+        Error::DuplicateConductorId {
+            conductor: unnamed.conductors[2].clone()
+        }
+    );
+}
+
 #[test]
 fn a_finite_halo_sums_to_the_windowed_matrix() {
     // Four lines of nine, the others quiet: the ends and the middle.
@@ -804,6 +902,12 @@ fn the_network_does_not_depend_on_the_order_of_the_shapes_or_of_the_nets() {
         names(&swapped.extraction.network)[0..6],
         names(&first.extraction.network)[12..18]
     );
+    let keys = |found: &WindowedExtraction| {
+        elements(&found.extraction.network)
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&first), keys(&swapped), "other elements");
     let error = common_difference(&first.extraction.network, &swapped.extraction.network);
     println!("nets in another order: {error:.2e}");
     assert!(error <= TOLERANCE, "{error:e}");
