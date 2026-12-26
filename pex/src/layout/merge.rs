@@ -93,13 +93,13 @@ struct Shared {
     backward: Option<usize>,
 }
 
-/// The union of the shapes of one layer.
+/// One region of the union of the shapes of one layer, with the shapes
+/// it merges.
 pub(crate) struct Merged {
-    /// The regions, in canonical order: by the outline read from its lowest
-    /// vertex, the leftmost of those.
-    pub regions: Vec<Region>,
-    /// The shapes of each region, ascending.
-    pub shapes_of: Vec<Vec<usize>>,
+    /// The outline with its holes.
+    pub region: Region,
+    /// The shapes of the region, ascending.
+    pub shapes: Vec<usize>,
 }
 
 /// Joins the groups of every shape of `shapes`.
@@ -148,7 +148,9 @@ impl Slab {
 }
 
 /// Merges the rings of the shapes of one layer, named `layer`, and finds
-/// which of their shapes connect.
+/// which of their shapes connect. Returns one [`Merged`] per group of
+/// shapes, by the outline read from its lowest vertex, the leftmost of
+/// those.
 ///
 /// # Errors
 ///
@@ -156,7 +158,7 @@ impl Slab {
 /// hole outside the outline or touching another ring. [`Error::OffGridCrossing`]
 /// identifies two shapes whose edges cross off the database grid, and
 /// [`Error::PinchPoint`] a vertex the boundary of the union passes twice.
-pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, Error> {
+pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Vec<Merged>, Error> {
     let mut groups = Groups::with_count(shapes.len());
 
     // Validate each whole shape before orienting its edges with metal on
@@ -476,33 +478,31 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
         }
     }
 
-    // One region per group of shapes, in canonical order. The caller
+    // One entry per group of shapes, in canonical order. The caller
     // validates these regions when it prepares their edges for landing tests.
-    let mut regions: Vec<Region> = Vec::with_capacity(outlines.len());
-    let mut shapes_of: Vec<Vec<usize>> = vec![Vec::new(); outlines.len()];
+    let mut regions: Vec<Merged> = Vec::with_capacity(outlines.len());
     let mut index_of: HashMap<usize, usize> = HashMap::new();
     for (root, outline) in outlines {
         let mut holes = holes.remove(&root).unwrap_or_default();
         holes.sort_by_key(|hole| canonical(hole));
         let holes: Vec<Vec<Point>> = holes.iter().map(|hole| turn(hole)).collect();
         index_of.insert(root, regions.len());
-        regions.push(Region {
-            outline: turn(&outline),
-            holes,
+        regions.push(Merged {
+            region: Region {
+                outline: turn(&outline),
+                holes,
+            },
+            shapes: Vec::new(),
         });
     }
     for (local, &(shape, _)) in shapes.iter().enumerate() {
         let root = groups.root(local);
         if let Some(&index) = index_of.get(&root) {
-            shapes_of[index].push(shape);
+            regions[index].shapes.push(shape);
         }
     }
-    let mut order: Vec<usize> = (0..regions.len()).collect();
-    order.sort_by_key(|&i| canonical(&regions[i].outline));
-    Ok(Merged {
-        regions: order.iter().map(|&i| regions[i].clone()).collect(),
-        shapes_of: order.iter().map(|&i| shapes_of[i].clone()).collect(),
-    })
+    regions.sort_by_key(|merged| canonical(&merged.region.outline));
+    Ok(regions)
 }
 
 /// The vertices of `ring` from its lowest one, the leftmost of those.

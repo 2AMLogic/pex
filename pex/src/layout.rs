@@ -598,11 +598,11 @@ impl Layout {
         for (name, shapes) in &by_layer {
             let merged = merge::merge(shapes, name)?;
             let first = regions.len();
-            for (region, members) in merged.regions.iter().zip(&merged.shapes_of) {
-                for &shape in members {
+            for entry in merged {
+                for &shape in &entry.shapes {
                     region_of[shape] = Some(regions.len());
                 }
-                regions.push(MergedRegion::new(name, region.clone(), members.clone())?);
+                regions.push(MergedRegion::new(name, entry.region, entry.shapes)?);
             }
             for a in first..regions.len() {
                 for b in a + 1..regions.len() {
@@ -775,7 +775,7 @@ impl Layout {
 
         let mut nets: BTreeMap<String, Net> = BTreeMap::new();
         let mut position: Vec<usize> = vec![0; regions.len()];
-        for (region, (merged, mut pins)) in regions.iter().zip(pins_of).enumerate() {
+        for (region, (merged, mut pins)) in regions.into_iter().zip(pins_of).enumerate() {
             let name = name_of[&groups.root(region)].clone();
             let net = nets.entry(name.clone()).or_insert_with(|| Net {
                 name,
@@ -785,8 +785,8 @@ impl Layout {
             position[region] = net.regions.len();
             pins.sort_by(|a, b| a.name.cmp(&b.name));
             net.regions.push(NetRegion {
-                layer: merged.layer.clone(),
-                region: merged.region.clone(),
+                layer: merged.layer,
+                region: merged.region,
                 pins,
             });
         }
