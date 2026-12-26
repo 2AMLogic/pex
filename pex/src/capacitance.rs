@@ -1240,7 +1240,7 @@ fn twice_area(ring: &[Segment]) -> i128 {
 /// runs counter-clockwise and each hole clockwise, so the metal lies left
 /// of every edge. A ring of zero area is collinear, and a collinear ring
 /// doubles back on itself, so validation has already refused it.
-fn orient(ring: Vec<Segment>, clockwise: bool) -> Vec<Segment> {
+pub(crate) fn orient(ring: Vec<Segment>, clockwise: bool) -> Vec<Segment> {
     let ring = if (twice_area(&ring) < 0) == clockwise {
         ring
     } else {
