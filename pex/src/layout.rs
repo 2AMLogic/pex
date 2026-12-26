@@ -181,6 +181,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::capacitance::{self, SurfaceConvention};
+use crate::groups::Groups;
 use crate::resistance::{
     self, in_range, validate_region, Conductor, Point, RegionError, Segment, Terminal, ViaCut,
 };
@@ -549,30 +550,6 @@ fn on_segment(p: Point, s: Segment) -> bool {
         && p.x <= s.a.x.max(s.b.x)
         && p.y >= s.a.y.min(s.b.y)
         && p.y <= s.a.y.max(s.b.y)
-}
-
-/// Connected groups of regions, by index.
-struct Groups(Vec<usize>);
-
-impl Groups {
-    fn with_count(count: usize) -> Self {
-        Self((0..count).collect())
-    }
-
-    fn root(&mut self, mut node: usize) -> usize {
-        while self.0[node] != node {
-            self.0[node] = self.0[self.0[node]];
-            node = self.0[node];
-        }
-        node
-    }
-
-    fn join(&mut self, a: usize, b: usize) {
-        let (a, b) = (self.root(a), self.root(b));
-        if a != b {
-            self.0[a.max(b)] = a.min(b);
-        }
-    }
 }
 
 impl Layout {

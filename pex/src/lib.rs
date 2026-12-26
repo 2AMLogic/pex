@@ -11,3 +11,5 @@ pub mod spef;
 pub mod spice;
 pub mod stackup;
 pub mod verify;
+
+mod groups;

@@ -6,6 +6,7 @@ use super::{
     Conductor, Contact, Error, Link, Location, Locator, Mesh, MeshControl, NodalSystem, Point,
     Solver, TerminalNetwork, EAST, MAX_CELLS, NORTH,
 };
+use crate::groups::Groups;
 use crate::stackup::ViaLayer;
 
 /// Solved potential and sheet current density at one cell of a multilayer extraction.
@@ -241,8 +242,8 @@ pub fn extract_multilayer_mesh(
 fn check_joined(assembled: &mut AssembledMultilayer) -> Result<(), Error> {
     let ports = assembled.ports;
     // Components of the nodes left by the landing contractions.
-    let mut components = NodeGroups::default();
-    components.allocate(assembled.nodes.0.len());
+    let mut components = Groups::default();
+    components.allocate(assembled.nodes.len());
     let circuit = &assembled.circuit;
     let mut node_of = vec![0; circuit.diag.len()];
     for (node, id) in assembled.interior_ids.iter().enumerate() {
@@ -262,8 +263,7 @@ fn check_joined(assembled: &mut AssembledMultilayer) -> Result<(), Error> {
         )
         .chain(circuit.terminal_links.iter().map(|l| (l.a, l.b)));
     for (a, b) in branches {
-        let (a, b) = (components.root(a), components.root(b));
-        components.0[a.max(b)] = a.min(b);
+        components.join(a, b);
     }
     let mut first = None;
     for (index, entry) in assembled.layers.iter().enumerate() {
@@ -358,7 +358,7 @@ struct AssembledMultilayer {
     names: Vec<String>,
     ports: usize,
     cells: usize,
-    nodes: NodeGroups,
+    nodes: Groups,
     interior_ids: Vec<Option<usize>>,
     circuit: Circuit,
     layers: Vec<AssembledLayer>,
@@ -378,7 +378,7 @@ fn assemble_multilayer(
     check_terminals(terminals.clone())?;
     let names: Vec<_> = terminals.map(|t| t.name.clone()).collect();
     let ports = names.len();
-    let mut nodes = NodeGroups::default();
+    let mut nodes = Groups::default();
     nodes.allocate(ports + 2 * cuts.len());
     let mut links = Vec::new();
     // Endpoints follow the external terminals: lower, upper for each cut.
@@ -428,7 +428,7 @@ fn assemble_multilayer(
                     Node::Unknown(k) => cell_base + k,
                     Node::Port(t) => port_base + t,
                 };
-                nodes.join(ports + landing.endpoint, id, ports)?;
+                join_landing(&mut nodes, ports + landing.endpoint, id, ports)?;
                 touched[landing.endpoint] = true;
             }
         }
@@ -480,34 +480,15 @@ fn append_sheet(mesh: &Mesh, cell_base: usize, port_base: usize, links: &mut Vec
     }));
 }
 
-/// Contract ideal landing connections. Keeping the smaller representative
+/// Contracts an ideal landing connection. Keeping the smaller representative
 /// preserves an external terminal's ID and makes a terminal short explicit.
-#[derive(Default)]
-struct NodeGroups(Vec<usize>);
-
-impl NodeGroups {
-    fn allocate(&mut self, count: usize) -> usize {
-        let start = self.0.len();
-        self.0.extend(start..start + count);
-        start
+fn join_landing(nodes: &mut Groups, a: usize, b: usize, ports: usize) -> Result<(), Error> {
+    let (a, b) = (nodes.root(a), nodes.root(b));
+    if a != b && a < ports && b < ports {
+        return Err(Error::OverlappingTerminals(a.min(b), a.max(b)));
     }
-
-    fn root(&mut self, mut node: usize) -> usize {
-        while self.0[node] != node {
-            self.0[node] = self.0[self.0[node]];
-            node = self.0[node];
-        }
-        node
-    }
-
-    fn join(&mut self, a: usize, b: usize, ports: usize) -> Result<(), Error> {
-        let (a, b) = (self.root(a), self.root(b));
-        if a != b && a < ports && b < ports {
-            return Err(Error::OverlappingTerminals(a.min(b), a.max(b)));
-        }
-        self.0[a.max(b)] = a.min(b);
-        Ok(())
-    }
+    nodes.join(a, b);
+    Ok(())
 }
 
 /// Landings can have any number of neighbours after contraction.
@@ -520,13 +501,9 @@ struct Circuit {
 }
 
 impl Circuit {
-    fn assemble(
-        nodes: &mut NodeGroups,
-        ports: usize,
-        links: Vec<Link>,
-    ) -> (Self, Vec<Option<usize>>) {
+    fn assemble(nodes: &mut Groups, ports: usize, links: Vec<Link>) -> (Self, Vec<Option<usize>>) {
         let mut circuit = Self::default();
-        let mut interior_ids = vec![None; nodes.0.len() - ports];
+        let mut interior_ids = vec![None; nodes.len() - ports];
         for Link { a, b, g } in links {
             let (a, b) = (nodes.root(a), nodes.root(b));
             if a == b {
