@@ -6,7 +6,29 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #126**: refactor: share the wire fixtures and invariant tolerance between the rc test suites
+- **PR #124**: refactor(rc): stream resistance links into the elements instead of buffering each net
+- **PR #121**: feat(rc): build the network from a windowed capacitance solve
+- **PR #123**: feat: merge drawn layout shapes into per-net conductors, vias and pins (pex::layout)
+- **Issue #125** (closed): Share the wire fixtures and invariant tolerance between the dense and windowed rc test suites
+- **Issue #122** (closed): Stream resistance links into RC elements instead of buffering each net
+- **Issue #119** (closed): Build the pex::rc network from a windowed capacitance solve
+- **Issue #116** (closed): Merge drawn layout shapes into per-net, per-layer conductors, vias and pins (pex::layout model)
+
 ### 2026-12-25
+
+- **PR #114**: fix(rc): check capacitance shares after summing panels at each node
+- **PR #113**: feat: apply the stackup's etch bias to conductor outlines
+- **PR #112**: test: compare the capacitance solve with geode-fem for thick wires
+- **PR #111**: feat: windowed capacitance extraction above the dense panel limit
+- **PR #109**: Build pex-wasm's single-layer and multilayer field samples in one function
+- **Issue #92** (closed): Extract an RC network for finite-thickness wires beside another net
+- **Issue #68** (closed): Apply the stackup's etch bias to conductor outlines
+- **Issue #91** (closed): Compare the capacitance solver with geode-fem field solutions for thick and crossing wires
+- **Issue #87** (closed): Extract coupling capacitance in windows so that a layout can exceed the dense panel limit
+- **Issue #93** (closed): Build pex-wasm's single-layer and multilayer field samples in one function
 
 - **PR #108**: test: check the terminal-matrix invariants in one helper
 - **Issue #106** (closed): Check the resistance tests' terminal-matrix invariants in one helper
