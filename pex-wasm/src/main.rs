@@ -28,24 +28,26 @@ use serde::{Deserialize, Serialize};
 
 const MAX_FIELD_SAMPLES: usize = 900;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(untagged, into = "[i64; 2]")]
 enum CoordInput {
     Pair([i64; 2]),
     Map { x: i64, y: i64 },
 }
 
-impl CoordInput {
-    fn into_point(self) -> Point {
-        match self {
-            Self::Pair([x, y]) => Point::new(x, y),
-            Self::Map { x, y } => Point::new(x, y),
+impl From<CoordInput> for [i64; 2] {
+    fn from(coord: CoordInput) -> Self {
+        match coord {
+            CoordInput::Pair(pair) => pair,
+            CoordInput::Map { x, y } => [x, y],
         }
     }
+}
 
-    fn into_pair(self) -> [i64; 2] {
-        let p = self.into_point();
-        [p.x, p.y]
+impl CoordInput {
+    fn into_point(self) -> Point {
+        let [x, y] = self.into();
+        Point::new(x, y)
     }
 }
 
@@ -112,12 +114,12 @@ struct ResLayerInput {
     #[serde(default)]
     holes: Vec<Vec<CoordInput>>,
     #[serde(default)]
-    terminals: Vec<TerminalInput>,
+    terminals: Vec<TerminalSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum TerminalInput {
+enum TerminalSpec {
     Edge {
         name: String,
         start: CoordInput,
@@ -211,22 +213,7 @@ struct ResLayerVisOut {
     sheet_resistance: f64,
     outline: Vec<[i64; 2]>,
     holes: Vec<Vec<[i64; 2]>>,
-    terminals: Vec<TerminalVisOut>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum TerminalVisOut {
-    Edge {
-        name: String,
-        start: [i64; 2],
-        end: [i64; 2],
-    },
-    Rect {
-        name: String,
-        min: [i64; 2],
-        max: [i64; 2],
-    },
+    terminals: Vec<TerminalSpec>,
 }
 
 #[derive(Debug, Serialize)]
@@ -518,7 +505,7 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
 
     for layer in &req.layers {
         let outline_pts: Vec<Point> = layer.outline.iter().map(|c| c.into_point()).collect();
-        let outline_pairs: Vec<[i64; 2]> = layer.outline.iter().map(|c| c.into_pair()).collect();
+        let outline_pairs: Vec<[i64; 2]> = layer.outline.iter().map(|&c| c.into()).collect();
         for &[x, y] in &outline_pairs {
             min_x = min_x.min(x as f64);
             min_y = min_y.min(y as f64);
@@ -533,36 +520,25 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
         let holes_pairs: Vec<Vec<[i64; 2]>> = layer
             .holes
             .iter()
-            .map(|h| h.iter().map(|c| c.into_pair()).collect())
+            .map(|h| h.iter().map(|&c| c.into()).collect())
             .collect();
 
         let mut terminals = Vec::with_capacity(layer.terminals.len());
-        let mut terminals_vis = Vec::with_capacity(layer.terminals.len());
         for t in &layer.terminals {
             match t {
-                TerminalInput::Edge { name, start, end } => {
+                TerminalSpec::Edge { name, start, end } => {
                     terminals.push(Terminal::edge(
                         name.clone(),
                         start.into_point(),
                         end.into_point(),
                     ));
-                    terminals_vis.push(TerminalVisOut::Edge {
-                        name: name.clone(),
-                        start: start.into_pair(),
-                        end: end.into_pair(),
-                    });
                 }
-                TerminalInput::Rect { name, min, max } => {
+                TerminalSpec::Rect { name, min, max } => {
                     terminals.push(Terminal::rect(
                         name.clone(),
                         min.into_point(),
                         max.into_point(),
                     ));
-                    terminals_vis.push(TerminalVisOut::Rect {
-                        name: name.clone(),
-                        min: min.into_pair(),
-                        max: max.into_pair(),
-                    });
                 }
             }
         }
@@ -577,7 +553,7 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
             sheet_resistance: layer.sheet_resistance,
             outline: outline_pairs,
             holes: holes_pairs,
-            terminals: terminals_vis,
+            terminals: layer.terminals.clone(),
         });
     }
 
@@ -593,7 +569,7 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
             ViaCutVisOut {
                 lower: c.lower.clone(),
                 upper: c.upper.clone(),
-                centre: c.centre.into_pair(),
+                centre: c.centre.into(),
                 half_width_units,
                 cut_width_um: c.cut_width_um,
                 resistance_per_cut_ohm: c.resistance_per_cut_ohm,
@@ -1635,6 +1611,29 @@ mod tests {
       "cuts": []
     }"#;
 
+    const PRESET_MAP_FORM_TERMINALS: &str = r#"{
+      "mode": "resistance",
+      "subckt_name": "map_form_terminals",
+      "dbu_um": 1.0,
+      "mesh": {
+        "max_cell": 1.0,
+        "regions": []
+      },
+      "layers": [
+        {
+          "name": "M1",
+          "sheet_resistance": 0.1,
+          "outline": [[0, 0], [20, 0], [20, 10], [0, 10]],
+          "holes": [],
+          "terminals": [
+            { "kind": "edge", "name": "src", "start": {"x": 0, "y": 0}, "end": {"x": 0, "y": 10} },
+            { "kind": "rect", "name": "load", "min": {"x": 18, "y": 4}, "max": [20, 6] }
+          ]
+        }
+      ],
+      "cuts": []
+    }"#;
+
     const PRESET_COUPLED_STRATIFIED: &str =
         include_str!("../../site/assets/presets/coupled-ild-crossover.json");
 
@@ -1765,6 +1764,25 @@ mod tests {
                 "{name}: terminal currents sum to {injected} A against a port current of {port} A"
             );
         }
+    }
+
+    #[test]
+    fn resistance_geometry_echoes_terminals_as_pairs() {
+        let out = execute_json(PRESET_MAP_FORM_TERMINALS).unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["geometry"]["layers"][0]["terminals"],
+            serde_json::json!([
+                { "kind": "edge", "name": "src", "start": [0, 0], "end": [0, 10] },
+                { "kind": "rect", "name": "load", "min": [18, 4], "max": [20, 6] }
+            ])
+        );
+        assert!(
+            out.contains(
+                r#""terminals":[{"kind":"edge","name":"src","start":[0,0],"end":[0,10]},{"kind":"rect","name":"load","min":[18,4],"max":[20,6]}]}"#
+            ),
+            "terminal echo changed: {out}"
+        );
     }
 
     #[test]
