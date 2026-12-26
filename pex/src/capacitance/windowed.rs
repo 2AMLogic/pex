@@ -69,9 +69,10 @@
 //!
 //! # Result and order
 //!
-//! [`Windowed::conductors`] is sorted by ID, and panels are put in an order
-//! of their own before anything is summed, so the same shapes drawn in any
-//! order give the same result bit for bit. A [`Windowed`] holds no panel
+//! Conductor IDs must be unique so that each row and dropped pair is
+//! unambiguous. [`Windowed::conductors`] is sorted by ID, and panels are
+//! ordered by conductor and vertices before anything is summed. The same
+//! shapes drawn in any order give the same result bit for bit. A [`Windowed`] holds no panel
 //! charges. [`pex::rc`](crate::rc) takes the charge of every panel of every
 //! window as it is solved, in that order, and files it at once under the
 //! node that holds the panel ([windowed](crate::rc#windows)), so the same
@@ -208,6 +209,8 @@ pub enum WindowError {
     InvalidHalo(f64),
     /// `section_um` is not positive, or is NaN.
     InvalidSection(f64),
+    /// Two conductors of the input mesh have the same ID.
+    DuplicateConductorId { conductor: String },
     /// A check of the mesh or a solve failed. Panel indices are those of the
     /// input mesh; `conductor` names the conductor whose window failed, and
     /// is `None` for a fault of the whole mesh.
@@ -231,6 +234,10 @@ impl fmt::Display for WindowError {
         match self {
             Self::InvalidHalo(halo) => write!(f, "halo_um must not be negative, got {halo}"),
             Self::InvalidSection(side) => write!(f, "section_um must be positive, got {side}"),
+            Self::DuplicateConductorId { conductor } => write!(
+                f,
+                "the panel mesh holds conductor {conductor:?} more than once"
+            ),
             Self::Solve {
                 conductor: Some(conductor),
                 error,
@@ -279,9 +286,9 @@ pub(crate) enum Dielectric<'a> {
 /// # Errors
 ///
 /// An invalid [`WindowControl`], every fault [`solve`](super::solve) finds
-/// in the medium, the settings and the mesh, a window above the dense limit
-/// or one that does not solve, and an assembled matrix that breaks an
-/// invariant are each a [`WindowError`].
+/// in the medium, the settings and the mesh, a repeated conductor ID,
+/// a window above the dense limit or one that does not solve, and an
+/// assembled matrix that breaks an invariant are each a [`WindowError`].
 pub fn solve_windowed(
     panels: &PanelMesh,
     medium: &Medium,
@@ -289,7 +296,7 @@ pub fn solve_windowed(
     control: &SolveControl,
 ) -> Result<Windowed, WindowError> {
     solve_retaining(
-        panels,
+        &OrderedMesh::new(panels)?,
         &Dielectric::Homogeneous(medium),
         window,
         control,
@@ -312,12 +319,72 @@ pub fn solve_windowed_stratified(
     control: &SolveControl,
 ) -> Result<Windowed, WindowError> {
     solve_retaining(
-        panels,
+        &OrderedMesh::new(panels)?,
         &Dielectric::Stratified(medium),
         window,
         control,
         |_, _, _| {},
     )
+}
+
+/// The canonical order shared by the window solves and the RC join.
+pub(crate) struct OrderedMesh<'a> {
+    panels: &'a PanelMesh,
+    /// Input conductor indices in ID order.
+    names: Vec<usize>,
+    /// Matrix row of each input conductor.
+    pub(crate) rank: Vec<usize>,
+    /// Input panel indices in conductor and vertex order.
+    pub(crate) panel_order: Vec<usize>,
+}
+
+impl<'a> OrderedMesh<'a> {
+    pub(crate) fn new(panels: &'a PanelMesh) -> Result<Self, WindowError> {
+        let mut names: Vec<usize> = (0..panels.conductors.len()).collect();
+        names.sort_by(|&a, &b| panels.conductors[a].cmp(&panels.conductors[b]));
+        for pair in names.windows(2) {
+            if panels.conductors[pair[0]] == panels.conductors[pair[1]] {
+                return Err(WindowError::DuplicateConductorId {
+                    conductor: panels.conductors[pair[0]].clone(),
+                });
+            }
+        }
+        let mut rank = vec![0; names.len()];
+        for (place, &conductor) in names.iter().enumerate() {
+            rank[conductor] = place;
+        }
+        // Check the indices before using them to order the panels.
+        for (index, panel) in panels.panels.iter().enumerate() {
+            if panel.conductor >= rank.len() {
+                return Err(WindowError::Solve {
+                    conductor: None,
+                    error: SolveError::UnknownConductor {
+                        panel: index,
+                        conductor: panel.conductor,
+                    },
+                });
+            }
+        }
+        let mut panel_order: Vec<usize> = (0..panels.panels.len()).collect();
+        panel_order.sort_by(|&a, &b| {
+            let (p, q) = (&panels.panels[a], &panels.panels[b]);
+            rank[p.conductor].cmp(&rank[q.conductor]).then_with(|| {
+                p.vertices
+                    .iter()
+                    .flatten()
+                    .zip(q.vertices.iter().flatten())
+                    .map(|(x, y)| x.total_cmp(y))
+                    .find(|order| order.is_ne())
+                    .unwrap_or_else(|| p.vertices.len().cmp(&q.vertices.len()))
+            })
+        });
+        Ok(Self {
+            panels,
+            names,
+            rank,
+            panel_order,
+        })
+    }
 }
 
 /// [`solve_windowed`] or [`solve_windowed_stratified`] by `dielectric`,
@@ -330,7 +397,7 @@ pub fn solve_windowed_stratified(
 /// so the same shapes drawn in any order give the same calls with the same
 /// bits.
 pub(crate) fn solve_retaining(
-    panels: &PanelMesh,
+    mesh: &OrderedMesh<'_>,
     dielectric: &Dielectric<'_>,
     window: &WindowControl,
     control: &SolveControl,
@@ -353,7 +420,7 @@ pub(crate) fn solve_retaining(
                 }
             };
             windowed(
-                panels,
+                mesh,
                 window,
                 control,
                 ground,
@@ -372,7 +439,7 @@ pub(crate) fn solve_retaining(
             };
             if medium.bounds.is_empty() {
                 return windowed(
-                    panels,
+                    mesh,
                     window,
                     control,
                     medium.ground,
@@ -382,7 +449,7 @@ pub(crate) fn solve_retaining(
                 );
             }
             windowed(
-                panels,
+                mesh,
                 window,
                 control,
                 medium.ground,
@@ -444,7 +511,7 @@ fn of_input(error: SolveError, input: &[usize]) -> SolveError {
 }
 
 fn windowed(
-    panels: &PanelMesh,
+    mesh: &OrderedMesh<'_>,
     window: &WindowControl,
     control: &SolveControl,
     ground: Option<f64>,
@@ -458,6 +525,12 @@ fn windowed(
     if window.section_um.is_nan() || window.section_um <= 0.0 {
         return Err(WindowError::InvalidSection(window.section_um));
     }
+    let OrderedMesh {
+        panels,
+        names,
+        rank,
+        panel_order: input,
+    } = mesh;
     let (facets, images) =
         validated(panels, control, ground, layered, usize::MAX).map_err(|error| {
             WindowError::Solve {
@@ -466,31 +539,10 @@ fn windowed(
             }
         })?;
 
-    // Canonical order: conductors by ID, then panels by conductor and
-    // vertices, so that nothing below depends on the order of the input.
-    let mut names: Vec<usize> = (0..panels.conductors.len()).collect();
-    names.sort_by(|&a, &b| panels.conductors[a].cmp(&panels.conductors[b]));
-    let mut rank = vec![0; names.len()];
-    for (place, &conductor) in names.iter().enumerate() {
-        rank[conductor] = place;
-    }
     let conductors: Vec<String> = names
         .iter()
         .map(|&i| panels.conductors[i].clone())
         .collect();
-    let mut input: Vec<usize> = (0..facets.len()).collect();
-    input.sort_by(|&a, &b| {
-        let (p, q) = (&panels.panels[a], &panels.panels[b]);
-        rank[p.conductor].cmp(&rank[q.conductor]).then_with(|| {
-            p.vertices
-                .iter()
-                .flatten()
-                .zip(q.vertices.iter().flatten())
-                .map(|(x, y)| x.total_cmp(y))
-                .find(|order| order.is_ne())
-                .unwrap_or_else(|| p.vertices.len().cmp(&q.vertices.len()))
-        })
-    });
     let owner: Vec<usize> = input
         .iter()
         .map(|&i| rank[panels.panels[i].conductor])

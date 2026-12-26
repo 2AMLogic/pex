@@ -44,16 +44,18 @@
 //! The ground sum gives the node's capacitor to ground.
 //!
 //! A node `k` of net `i` shares its coupling to net `j` among the nodes
-//! of `j` in proportion to their coupling back to `i`. Let `K_m` be the
-//! sum of `c_p'i` over the panels `p'` of node `m` of `j`, and `K_j` the
-//! sum of `K_m` over the nodes of `j`. The branch from `k` to `m` is
+//! of `j` in proportion to their coupling back to `i`. Let `K_k` and
+//! `K_m` be the shares of nodes `k` and `m` against the other net, and
+//! `K_i` and `K_j` their sums over each net. The branch from `k` to `m` is
 //!
 //! ```text
-//!   C_km = ( Σ_p∈k c_pj ) K_m / K_j                                  (2)
+//!   C_km = K_k K_m / ((K_i + K_j) / 2)                              (2)
 //! ```
 //!
-//! so the branches between the two nets sum to the coupling of the panels
-//! of `i`, minus the entry of the Maxwell matrix in row `i`, column `j`.
+//! Reciprocity gives `K_i = K_j` before rounding. Using their mean keeps
+//! the branch independent of net order even when rounding changes the two
+//! sums by different amounts. The branches sum to the coupling, minus the
+//! entry of the Maxwell matrix in row `i`, column `j`, up to that roundoff.
 //! Summed over the nodes of each net, the capacitances are the Maxwell
 //! matrix, and the nodal capacitance matrix of the network passes
 //! [`verify::capacitance`](crate::verify::capacitance). The charges tell
@@ -224,8 +226,8 @@
 //! The result, a [`WindowedExtraction`], holds the [`Extraction`] and the
 //! [`Windowed`] solve: its matrix over every conductor of the mesh, and
 //! the pairs whose coupling the halo dropped, by conductor through
-//! [`Windowed::dropped_pairs`]. Nothing of the dense path changes: with a
-//! [`Maxwell`] the network is built as [above](#network).
+//! [`Windowed::dropped_pairs`]. Both paths use the branch calculation
+//! [above](#network).
 //!
 //! A window solve holds one section of one conductor at one volt, every
 //! other panel of the window at zero, and gives the charge of each panel
@@ -277,9 +279,11 @@
 //! sections of 2.5 and 1 µm; a two-layer net beside a victim, in one
 //! dielectric and in slabs; and four lines in dielectric slabs in sections
 //! of 2 µm; and two wires 1 mm apart, whose panel shares include negative
-//! ones at roundoff. The largest relative difference measured is 8.6e-15. The same
-//! shapes in another order give the same network bit for bit, and the nets
-//! in another order the same elements by node name, within 2.0e-16. With
+//! ones at roundoff. The largest relative difference measured is 8.6e-15.
+//! The same shapes in another order give the same network bit for bit,
+//! including two strips sharing a via landing. Reversing two unequal wires
+//! 1 mm apart gives identical elements by node name in both joins, even
+//! when the two nets lose different amounts to rounding. With
 //! a finite halo the capacitances summed over the nodes of each net are
 //! the windowed matrix of the result within 1e-9 of its largest diagonal
 //! entry: at halos of 1.5 and 0.5 µm, where the asymmetry of the estimates
@@ -425,12 +429,12 @@
 //! assert!((ground - windowed.solve.matrix[0][0]).abs() < 1e-12 * ground);
 //! ```
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
-use crate::capacitance::windowed::{solve_retaining, Dielectric};
+use crate::capacitance::windowed::{solve_retaining, Dielectric, OrderedMesh};
 use crate::capacitance::{
-    Maxwell, Medium, Panel, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
-    WindowError, Windowed,
+    Maxwell, Medium, Panel, PanelMesh, SolveControl, StratifiedMedium, WindowControl, WindowError,
+    Windowed,
 };
 use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
@@ -1094,12 +1098,15 @@ impl Filing {
         self,
         layout: &Layout,
         node_of: &[Option<(usize, usize)>],
+        panel_order: &[usize],
         shares: &mut Shares,
         floor: f64,
     ) -> BTreeMap<(usize, usize), f64> {
-        for (own, node) in self.own.into_iter().zip(node_of) {
-            if let &Some((i, k)) = node {
-                shares.ground[layout.offsets[i] + k] += rounded(own, floor);
+        // Several shapes can contribute to the same node, e.g. a via
+        // landing. Sum in the solver's order even across those shapes.
+        for &p in panel_order {
+            if let Some((i, k)) = node_of[p] {
+                shares.ground[layout.offsets[i] + k] += rounded(self.own[p], floor);
             }
         }
         let mut added = BTreeMap::new();
@@ -1128,14 +1135,13 @@ fn join_windowed(
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
-    // Nets, rows of the matrix and dropped pairs all go by ID.
-    let mut ids = HashSet::new();
-    if let Some(id) = panels.conductors.iter().find(|id| !ids.insert(id.as_str())) {
-        return Err(Error::DuplicateConductorId {
-            conductor: id.clone(),
-        });
-    }
-    let (net_of_conductor, _) = conductors(&nets, panels)?;
+    let mesh = OrderedMesh::new(panels).map_err(|error| match error {
+        WindowError::DuplicateConductorId { conductor } => {
+            Error::DuplicateConductorId { conductor }
+        }
+        other => Error::Window(other),
+    })?;
+    let (net_of_conductor, conductor_of) = conductors(&nets, panels)?;
     let layout = Layout::new(&nets);
 
     // The node of every panel of a net is found before any window is
@@ -1143,17 +1149,7 @@ fn join_windowed(
     let metres = dbu_um * MICROMETRE;
     let mut node_of = vec![None; panels.panels.len()];
     for (p, panel) in panels.panels.iter().enumerate() {
-        // The solver's own check, needed before the index is used.
-        let Some(&net) = net_of_conductor.get(panel.conductor) else {
-            return Err(Error::Window(WindowError::Solve {
-                conductor: None,
-                error: SolveError::UnknownConductor {
-                    panel: p,
-                    conductor: panel.conductor,
-                },
-            }));
-        };
-        let Some(i) = net else {
+        let Some(i) = net_of_conductor[panel.conductor] else {
             continue;
         };
         let [x, y, _] = panel.centroid;
@@ -1164,7 +1160,7 @@ fn join_windowed(
     // do not depend on the order of the shapes.
     let mut shares = Shares::new(&layout);
     let mut filing = Filing::new(panels.panels.len());
-    let solve = solve_retaining(panels, dielectric, window, control, |excited, p, charge| {
+    let solve = solve_retaining(&mesh, dielectric, window, control, |excited, p, charge| {
         let (Some(j), Some(_)) = (net_of_conductor[excited], node_of[p]) else {
             return;
         };
@@ -1179,23 +1175,13 @@ fn join_windowed(
 
     // The matrix follows the conductors in byte order: `sorted[n]` is the
     // row of net `n`.
-    let nets_by_id: HashMap<&str, usize> = nets
-        .iter()
-        .enumerate()
-        .map(|(n, net)| (net.conductor, n))
-        .collect();
-    let mut sorted = vec![0; nets.len()];
-    for (place, id) in solve.conductors.iter().enumerate() {
-        if let Some(&n) = nets_by_id.get(id.as_str()) {
-            sorted[n] = place;
-        }
-    }
+    let sorted: Vec<usize> = conductor_of.iter().map(|&c| mesh.rank[c]).collect();
     let floor = SHARE_FLOOR
         * sorted
             .iter()
             .map(|&s| solve.matrix[s][s])
             .fold(0.0, f64::max);
-    let rounding = filing.finish(&layout, &node_of, &mut shares, floor);
+    let rounding = filing.finish(&layout, &node_of, &mesh.panel_order, &mut shares, floor);
     combine(
         &nets,
         &layout,
@@ -1318,8 +1304,8 @@ fn finish(
             elements.push(Element::capacitance(&nodes[k].name, None, c));
         }
     }
-    // Between nets `i` and `j`, the branch from `k` to `m` is (2): the
-    // coupling at `k` times the part of it that `m` carries.
+    // Use both rounded totals in (2) so exchanging the nets gives the
+    // same branches even when they lost different amounts to roundoff.
     for (&(i, j), to_ij) in &shares.coupling {
         if i > j {
             continue;
@@ -1330,10 +1316,12 @@ fn finish(
         let Some(to_ji) = shares.coupling.get(&(j, i)) else {
             continue;
         };
-        let total: f64 = to_ji.iter().sum();
-        if total <= 0.0 {
+        let from_i: f64 = to_ij.iter().sum();
+        let from_j: f64 = to_ji.iter().sum();
+        if from_i <= 0.0 || from_j <= 0.0 {
             continue;
         }
+        let total = from_i.midpoint(from_j);
         for (k, &c_k) in to_ij.iter().enumerate() {
             for (m, &c_m) in to_ji.iter().enumerate() {
                 let value = c_k * c_m / total;

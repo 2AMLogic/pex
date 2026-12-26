@@ -480,6 +480,70 @@ fn a_complete_window_rounds_panel_shares_as_the_dense_join() {
     }
 }
 
+/// Unequal wires 1 mm apart lose different amounts to panel rounding.
+/// The weak branches must agree by name even when the nets trade places.
+#[test]
+fn weak_coupling_is_independent_of_net_order() {
+    let a = sheet("a", 0.0, 10.0, 1.0, 2.5);
+    let b = sheet("b", 1000.0, 6.0, 0.5, 2.5);
+    let nets = [
+        Net {
+            conductor: "a",
+            sheet: &a,
+        },
+        Net {
+            conductor: "b",
+            sheet: &b,
+        },
+    ];
+    let reversed = [nets[1], nets[0]];
+    let mut shapes = vec![
+        rect_shape("a", 0.0, 0.0, 10.0, 1.0),
+        rect_shape("b", 0.0, 1000.0, 6.0, 1000.5),
+    ];
+    let panels = cut(shapes.clone(), 1.0, SurfaceConvention::FiniteThickness);
+    let maxwell = dense(&panels, &GROUNDED);
+    let dense_ab = extract(&nets, &panels, &maxwell, DBU_UM).unwrap();
+    let dense_ba = extract(&reversed, &panels, &maxwell, DBU_UM).unwrap();
+
+    // The finite halo sees both nets but excludes a third, quiet wire.
+    shapes.push(rect_shape("quiet", 0.0, 3000.0, 10.0, 3001.0));
+    let with_quiet = cut(shapes, 1.0, SurfaceConvention::FiniteThickness);
+    for (mesh, halo) in [(&panels, f64::INFINITY), (&with_quiet, 1002.0)] {
+        let run = |order: &[Net<'_>]| {
+            let found = extract_windowed(
+                order,
+                mesh,
+                &GROUNDED,
+                &window(halo, 2.5),
+                &SolveControl::default(),
+                DBU_UM,
+            )
+            .unwrap();
+            check(&found.extraction.network);
+            let ids = order
+                .iter()
+                .map(|net| net.conductor.to_owned())
+                .collect::<Vec<_>>();
+            sums_to_matrix(&found, &ids);
+            found
+        };
+        let ab = run(&nets);
+        let ba = run(&reversed);
+        assert_eq!(ab.solve, ba.solve);
+        assert_eq!(ab.solve.complete, halo.is_infinite());
+        assert_eq!(
+            elements(&ab.extraction.network),
+            elements(&ba.extraction.network)
+        );
+        let error_ab = difference(&dense_ab.network, &ab.extraction.network);
+        let error_ba = difference(&dense_ba.network, &ba.extraction.network);
+        println!("unequal wires, halo {halo} um, against dense: {error_ab:.2e}, {error_ba:.2e}");
+        assert!(error_ab <= TOLERANCE && error_ba <= TOLERANCE);
+    }
+    assert_eq!(elements(&dense_ab.network), elements(&dense_ba.network));
+}
+
 /// A mesh built by hand, which the mesher's checks never saw: a panel of a
 /// conductor beyond the list, and an ID held twice.
 #[test]
@@ -850,6 +914,17 @@ fn the_faults_of_the_nets_and_of_the_control_are_those_of_the_dense_path() {
     ));
 }
 
+/// The elements in network order, with the exact bits of each value.
+fn bits(found: &WindowedExtraction) -> Vec<(u64, String, Option<String>)> {
+    found
+        .extraction
+        .network
+        .elements()
+        .iter()
+        .map(|e| (e.kind.value().to_bits(), e.a.clone(), e.b.clone()))
+        .collect()
+}
+
 #[test]
 fn the_network_does_not_depend_on_the_order_of_the_shapes_or_of_the_nets() {
     let shapes = bus(4, 4.0, 0.5, 1.0);
@@ -867,16 +942,6 @@ fn the_network_does_not_depend_on_the_order_of_the_shapes_or_of_the_nets() {
             DBU_UM,
         )
         .unwrap()
-    };
-    // The elements as bits and names.
-    let bits = |found: &WindowedExtraction| {
-        found
-            .extraction
-            .network
-            .elements()
-            .iter()
-            .map(|e| (e.kind.value().to_bits(), e.a.clone(), e.b.clone()))
-            .collect::<Vec<_>>()
     };
     let first = run(&shapes, &nets(&ids, &sheets));
     let mut shuffled: Vec<Shape> = [3, 0, 2, 1].map(|i| shapes[i].clone()).to_vec();
@@ -1097,6 +1162,40 @@ mod multilayer {
             vec![run(0, 0.0, 99.0, 1.5).left("v_in").right("v_out")],
             vec![(0, 49.5, 0.0)],
         )
+    }
+
+    #[test]
+    fn a_shared_via_landing_is_independent_of_shape_order() {
+        // Both M1 strips contribute ground capacitance to the same landing.
+        let mut runs = [
+            run(0, 0.0, 2.4, 0.0).left("a_in"),
+            run(0, 2.6, 5.0, 0.0).right("a_out"),
+            run(1, 1.5, 3.5, 0.0),
+        ];
+        let extraction = build(&runs, &[(0, 2.5, 0.0)], 0.5);
+        let nets = [MultilayerNet {
+            conductor: "a",
+            extraction: &extraction,
+        }];
+        let join = |runs: &[Run]| {
+            extract_windowed_multilayer(
+                &nets,
+                &mesh_of(&[("a", runs)], 0.25),
+                &GROUNDED,
+                &window(1.5, 2.5),
+                &SolveControl::default(),
+                process(),
+                DBU_UM,
+            )
+            .unwrap()
+        };
+        let first = join(&runs);
+        runs.swap(0, 1);
+        let swapped = join(&runs);
+        check(&first.extraction.network);
+        sums_to_matrix(&first, &["a".into()]);
+        assert_eq!(bits(&first), bits(&swapped));
+        assert_eq!(first, swapped);
     }
 
     #[test]
