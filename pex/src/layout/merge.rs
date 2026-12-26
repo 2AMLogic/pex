@@ -2,63 +2,15 @@
 //! their shapes. Private to [`pex::layout`](super), whose documentation
 //! states the rules; the steps are those of the [Merge](super#merge) section of its documentation.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bias::Region;
 use crate::capacitance::orient;
+use crate::fraction::Fraction;
 use crate::groups::Groups;
 use crate::resistance::{validate_region_with, Point, RegionError, Segment};
 
 use super::{on_segment, Error, Shape};
-
-/// An exact rational height, `num / den` with `den > 0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Fraction {
-    num: i128,
-    den: i128,
-}
-
-impl Fraction {
-    fn new(num: i128, den: i128) -> Self {
-        debug_assert!(den > 0);
-        Self { num, den }
-    }
-
-    /// Height of `segment` at `twice_x / 2`, which lies between its
-    /// endpoints.
-    fn at(segment: Segment, twice_x: i128) -> Self {
-        let dx = i128::from(segment.b.x - segment.a.x);
-        let dy = i128::from(segment.b.y - segment.a.y);
-        let num = 2 * i128::from(segment.a.y) * dx + dy * (twice_x - 2 * i128::from(segment.a.x));
-        if dx > 0 {
-            Self::new(num, 2 * dx)
-        } else {
-            Self::new(-num, -2 * dx)
-        }
-    }
-
-    /// Half the integer `twice`, as a height.
-    fn half(twice: i64) -> Self {
-        Self::new(i128::from(twice), 2)
-    }
-
-    fn is_below(self, other: Self) -> bool {
-        self.num * other.den < other.num * self.den
-    }
-}
-
-impl Ord for Fraction {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.num * other.den).cmp(&(other.num * self.den))
-    }
-}
-
-impl PartialOrd for Fraction {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
 type Key = (i64, i64);
 
@@ -187,10 +139,7 @@ impl Slab {
     /// right: the shapes above the last atom lower than `y`. No atom
     /// spans the slab at `y` itself.
     fn covering_at(&self, y: Fraction, side: usize) -> &[usize] {
-        let below = self.height[side]
-            .iter()
-            .take_while(|&&h| h.is_below(y))
-            .count();
+        let below = self.height[side].iter().take_while(|&h| *h < y).count();
         below
             .checked_sub(1)
             .and_then(|i| self.covering.get(i))
@@ -368,8 +317,8 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
         let (left, right) = (i128::from(xs[k]), i128::from(xs[k + 1]));
         let middle = left + right;
         slab.atoms.sort_by(|&a, &b| {
-            Fraction::at(unique[a].segment(), middle)
-                .cmp(&Fraction::at(unique[b].segment(), middle))
+            Fraction::at_half(unique[a].segment(), middle)
+                .cmp(&Fraction::at_half(unique[b].segment(), middle))
                 .then(a.cmp(&b))
         });
         counts.fill(0);
@@ -378,8 +327,8 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
             if pos > 0 {
                 let (previous, atom) = (&unique[slab.atoms[pos - 1]], &unique[i]);
                 let band = &slab.covering[pos - 1];
-                let apart = Fraction::at(previous.segment(), middle)
-                    .is_below(Fraction::at(atom.segment(), middle));
+                let apart = Fraction::at_half(previous.segment(), middle)
+                    < Fraction::at_half(atom.segment(), middle);
                 // The band of metal above the previous atom joins the
                 // shapes covering it, its own and this atom's.
                 if apart && !band.is_empty() {
@@ -414,8 +363,8 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Merged, E
             }
             slab.covering.push(members.clone());
             let segment = unique[i].segment();
-            slab.height[0].push(Fraction::at(segment, 2 * left));
-            slab.height[1].push(Fraction::at(segment, 2 * right));
+            slab.height[0].push(Fraction::at_half(segment, 2 * left));
+            slab.height[1].push(Fraction::at_half(segment, 2 * right));
         }
     }
 

@@ -606,6 +606,7 @@ use std::f64::consts::PI;
 use std::fmt;
 
 use crate::bias;
+use crate::fraction::Fraction;
 use crate::resistance::{
     contains, name_of, twice_area, validate_region, Extent, RegionError, Segment,
 };
@@ -898,60 +899,17 @@ impl Error {
     }
 }
 
-/// An exact rational height on a slab boundary, `num / den` with `den > 0`.
-/// Coordinates are bounded by `2^40`, so a numerator is below `2^83` and a
-/// denominator below `2^41`, and every product of two of them fits an
-/// `i128`.
-#[derive(Debug, Clone, Copy)]
-struct Fraction {
-    num: i128,
-    den: i128,
-}
-
-impl Fraction {
-    /// Height of `segment` at `x`, which lies between its endpoints.
-    fn of(segment: &Segment, x: i64) -> Self {
-        let dx = i128::from(segment.b.x - segment.a.x);
-        let dy = i128::from(segment.b.y - segment.a.y);
-        let num = i128::from(segment.a.y) * dx + dy * i128::from(x - segment.a.x);
-        if dx > 0 {
-            Self { num, den: dx }
-        } else {
-            Self {
-                num: -num,
-                den: -dx,
-            }
+/// The height of a band as `f64`. Zero is an apex, where the two edges of a
+/// band meet exactly. A height too small for `f64` to tell from zero is
+/// lost geometry, and a negative one cannot occur.
+fn height(fraction: Fraction) -> Result<f64, ()> {
+    match fraction.num.cmp(&0) {
+        Ordering::Equal => Ok(0.0),
+        Ordering::Greater => {
+            let height = fraction.to_f64();
+            (height > 0.0).then_some(height).ok_or(())
         }
-    }
-
-    /// `self - other`.
-    fn minus(self, other: Self) -> Self {
-        Self {
-            num: self.num * other.den - other.num * self.den,
-            den: self.den * other.den,
-        }
-    }
-
-    fn to_f64(self) -> f64 {
-        self.num as f64 / self.den as f64
-    }
-
-    /// The height as `f64`. Zero is an apex, where the two edges of a band
-    /// meet exactly. A height too small for `f64` to tell from zero is
-    /// lost geometry, and a negative one cannot occur.
-    fn height(self) -> Result<f64, ()> {
-        match self.num.cmp(&0) {
-            Ordering::Equal => Ok(0.0),
-            Ordering::Greater => {
-                let height = self.to_f64();
-                (height > 0.0).then_some(height).ok_or(())
-            }
-            Ordering::Less => Err(()),
-        }
-    }
-
-    fn cmp(self, other: Self) -> Ordering {
-        (self.num * other.den).cmp(&(other.num * self.den))
+        Ordering::Less => Err(()),
     }
 }
 
@@ -988,8 +946,8 @@ impl Band {
     /// Heights of the band at `x0` and `x1`, in database units.
     fn heights(&self) -> Result<[f64; 2], ()> {
         Ok([
-            self.upper[0].minus(self.lower[0]).height()?,
-            self.upper[1].minus(self.lower[1]).height()?,
+            height(self.upper[0].minus(self.lower[0]))?,
+            height(self.upper[1].minus(self.lower[1]))?,
         ])
     }
 
@@ -1122,9 +1080,9 @@ impl Prepared {
             .flatten()
             .filter(|s| s.a.x != s.b.x)
             .filter(|s| s.a.x.min(s.b.x) <= x0 && x1 <= s.a.x.max(s.b.x))
-            .map(|s| [Fraction::of(s, x0), Fraction::of(s, x1)])
+            .map(|s| [Fraction::at(*s, x0), Fraction::at(*s, x1)])
             .collect();
-        edges.sort_by(|a, b| a[0].cmp(b[0]).then(a[1].cmp(b[1])));
+        edges.sort_by(|a, b| a[0].cmp(&b[0]).then(a[1].cmp(&b[1])));
         let (pairs, unpaired) = edges.as_chunks::<2>();
         debug_assert!(
             unpaired.is_empty(),
@@ -1151,7 +1109,7 @@ impl Prepared {
     /// columns next to it are graded towards. A side the metal continues
     /// across has none, and is a seam.
     fn on_vertical_edge(&self, x: i64, lower: &Fraction, upper: &Fraction) -> bool {
-        lower.cmp(*upper) == Ordering::Less
+        lower < upper
             && self.vertical.get(&x).is_some_and(|spans| {
                 spans.iter().any(|&[low, high]| {
                     i128::from(low) * upper.den < upper.num
