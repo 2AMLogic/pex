@@ -12,4 +12,5 @@ pub mod spice;
 pub mod stackup;
 pub mod verify;
 
+mod fraction;
 mod groups;

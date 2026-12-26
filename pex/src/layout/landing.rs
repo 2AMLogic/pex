@@ -15,91 +15,36 @@
 
 use std::collections::BTreeSet;
 
+use crate::fraction::Fraction;
 use crate::resistance::{footprint_reaches, Point, Segment};
 
-/// An exact rational, `num / den` with `den > 0`.
-#[derive(Debug, Clone, Copy)]
-struct Fraction {
-    num: i128,
-    den: i128,
+/// `n . (x, height)`, for an integer axis `n` and an integer `x`.
+fn dot(n: (i128, i128), x: &Fraction, height: &Fraction) -> Fraction {
+    Fraction::new(
+        n.0 * x.num * height.den + n.1 * height.num * x.den,
+        x.den * height.den,
+    )
 }
 
-impl Fraction {
-    fn new(num: i128, den: i128) -> Self {
-        debug_assert!(den > 0);
-        Self { num, den }
+/// The larger of two projections that share a denominator, as the two ends
+/// of one edge on an axis do. Only the numerators are compared: the product
+/// the ordering takes on two projections is too large for an `i128`.
+fn farther(a: Fraction, b: Fraction) -> Fraction {
+    debug_assert_eq!(a.den, b.den);
+    if a.num >= b.num {
+        a
+    } else {
+        b
     }
+}
 
-    fn of(x: i64) -> Self {
-        Self::new(i128::from(x), 1)
-    }
-
-    /// Height of `segment` at the integer `x`, which lies between its
-    /// endpoints: a numerator below `2^83` over a denominator below
-    /// `2^41`, so two of them compare exactly.
-    fn at(segment: Segment, x: i64) -> Self {
-        let dx = i128::from(segment.b.x - segment.a.x);
-        let dy = i128::from(segment.b.y - segment.a.y);
-        let num = i128::from(segment.a.y) * dx + dy * i128::from(x - segment.a.x);
-        if dx > 0 {
-            Self::new(num, dx)
-        } else {
-            Self::new(-num, -dx)
-        }
-    }
-
-    /// `n . (x, height)`, for an integer axis `n` and an integer `x`.
-    fn dot(n: (i128, i128), x: &Self, height: &Self) -> Self {
-        Self::new(
-            n.0 * x.num * height.den + n.1 * height.num * x.den,
-            x.den * height.den,
-        )
-    }
-
-    fn minus(self, other: Self) -> Self {
-        Self::new(
-            self.num * other.den - other.num * self.den,
-            self.den * other.den,
-        )
-    }
-
-    /// The smaller of two heights.
-    fn lower(self, other: Self) -> Self {
-        if self.num * other.den <= other.num * self.den {
-            self
-        } else {
-            other
-        }
-    }
-
-    /// The larger of two heights.
-    fn higher(self, other: Self) -> Self {
-        if self.num * other.den >= other.num * self.den {
-            self
-        } else {
-            other
-        }
-    }
-
-    /// The larger of two projections that share a denominator, as the two
-    /// ends of one edge on an axis do.
-    fn farther(self, other: Self) -> Self {
-        debug_assert_eq!(self.den, other.den);
-        if self.num >= other.num {
-            self
-        } else {
-            other
-        }
-    }
-
-    /// The smaller of two projections that share a denominator.
-    fn nearer(self, other: Self) -> Self {
-        debug_assert_eq!(self.den, other.den);
-        if self.num <= other.num {
-            self
-        } else {
-            other
-        }
+/// The smaller of two projections that share a denominator.
+fn nearer(a: Fraction, b: Fraction) -> Fraction {
+    debug_assert_eq!(a.den, b.den);
+    if a.num <= b.num {
+        a
+    } else {
+        b
     }
 }
 
@@ -173,11 +118,7 @@ impl Patch {
                 .filter(|s| s.a.x != s.b.x && s.a.x.min(s.b.x) <= x0 && x1 <= s.a.x.max(s.b.x))
                 .map(|s| (Fraction::at(*s, x0), Fraction::at(*s, x1), *s))
                 .collect();
-            crossing.sort_by(|a, b| {
-                (a.0.num * b.0.den)
-                    .cmp(&(b.0.num * a.0.den))
-                    .then_with(|| (a.1.num * b.1.den).cmp(&(b.1.num * a.1.den)))
-            });
+            crossing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let (pairs, rest) = crossing.as_chunks::<2>();
             debug_assert!(
                 rest.is_empty(),
@@ -204,7 +145,7 @@ impl Patch {
         );
         let centre = self.centre();
         let separates = |n: (i128, i128), low, high| {
-            self.separates(n, low, high, Fraction::dot(n, &centre[0], &centre[1]))
+            self.separates(n, low, high, dot(n, &centre[0], &centre[1]))
         };
         // The slab bounds the band on x, its corners bound it on y, and
         // along the upward normal of either edge, the line of that edge
@@ -213,16 +154,16 @@ impl Patch {
         if separates((1, 0), a, b)
             || separates(
                 (0, 1),
-                l0.lower(l1).lower(u0.lower(u1)),
-                l0.higher(l1).higher(u0.higher(u1)),
+                l0.min(l1).min(u0.min(u1)),
+                l0.max(l1).max(u0.max(u1)),
             )
         {
             return false;
         }
         let (n, m) = (upward(lower), upward(upper));
-        let (lower_line, upper_line) = (Fraction::dot(n, &a, &l0), Fraction::dot(m, &a, &u0));
-        let far_above_lower = Fraction::dot(n, &a, &u0).farther(Fraction::dot(n, &b, &u1));
-        let far_below_upper = Fraction::dot(m, &a, &l0).nearer(Fraction::dot(m, &b, &l1));
+        let (lower_line, upper_line) = (dot(n, &a, &l0), dot(m, &a, &u0));
+        let far_above_lower = farther(dot(n, &a, &u0), dot(n, &b, &u1));
+        let far_below_upper = nearer(dot(m, &a, &l0), dot(m, &b, &l1));
         !(separates(n, lower_line, far_above_lower) || separates(m, far_below_upper, upper_line))
     }
 }
