@@ -717,6 +717,13 @@ pub struct Panel {
     pub centroid: [f64; 3],
 }
 
+impl Panel {
+    /// Derive the centroid from the same facet geometry used in a solve.
+    pub(crate) fn centroid_from_vertices(&self) -> Option<[f64; 3]> {
+        Facet::new(&self.vertices).map(|facet| facet.centroid)
+    }
+}
+
 /// Result of [`mesh`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelMesh {

@@ -544,6 +544,68 @@ fn weak_coupling_is_independent_of_net_order() {
     assert_eq!(elements(&dense_ab.network), elements(&dense_ba.network));
 }
 
+#[test]
+fn representable_coupling_survives_extreme_permittivities() {
+    let lines = [0, 1];
+    let panels = thin(bus(2, 4.0, 0.5, 1.0), 0.5);
+    let ids = ids(&lines);
+    let sheets = sheets(&lines, 4.0, 0.5, 1.0, 1.0);
+    let nets = nets(&ids, &sheets);
+    let reversed = [nets[1], nets[0]];
+    let reversed_ids = [ids[1].clone(), ids[0].clone()];
+    let control = SolveControl::default();
+    let window = window(0.75, 2.0);
+
+    // The branch values fit in f64, while multiplying the two shares
+    // before dividing underflows at the first scale and overflows at the second.
+    for epsilon_r in [1e-155, 1e175] {
+        let medium = Medium {
+            epsilon_r,
+            ..GROUNDED
+        };
+        let ab = extract_windowed(&nets, &panels, &medium, &window, &control, DBU_UM).unwrap();
+        assert!(ab.solve.matrix[0][1] < 0.0);
+        let error = sums_to_matrix(&ab, &ids);
+        println!("epsilon_r {epsilon_r:e}, relative error against the windowed matrix: {error:e}");
+        check(&ab.extraction.network);
+
+        let ba = extract_windowed(&reversed, &panels, &medium, &window, &control, DBU_UM).unwrap();
+        sums_to_matrix(&ba, &reversed_ids);
+        assert_eq!(
+            elements(&ab.extraction.network),
+            elements(&ba.extraction.network)
+        );
+    }
+}
+
+#[test]
+fn translated_panel_vertices_put_panels_off_the_resistance_sheet() {
+    let mut panels = thin(bus(1, 4.0, 0.5, 1.0), 0.5);
+    let sheet = sheet("n0000", 0.0, 4.0, 0.5, 1.0);
+    let nets = [Net {
+        conductor: "n0000",
+        sheet: &sheet,
+    }];
+    let window = window(1.5, 2.0);
+    let control = SolveControl::default();
+    let extract =
+        |panels: &PanelMesh| extract_windowed(&nets, panels, &GROUNDED, &window, &control, DBU_UM);
+    extract(&panels).unwrap();
+
+    for panel in &mut panels.panels {
+        for vertex in &mut panel.vertices {
+            vertex[0] += 20e-6;
+        }
+    }
+    // The translated panels still solve. Their cached centroids point to
+    // the original sheet, but the translated vertices lie well outside it.
+    solve_windowed(&panels, &GROUNDED, &window, &control).unwrap();
+    assert_eq!(
+        extract(&panels).unwrap_err(),
+        Error::PanelOffSheet { panel: 0 }
+    );
+}
+
 /// A mesh built by hand, which the mesher's checks never saw: a panel of a
 /// conductor beyond the list, and an ID held twice.
 #[test]
@@ -1196,6 +1258,37 @@ mod multilayer {
         sums_to_matrix(&first, &["a".into()]);
         assert_eq!(bits(&first), bits(&swapped));
         assert_eq!(first, swapped);
+    }
+
+    #[test]
+    fn the_vertices_supply_the_panel_height_for_layer_lookup() {
+        let runs = [
+            run(0, 0.0, 4.0, 0.0).left("a_in"),
+            run(1, 2.0, 6.0, 0.0).right("a_out"),
+        ];
+        let extraction = build(&runs, &[(0, 3.0, 0.0)], 1.0);
+        let nets = [MultilayerNet {
+            conductor: "a",
+            extraction: &extraction,
+        }];
+        let join = |panels: &PanelMesh| {
+            extract_windowed_multilayer(
+                &nets,
+                panels,
+                &GROUNDED,
+                &window(1.5, 2.0),
+                &SolveControl::default(),
+                process(),
+                DBU_UM,
+            )
+            .unwrap()
+        };
+        let mut panels = mesh_of(&[("a", &runs)], 0.5);
+        let original = join(&panels);
+        for panel in &mut panels.panels {
+            panel.centroid[2] = 0.0;
+        }
+        assert_eq!(original, join(&panels));
     }
 
     #[test]

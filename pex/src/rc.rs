@@ -238,11 +238,12 @@
 //! against net `j` when they were net `j`'s. Those shares are rounded
 //! panel by panel as in the dense join, so a negative share is kept aside
 //! until the matrix gives the roundoff of (1). The node of every panel of
-//! a net is found before the first window is solved. A panel of a
-//! conductor no net names files nothing, as a window that excites such a
-//! conductor. No table over conductors and panels is formed: what is kept
-//! is two sums a panel, the negative shares, one share a node and one
-//! vector a pair of nets that a window held together. The windows come in
+//! a net is found from its vertex-derived centroid before the first window
+//! is solved. A panel of a conductor no net names files nothing, as a
+//! window that excites such a conductor. No table over conductors and
+//! panels is formed. The join keeps two sums per panel, the negative shares,
+//! one share per node and one vector per pair of nets that a window held
+//! together. The windows come in
 //! the order of the solve, which does not depend on the order of the
 //! shapes, so the same shapes drawn in any order give the same network bit
 //! for bit.
@@ -433,8 +434,8 @@ use std::collections::BTreeMap;
 
 use crate::capacitance::windowed::{solve_retaining, Dielectric, OrderedMesh};
 use crate::capacitance::{
-    Maxwell, Medium, Panel, PanelMesh, SolveControl, StratifiedMedium, WindowControl, WindowError,
-    Windowed,
+    Maxwell, Medium, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
+    WindowError, Windowed,
 };
 use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
@@ -793,9 +794,9 @@ struct Part<'a> {
     links: Vec<(usize, usize, f64)>,
 }
 
-/// The node of net `n` that holds panel `p`, whose centroid is at `(x, y)`
-/// in coordinate units.
-type Locate<'a> = dyn Fn(usize, usize, &Panel, f64, f64) -> Result<usize, Error> + 'a;
+/// The node of net `n` that holds panel `p`, with its centroid at `(x, y)`
+/// in database units and height `z` in metres.
+type Locate<'a> = dyn Fn(usize, usize, f64, f64, f64) -> Result<usize, Error> + 'a;
 
 /// The resistive parts of the single-layer `nets`, and where a panel of a
 /// net lies in the sheet of the net.
@@ -813,8 +814,7 @@ fn sheets<'a>(nets: &[Net<'a>]) -> (Vec<Part<'a>>, Box<Locate<'a>>) {
             links: net.sheet.links().collect(),
         })
         .collect();
-    let locate = move |n: usize, p: usize, _: &Panel, x: f64, y: f64| match locators[n].locate(x, y)
-    {
+    let locate = move |n: usize, p: usize, x: f64, y: f64, _: f64| match locators[n].locate(x, y) {
         Some(Location::Unknown(k)) => Ok(k),
         Some(Location::Terminal(t)) => Ok(unknowns[n] + t),
         None => Err(Error::PanelOffSheet { panel: p }),
@@ -866,8 +866,7 @@ fn stitched<'a>(
             links: net.extraction.links().to_vec(),
         })
         .collect();
-    let locate = move |n: usize, p: usize, panel: &Panel, x: f64, y: f64| -> Result<usize, Error> {
-        let z = panel.centroid[2];
+    let locate = move |n: usize, p: usize, x: f64, y: f64, z: f64| -> Result<usize, Error> {
         let mut found: Option<(&str, usize)> = None;
         for (entry, [low, high]) in &entries[n] {
             if z < *low || z > *high {
@@ -1016,8 +1015,8 @@ fn join(
         let Some(i) = i else {
             continue;
         };
-        let [x, y, _] = panel.centroid;
-        let k = layout.offsets[i] + locate(i, p, panel, x / metres, y / metres)?;
+        let [x, y, z] = panel.centroid;
+        let k = layout.offsets[i] + locate(i, p, x / metres, y / metres, z)?;
         let mut own = 0.0;
         for &c in &conductor_of {
             own += maxwell.charges[c][p];
@@ -1152,8 +1151,14 @@ fn join_windowed(
         let Some(i) = net_of_conductor[panel.conductor] else {
             continue;
         };
-        let [x, y, _] = panel.centroid;
-        node_of[p] = Some((i, locate(i, p, panel, x / metres, y / metres)?));
+        let [x, y, z] =
+            panel
+                .centroid_from_vertices()
+                .ok_or(Error::Window(WindowError::Solve {
+                    conductor: None,
+                    error: SolveError::InvalidPanel { panel: p },
+                }))?;
+        node_of[p] = Some((i, locate(i, p, x / metres, y / metres, z)?));
     }
 
     // The windows come in the canonical order of the solve, so the shares
@@ -1324,7 +1329,10 @@ fn finish(
         let total = from_i.midpoint(from_j);
         for (k, &c_k) in to_ij.iter().enumerate() {
             for (m, &c_m) in to_ji.iter().enumerate() {
-                let value = c_k * c_m / total;
+                // Divide the larger share first. Its ratio to the mean is
+                // bounded by two, with the same evaluation in either net order.
+                let (larger, smaller) = if c_k >= c_m { (c_k, c_m) } else { (c_m, c_k) };
+                let value = (larger / total) * smaller;
                 if value > 0.0 {
                     let k = offsets[i] + k;
                     let m = offsets[j] + m;
