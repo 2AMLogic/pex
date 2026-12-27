@@ -10,6 +10,7 @@
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
 //!     [--max-cell <units>] [--threshold <s>]
+//!     [--windowed [--halo <um>] [--section <um>]]
 //!     [--design <name>] [--subckt <name>]
 //! ```
 //!
@@ -26,19 +27,27 @@
 //! no more than `--max-edge` micrometres, graded towards the edges
 //! `--edge-grading` times, and the sheets to cells no wider than
 //! `--max-cell` coordinate units; both are left unrefined by default. The
+//! capacitance is solved in one dense solve up to 8192 panels and, above
+//! them, window by window: every section of a net, a tile of `--section`
+//! micrometres, in a window of every panel within `--halo` micrometres of
+//! it. `--windowed` takes the windowed path below the limit too, so that
+//! the two can be compared; `--halo` and `--section` set its controls
+//! (5 and 10 by default; `inf` takes every panel, and leaves each net
+//! whole). The JSON summary says which path ran and, for the windowed
+//! one, its controls, its windows and the couplings the halo dropped. The
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
 //!
 //! Every file is written once the extraction is over, through a staging
-//! file beside it, so a layout that fails, above the dense panel limit or
-//! on any other fault, leaves no output behind and a file that cannot be
-//! written leaves every existing file as it was. The outputs are to be
-//! distinct files, and none of them an input. A net with no pin or with
-//! one is in no file and is named in a warning on the standard error,
-//! whatever outputs are asked for. The exit status is 0, 1 for a layout
-//! that is refused or a file that cannot be written, and 2 for a wrong
-//! command line.
+//! file beside it, so a layout that fails, on a window above the dense
+//! panel limit or on any other fault, leaves no output behind and a file
+//! that cannot be written leaves every existing file as it was. The
+//! outputs are to be distinct files, and none of them an input. A net with
+//! no pin or with one is in no file and is named in a warning on the
+//! standard error, whatever outputs are asked for. The exit status is 0,
+//! 1 for a layout that is refused or a file that cannot be written, and 2
+//! for a wrong command line.
 
 use std::env;
 use std::ffi::OsString;
@@ -67,6 +76,7 @@ USAGE:
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
         [--max-cell <units>] [--threshold <s>]
+        [--windowed [--halo <um>] [--section <um>]]
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
@@ -87,13 +97,19 @@ OPTIONS:
     --edge-grading <n>     Halvings of the cells next to a conductor edge (default 0)
     --max-cell <units>     Largest sheet cell in coordinate units (unrefined by default)
     --threshold <s>        Reduce at a time constant below s seconds (none by default)
+    --windowed             Solve the capacitance window by window below 8192 panels too;
+                           above them it is windowed whatever is given
+    --halo <um>            Distance within which metal enters a window (default 5; inf: all)
+    --section <um>         Side of the tiles that divide a net into sections (default 10;
+                           inf leaves each net whole)
     --design <name>        The design name of the SPEF file (default top)
     --subckt <name>        The subcircuit name (default extracted_rc)
     -h, --help             Print this help
 
 EXIT STATUS:
     0  the files are written
-    1  the layout is refused, the solve fails or a file cannot be written
+    1  the layout is refused, a window is above the dense panel limit, the solve fails or
+       a file cannot be written
     2  the command line is wrong";
 
 fn main() -> ExitCode {
@@ -130,6 +146,9 @@ struct Args {
     edge_grading: Option<u32>,
     max_cell: Option<f64>,
     threshold: Option<f64>,
+    windowed: bool,
+    halo: Option<f64>,
+    section: Option<f64>,
 }
 
 /// The command line read one option at a time: `next` is the value of
@@ -209,6 +228,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             }
             "--max-cell" => parsed.max_cell = Some(reader.number(&flag)?),
             "--threshold" => parsed.threshold = Some(reader.number(&flag)?),
+            "--windowed" => parsed.windowed = true,
+            "--halo" => parsed.halo = Some(reader.number(&flag)?),
+            "--section" => parsed.section = Some(reader.number(&flag)?),
             _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
         }
     }
@@ -364,6 +386,13 @@ fn options(args: &Args) -> Options {
     }
     if let Some(threshold_s) = args.threshold {
         options.threshold_s = threshold_s;
+    }
+    options.windowed = args.windowed;
+    if let Some(halo_um) = args.halo {
+        options.windows.halo_um = halo_um;
+    }
+    if let Some(section_um) = args.section {
+        options.windows.section_um = section_um;
     }
     options
 }

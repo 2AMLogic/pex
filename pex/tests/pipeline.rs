@@ -25,11 +25,21 @@
 //! checks skip where the program is absent. To refresh the committed
 //! capture with the `openroad` on `PATH`, set `PEX_PIPELINE_SPEF_CAPTURE` to
 //! a file path and run the OpenSTA test with `--nocapture`.
+//!
+//! The capacitance is solved densely below 8192 panels and window by
+//! window above them. A bus of lines, every one a net with two ports, is
+//! extracted both ways: a small one in every run, and one of 8000 panels,
+//! just below the limit, in a release run, since its dense solve takes
+//! minutes unoptimized. So does a bus of 24,576 panels through the
+//! windowed path. `cargo test --release -p pex --test pipeline -- \
+//! --ignored --nocapture` runs the two and prints their times; `/usr/bin/time
+//! -v` around it gives the peak memory of each path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 mod common;
 
@@ -41,9 +51,14 @@ mod openroad;
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
 use network::{capacitance, check_invariants, conductance, index, solve_dense};
 use openroad::{liberty, openroad_output, openroad_version, LEF};
-use pex::capacitance::{Boundary, Medium, SurfaceConvention};
+use pex::capacitance::{
+    mesh as cut_panels, solve_windowed, Boundary, Medium, SurfaceConvention, WindowControl,
+};
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
-use pex::pipeline::{Code, Dielectric, Error, Extraction, NetSummary, Options, Summary};
+use pex::pipeline::{
+    Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, DEFAULT_HALO_UM,
+    DEFAULT_SECTION_UM,
+};
 use pex::reduce::{Kind, Network};
 use pex::resistance::Point;
 use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
@@ -169,6 +184,34 @@ fn two_nets() -> Layout {
             port("out", Direction::Output, "M2", 20.5, 4.5),
         ],
     )
+}
+
+/// A bus of `count` lines on `M1` along `x`, `length` micrometres long and
+/// `width` wide, the `i`th from the bottom at `i · pitch` micrometres, each
+/// the net `n{i:03}` with the ports `a{i:03}` and `b{i:03}` on the quarter
+/// micrometre at either end of its line, so that every conductor is a net.
+fn bus(count: usize, length: f64, width: f64, pitch: f64) -> Layout {
+    let mut shapes = Vec::with_capacity(count);
+    let mut pins = Vec::with_capacity(2 * count);
+    for i in 0..count {
+        let y = i as f64 * pitch;
+        shapes.push(shape(
+            "M1",
+            Some(&format!("n{i:03}")),
+            rect(0.0, y, length, y + width),
+        ));
+        for (side, x) in [("a", 0.0), ("b", length - 0.25)] {
+            pins.push(Pin {
+                name: format!("{side}{i:03}"),
+                kind: PinKind::Port,
+                direction: Direction::InOut,
+                layer: "M1".into(),
+                min: Point::new(dbu(x), dbu(y)),
+                max: Point::new(dbu(x + 0.25), dbu(y + width)),
+            });
+        }
+    }
+    layout(shapes, vec![], pins)
 }
 
 /// The model in the JSON form the command reads.
@@ -308,6 +351,45 @@ fn net<'a>(summary: &'a Summary, name: &str) -> &'a NetSummary {
 /// capacitance to ground and, at its full value, to each other net.
 fn total(net: &NetSummary) -> f64 {
     net.ground_capacitance_f + net.coupling_capacitance_f.values().sum::<f64>()
+}
+
+/// The summary `found` against the summary `reference` of the same nets,
+/// each in the order of its nets: the largest relative difference of a
+/// net's total capacitance, and of a coupling over the geometric mean of
+/// the totals of its two nets, the normalization of the tables of
+/// `pex::capacitance::windowed`. A coupling one summary lacks is zero.
+fn differences(reference: &Summary, found: &Summary) -> (f64, f64) {
+    fn by_name(summary: &Summary) -> BTreeMap<&str, &NetSummary> {
+        summary
+            .nets
+            .iter()
+            .map(|net| (net.name.as_str(), net))
+            .collect()
+    }
+    let (reference, found) = (by_name(reference), by_name(found));
+    assert!(reference.keys().eq(found.keys()));
+    let coupling =
+        |net: &NetSummary, to: &str| net.coupling_capacitance_f.get(to).copied().unwrap_or(0.0);
+    let mut worst = (0.0f64, 0.0f64);
+    for (name, other) in &reference {
+        let net = found[name];
+        worst.0 = worst
+            .0
+            .max((total(net) - total(other)).abs() / total(other));
+        let others: HashSet<&str> = net
+            .coupling_capacitance_f
+            .keys()
+            .chain(other.coupling_capacitance_f.keys())
+            .map(String::as_str)
+            .collect();
+        for to in others {
+            let scale = (total(net) * total(found[to])).sqrt();
+            worst.1 = worst
+                .1
+                .max((coupling(net, to) - coupling(other, to)).abs() / scale);
+        }
+    }
+    worst
 }
 
 /// The blocks of a SPEF file by net name: the `*D_NET` total in femtofarads
@@ -687,30 +769,410 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
         .contains(".subckt dut\n.ends dut\n"));
 }
 
-#[test]
-fn a_mesh_over_the_dense_limit_is_a_named_error() {
-    let square = layout(
+/// The square of 10 by 10 µm on `M1`, the net `q`, with the ports `a` and
+/// `b` in opposite corners.
+fn square() -> Layout {
+    layout(
         vec![shape("M1", Some("q"), rect(0.0, 0.0, 10.0, 10.0))],
         vec![],
         vec![
             port("a", Direction::Input, "M1", 0.5, 0.5),
             port("b", Direction::Output, "M1", 8.5, 8.5),
         ],
-    );
+    )
+}
+
+#[test]
+fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
+    let square = square();
     let mut options = options();
     options.surface = SurfaceConvention::ThinSheet;
     options.panels.max_edge_um = 0.1;
     assert_eq!(
-        pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
-        Error::TooManyPanels {
-            panels: 10_000,
-            limit: LIMIT
+        options.windows,
+        WindowControl {
+            halo_um: DEFAULT_HALO_UM,
+            section_um: DEFAULT_SECTION_UM
         }
     );
-    // Under the limit the same square is extracted.
-    options.panels.max_edge_um = 0.2;
+    assert_eq!((DEFAULT_HALO_UM, DEFAULT_SECTION_UM), (5.0, 10.0));
+    let too_large = Error::WindowTooLarge {
+        conductor: "q".into(),
+        panels: 10_000,
+        limit: LIMIT,
+    };
+    // 10,000 panels, above the dense limit. One tile of the default
+    // section holds the whole square and its default halo takes every
+    // panel, so its window is the mesh: a typed error, and the same for an
+    // infinite halo.
+    assert_eq!(
+        pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
+        too_large
+    );
+    options.windows = WindowControl {
+        halo_um: f64::INFINITY,
+        section_um: f64::INFINITY,
+    };
+    assert_eq!(
+        pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
+        too_large
+    );
+    // Sections of half a micrometre, each in a window of a tenth around
+    // it: the square extracts, by the windowed path.
+    options.windows = WindowControl {
+        halo_um: 0.1,
+        section_um: 0.5,
+    };
     let extracted = run(&square, &options);
-    assert_eq!(extracted.summary.panels, 2500);
+    assert_eq!(extracted.summary.panels, 10_000);
+    let Solve::Windowed(windows) = &extracted.summary.solve else {
+        panic!("the windowed path, not {:?}", extracted.summary.solve);
+    };
+    assert_eq!((windows.halo_um, windows.section_um), (0.1, 0.5));
+    // Twenty tiles of half a micrometre a side, and the window of a tile
+    // away from the edge holds its five columns of panels and two more on
+    // either side, less the four panels past its corners; no window holds
+    // the whole mesh.
+    assert_eq!(windows.windows, 400);
+    assert_eq!(windows.largest_window, 9 * 9 - 4);
+    assert!(!windows.complete);
+    assert!(windows.dropped.is_empty() && windows.asymmetry.is_none());
+    check(&extracted.network);
+    let json = extracted.json().unwrap();
+    assert!(
+        json.contains(
+            r#"    "path": "windowed",
+    "halo_um": 0.1,
+    "section_um": 0.5,
+    "windows": 400,
+    "largest_window": 77,
+    "complete": false,
+    "dropped": [],
+    "asymmetry": null
+  }"#
+        ),
+        "{json}"
+    );
+    assert!(json.contains(r#""schema_version": 2,"#), "{json}");
+    // In panels of half a micrometre, 400, the same square is under the
+    // limit: solved densely, and windowed when asked.
+    options.panels.max_edge_um = 0.5;
+    let dense = run(&square, &options);
+    assert_eq!(dense.summary.panels, 400);
+    assert_eq!(dense.summary.solve, Solve::Dense);
+    assert!(dense.json().unwrap().contains(
+        r#""solve": {
+    "path": "dense"
+  },"#
+    ));
+    options.windowed = true;
+    options.windows.halo_um = f64::INFINITY;
+    options.windows.section_um = f64::INFINITY;
+    let windowed = run(&square, &options);
+    let Solve::Windowed(windows) = &windowed.summary.solve else {
+        panic!("the windowed path");
+    };
+    // One section, whose window is the whole mesh; the JSON writes an
+    // infinite control as null.
+    assert!(windows.complete);
+    assert_eq!(windows.windows, 1);
+    let json = windowed.json().unwrap();
+    assert!(
+        json.contains("\"halo_um\": null") && json.contains("\"section_um\": null"),
+        "{json}"
+    );
+    // The whole conductor in one section makes its window the whole mesh,
+    // whatever the halo: the network is the dense one within the roundoff
+    // of another order of the panels.
+    let (totals, couplings) = differences(&dense.summary, &windowed.summary);
+    assert_eq!((totals, couplings), (0.0, 0.0));
+}
+
+/// Tolerance of the windowed path against the dense one on the small bus,
+/// over the totals of the nets and over the couplings: the measured values
+/// are printed and lie below.
+const BUS_TOLERANCE: (f64, f64) = (1e-2, 2e-2);
+
+#[test]
+fn the_windowed_path_below_the_limit_agrees_with_the_dense_one() {
+    // Twenty lines of 10 µm by 0.5 µm at a pitch of 1 µm, thin sheets in
+    // cells of 0.5 µm: 400 panels.
+    let lines = bus(20, 10.0, 0.5, 1.0);
+    let mut options = options();
+    options.surface = SurfaceConvention::ThinSheet;
+    options.panels.max_edge_um = 0.5;
+    options.sheets.max_cell = 500.0;
+    let dense = run(&lines, &options);
+    assert_eq!((dense.summary.panels, dense.summary.net_count), (400, 20));
+    assert_eq!(dense.summary.solve, Solve::Dense);
+    // The same bus by the windowed path: a halo of 1.5 µm takes the two
+    // lines on either side, in sections of 2.5 µm.
+    options.windowed = true;
+    options.windows = WindowControl {
+        halo_um: 1.5,
+        section_um: 2.5,
+    };
+    let windowed = run(&lines, &options);
+    let Solve::Windowed(windows) = &windowed.summary.solve else {
+        panic!("the windowed path");
+    };
+    assert_eq!(windows.windows, 80);
+    assert!(!windows.complete);
+    // The pairs three lines apart or more, 153 of the 190, are dropped,
+    // lower name first and in byte order.
+    let expected: Vec<[String; 2]> = (0..20)
+        .flat_map(|i| (i + 3..20).map(move |j| [format!("n{i:03}"), format!("n{j:03}")]))
+        .collect();
+    assert_eq!(windows.dropped, expected);
+    let asymmetry = windows.asymmetry.as_ref().expect("two estimates");
+    assert!(asymmetry.nets[0] < asymmetry.nets[1]);
+    assert!(asymmetry.relative > 0.0);
+    // A dropped pair has no coupling on either net; the others couple
+    // alike from both sides.
+    for entry in &windowed.summary.nets {
+        assert!(entry.coupling_capacitance_f.len() <= 4, "{}", entry.name);
+        for (other, coupling) in &entry.coupling_capacitance_f {
+            assert_eq!(
+                net(&windowed.summary, other).coupling_capacitance_f[&entry.name],
+                *coupling
+            );
+        }
+    }
+    check(&windowed.network);
+    let (totals, couplings) = differences(&dense.summary, &windowed.summary);
+    eprintln!(
+        "bus of 20 lines: against the dense path, totals {totals:e}, couplings {couplings:e}"
+    );
+    assert!(totals <= BUS_TOLERANCE.0, "totals {totals:e}");
+    assert!(couplings <= BUS_TOLERANCE.1, "couplings {couplings:e}");
+    // The bytes are the same across runs and under reordered input.
+    let (spef, spice, json) = (
+        windowed.spef().unwrap(),
+        windowed.spice("dut").unwrap(),
+        windowed.json().unwrap(),
+    );
+    assert_eq!(run(&lines, &options).json().unwrap(), json);
+    let mut reversed = lines.clone();
+    reversed.shapes.reverse();
+    reversed.pins.reverse();
+    let other = run(&reversed, &options);
+    assert_eq!(other.spef().unwrap(), spef);
+    assert_eq!(other.spice("dut").unwrap(), spice);
+    assert_eq!(other.json().unwrap(), json);
+    // The JSON names the two nets of the asymmetry and its three figures.
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let report = &value["solve"];
+    assert_eq!(
+        (
+            report["path"].as_str(),
+            report["windows"].as_u64(),
+            report["complete"].as_bool(),
+            report["dropped"].as_array().unwrap().len(),
+        ),
+        (Some("windowed"), Some(80), Some(false), 153)
+    );
+    let figures = &report["asymmetry"];
+    assert_eq!(
+        figures["nets"].as_array().unwrap(),
+        &asymmetry
+            .nets
+            .iter()
+            .map(|net| serde_json::Value::String(net.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        (
+            figures["from_first"].as_f64(),
+            figures["from_second"].as_f64(),
+            figures["relative"].as_f64()
+        ),
+        (
+            Some(asymmetry.from_first),
+            Some(asymmetry.from_second),
+            Some(asymmetry.relative)
+        )
+    );
+}
+
+#[test]
+#[ignore = "a dense solve of 8000 panels takes minutes unoptimized: cargo test --release -p pex --test pipeline -- --ignored --nocapture"]
+fn a_layout_just_below_the_limit_agrees_both_ways() {
+    // 250 lines of 4 µm by 0.5 µm at a pitch of 1 µm, thin sheets in
+    // cells of 0.25 µm: 8000 panels, just below the dense limit.
+    let lines = bus(250, 4.0, 0.5, 1.0);
+    let mut options = Options {
+        surface: SurfaceConvention::ThinSheet,
+        panels: pex::capacitance::MeshControl {
+            max_edge_um: 0.25,
+            edge_grading: 0,
+        },
+        sheets: pex::resistance::MeshControl {
+            max_cell: 500.0,
+            regions: Vec::new(),
+        },
+        ..Options::default()
+    };
+    let started = Instant::now();
+    let dense = run(&lines, &options);
+    let dense_time = started.elapsed().as_secs_f64();
+    assert_eq!(dense.summary.panels, 8000);
+    assert_eq!(dense.summary.solve, Solve::Dense);
+    // A halo of 2.5 µm, the gap between lines three apart, takes the two
+    // lines on either side whole and the near row of the third: no window
+    // holds the whole bus.
+    options.windowed = true;
+    options.windows = WindowControl {
+        halo_um: 2.5,
+        section_um: f64::INFINITY,
+    };
+    let started = Instant::now();
+    let windowed = run(&lines, &options);
+    let windowed_time = started.elapsed().as_secs_f64();
+    let Solve::Windowed(windows) = &windowed.summary.solve else {
+        panic!("the windowed path");
+    };
+    eprintln!(
+        "250 lines of 8000 panels: dense path {dense_time:.1} s, windowed path {windowed_time:.1} \
+         s in {} windows of at most {} panels",
+        windows.windows, windows.largest_window
+    );
+    assert_eq!(windows.windows, 250);
+    assert_eq!(windows.largest_window, 5 * 32 + 2 * 16);
+    assert!(!windows.complete);
+    // The pairs four lines apart or more are dropped: 30,381 of the
+    // 31,125, the quadratic the summary lists by name.
+    assert_eq!(windows.dropped.len(), 250 * 249 / 2 - (249 + 248 + 247));
+    assert!(windows.dropped.iter().all(|[a, b]| a < b));
+    assert!(windows.asymmetry.is_some());
+    check(&windowed.network);
+    let (totals, couplings) = differences(&dense.summary, &windowed.summary);
+    eprintln!("against the dense path: totals {totals:e}, couplings {couplings:e}");
+    assert!(totals <= BUS_TOLERANCE.0, "totals {totals:e}");
+    assert!(couplings <= BUS_TOLERANCE.1, "couplings {couplings:e}");
+}
+
+#[test]
+#[ignore = "the windowed solve of 24,576 panels takes a minute unoptimized: cargo test --release -p pex --test pipeline -- --ignored --nocapture"]
+fn a_mesh_of_24576_panels_extracts_through_the_windowed_path() {
+    // 192 lines of 16 µm by 0.5 µm at a pitch of 1 µm, thin sheets in
+    // cells of 0.25 µm: 24,576 panels, every line a net with two ports.
+    let lines = bus(192, 16.0, 0.5, 1.0);
+    let windows = WindowControl {
+        halo_um: 1.0,
+        section_um: 4.0,
+    };
+    let options = Options {
+        surface: SurfaceConvention::ThinSheet,
+        panels: pex::capacitance::MeshControl {
+            max_edge_um: 0.25,
+            edge_grading: 0,
+        },
+        sheets: pex::resistance::MeshControl {
+            max_cell: 1000.0,
+            regions: Vec::new(),
+        },
+        windows,
+        ..Options::default()
+    };
+    assert!(!options.windowed && options.threshold_s == 0.0);
+    let started = Instant::now();
+    let extracted = run(&lines, &options);
+    eprintln!(
+        "192 lines of 24576 panels: windowed path {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let summary = &extracted.summary;
+    assert_eq!(summary.panels, 24_576);
+    assert_eq!((summary.net_count, summary.port_count), (192, 384));
+    let Solve::Windowed(report) = &summary.solve else {
+        panic!("the windowed path");
+    };
+    // Four sections a line, each in a window of 26 columns of its line and
+    // of 46 panels of each line within the micrometre, cut between panels
+    // where the halo passes.
+    assert_eq!(report.windows, 192 * 4);
+    assert_eq!(report.largest_window, 52 + 2 * 46);
+    assert!(!report.complete);
+    assert!(report.asymmetry.is_some());
+    // The capacitances are non-negative, and each coupling is on both of
+    // its nets at the same value.
+    let network = &extracted.network;
+    check(network);
+    for element in network.elements() {
+        if let Kind::Capacitance(farads) = element.kind {
+            assert!(farads >= 0.0, "{element:?}");
+        }
+    }
+    for entry in &summary.nets {
+        assert!(entry.ground_capacitance_f > 0.0);
+        assert!(entry
+            .coupling_capacitance_f
+            .values()
+            .all(|coupling| *coupling > 0.0));
+        for (other, coupling) in &entry.coupling_capacitance_f {
+            assert_eq!(
+                net(summary, other).coupling_capacitance_f[&entry.name],
+                *coupling
+            );
+        }
+    }
+    // Each net's ground and couplings sum to the diagonal of the windowed
+    // matrix, solved again here on the same mesh with the same controls.
+    let stackup = stackup(0.0);
+    let nets = lines.resolve(&stackup).unwrap();
+    let panels = cut_panels(
+        &nets.geometry(options.surface),
+        &pex::capacitance::MeshControl {
+            max_edge_um: 0.25,
+            edge_grading: 0,
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    let solve = solve_windowed(
+        &panels,
+        &Medium {
+            epsilon_r: EPSILON_R,
+            boundary: Boundary::GroundPlane { z_um: 0.0 },
+        },
+        &windows,
+        &options.solve,
+    )
+    .unwrap();
+    eprintln!("the matrix alone: {:.1} s", started.elapsed().as_secs_f64());
+    assert_eq!(solve.windows, report.windows);
+    let largest = solve
+        .matrix
+        .iter()
+        .enumerate()
+        .map(|(k, row)| row[k])
+        .fold(0.0, f64::max);
+    let mut worst = 0.0f64;
+    for net in &summary.nets {
+        let k = solve
+            .conductors
+            .iter()
+            .position(|c| c == &net.name)
+            .unwrap();
+        let found = total(net);
+        worst = worst.max((found - solve.matrix[k][k]).abs());
+        assert!(
+            (found - solve.matrix[k][k]).abs() <= 1e-9 * largest,
+            "{}: {found:e} F against {} F",
+            net.name,
+            solve.matrix[k][k]
+        );
+    }
+    eprintln!("the totals against the matrix diagonal: {worst:e} F");
+    // Only neighbouring lines coupled: 191 pairs, each on both of its nets.
+    assert_eq!(
+        summary
+            .nets
+            .iter()
+            .map(|net| net.coupling_capacitance_f.len())
+            .sum::<usize>(),
+        2 * 191
+    );
 }
 
 #[test]
@@ -1308,20 +1770,165 @@ fn stratified_stackup() -> String {
     .to_string()
 }
 
+/// The square of 10 by 10 µm, the net `q` with the ports `a` and `b`, in
+/// the JSON form the command reads.
+const SQUARE_JSON: &str = r#"{ "dbu_um": 0.001,
+    "shapes": [ { "layer": "M1", "net": "q", "outline": [[0, 0], [10000, 0], [10000, 10000], [0, 10000]] } ],
+    "cuts": [],
+    "pins": [
+      { "name": "a", "kind": "port", "direction": "input", "layer": "M1", "min": [500, 500], "max": [1500, 1500] },
+      { "name": "b", "kind": "port", "direction": "output", "layer": "M1", "min": [8500, 8500], "max": [9500, 9500] }
+    ] }"#;
+
+#[test]
+fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
+    let dir = Directory::new("windowed");
+    fs::write(dir.path("square.json"), SQUARE_JSON).unwrap();
+    // The square in 10,000 thin panels over a ground plane.
+    let square = |more: &[&str]| {
+        let mut args = vec![
+            "--layout",
+            "square.json",
+            "--stackup",
+            "stackup.json",
+            "--epsilon-r",
+            "3.9",
+            "--ground-plane",
+            "0",
+            "--thin",
+            "--max-edge",
+            "0.1",
+        ];
+        args.extend_from_slice(more);
+        dir.pex(&args)
+    };
+    // Sections of half a micrometre in windows of a tenth: the three
+    // files are written, and the summary says the windowed path.
+    let (ok, stderr) = square(&[
+        "--spef",
+        "out.spef",
+        "--spice",
+        "out.spice",
+        "--json",
+        "out.json",
+        "--halo",
+        "0.1",
+        "--section",
+        "0.5",
+    ]);
+    assert!(ok, "{stderr}");
+    let json = fs::read_to_string(dir.path("out.json")).unwrap();
+    assert!(
+        json.contains(r#""path": "windowed"#)
+            && json.contains(r#""halo_um": 0.1"#)
+            && json.contains(r#""section_um": 0.5"#)
+            && json.contains(r#""windows": 400"#)
+            && json.contains(r#""largest_window": 77"#)
+            && json.contains(r#""complete": false"#),
+        "{json}"
+    );
+    let spef = fs::read_to_string(dir.path("out.spef")).unwrap();
+    assert!(
+        spef.contains("*D_NET q ") && spef.contains("*P a I"),
+        "{spef}"
+    );
+    assert_eq!(
+        ports(&fs::read_to_string(dir.path("out.spice")).unwrap()),
+        ["a", "b"]
+    );
+    // Below the limit, in panels of half a micrometre, the path is dense,
+    // and windowed under --windowed with the controls given.
+    let (_, stderr) = square(&["--json", "dense.json", "--max-edge", "0.5"]);
+    assert!(stderr.is_empty(), "{stderr}");
+    let dense = fs::read_to_string(dir.path("dense.json")).unwrap();
+    assert!(dense.contains(r#""path": "dense"#), "{dense}");
+    let (ok, stderr) = square(&[
+        "--json",
+        "forced.json",
+        "--max-edge",
+        "0.5",
+        "--windowed",
+        "--halo",
+        "0.5",
+        "--section",
+        "2.5",
+    ]);
+    assert!(ok, "{stderr}");
+    let forced = fs::read_to_string(dir.path("forced.json")).unwrap();
+    assert!(
+        forced.contains(r#""path": "windowed"#)
+            && forced.contains(r#""windows": 16"#)
+            && forced.contains(r#""complete": false"#),
+        "{forced}"
+    );
+    assert_ne!(forced, dense);
+    // The model of two nets, windowed with a finite halo, is the same file
+    // from the command and from the library.
+    let mut options = options();
+    options.windowed = true;
+    options.windows = WindowControl {
+        halo_um: 1.5,
+        section_um: 2.5,
+    };
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--json",
+        "model.json",
+        "--epsilon-r",
+        "3.9",
+        "--ground-plane",
+        "0",
+        "--max-edge",
+        "1",
+        "--max-cell",
+        "1000",
+        "--windowed",
+        "--halo",
+        "1.5",
+        "--section",
+        "2.5",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path("model.json")).unwrap(),
+        run(&two_nets(), &options).json().unwrap()
+    );
+    // A halo that is negative, a section that is not positive and a value
+    // that is not a number are refused, and nothing is written.
+    for (args, message) in [
+        (
+            &["--json", "x.json", "--halo", "-1"][..],
+            "halo_um must not be negative",
+        ),
+        (
+            &["--json", "x.json", "--halo", "0.1", "--section", "0"][..],
+            "section_um must be positive",
+        ),
+        (
+            &["--json", "x.json", "--halo", "wide"][..],
+            "--halo needs a number",
+        ),
+        (
+            &["--json", "x.json", "--section", "wide"][..],
+            "--section needs a number",
+        ),
+    ] {
+        let (ok, stderr) = square(args);
+        assert!(!ok && stderr.contains(message), "{stderr}");
+        assert!(!dir.exists("x.json"));
+    }
+}
+
 #[test]
 fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
     let dir = Directory::new("dense");
-    fs::write(
-        dir.path("square.json"),
-        r#"{ "dbu_um": 0.001,
-            "shapes": [ { "layer": "M1", "net": "q", "outline": [[0, 0], [10000, 0], [10000, 10000], [0, 10000]] } ],
-            "cuts": [],
-            "pins": [
-              { "name": "a", "kind": "port", "direction": "input", "layer": "M1", "min": [500, 500], "max": [1500, 1500] },
-              { "name": "b", "kind": "port", "direction": "output", "layer": "M1", "min": [8500, 8500], "max": [9500, 9500] }
-            ] }"#,
-    )
-    .unwrap();
+    fs::write(dir.path("square.json"), SQUARE_JSON).unwrap();
+    // 10,000 thin panels, above the dense limit. Under the default
+    // controls the one section holds the whole square and its halo every
+    // panel, so its window is the mesh: refused, and nothing is written.
     let (ok, stderr) = dir.pex(&[
         "--layout",
         "square.json",
@@ -1340,8 +1947,34 @@ fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
         "0.1",
     ]);
     assert!(!ok, "{stderr}");
-    assert!(stderr.contains("above the limit of 8192"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the window of conductor `q` holds 10000 panels, above the limit of 8192 of one \
+             dense solve: shorten the section or the halo, or coarsen the panels"
+        ),
+        "{stderr}"
+    );
     assert!(!dir.exists("out.spef") && !dir.exists("out.spice") && !dir.exists("out.json"));
+    // An infinite halo takes the whole mesh in every window.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "square.json",
+        "--stackup",
+        "stackup.json",
+        "--json",
+        "out.json",
+        "--epsilon-r",
+        "3.9",
+        "--thin",
+        "--max-edge",
+        "0.1",
+        "--halo",
+        "inf",
+        "--section",
+        "inf",
+    ]);
+    assert!(!ok && stderr.contains("holds 10000 panels"), "{stderr}");
+    assert!(!dir.exists("out.json"));
     // A refused layout leaves nothing behind either.
     fs::write(dir.path("short.json"), r#"{ "dbu_um": 0.001,
             "shapes": [ { "layer": "M1", "net": "a", "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },

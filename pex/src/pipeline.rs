@@ -1,7 +1,8 @@
 //! A layout to a reduced RC network, its SPEF file, its SPICE subcircuit
 //! and a JSON summary. [`extract`] resolves the [`Layout`] against the
-//! [`Stackup`], cuts every region of every net into panels and solves them
-//! once, densely, extracts the stitched resistance mesh of each net, joins
+//! [`Stackup`], cuts every region of every net into panels and solves them,
+//! in one dense solve or, above its limit, window by window, extracts
+//! the stitched resistance mesh of each net, joins
 //! the two into one [`Network`] as [`rc::extract_multilayer`] does and
 //! reduces it by a time-constant threshold; an [`Extraction`] holds the
 //! reduced network, the [`spef::Design`] of its nets and the [`Summary`],
@@ -55,29 +56,86 @@
 //! them, so the sheets are [`Nets::conductors`] etched: under a bias both
 //! engines see the same metal, and under none the sheets are as drawn.
 //!
-//! # Dense limit
+//! # Dense and windowed
 //!
-//! One solve takes up to 8192 panels. A mesh above it is
-//! [`Error::TooManyPanels`], with the count and the limit, and nothing is
-//! extracted: coarsen the panels. A windowed solve is not taken here.
+//! One dense solve takes up to
+//! [`MAX_SOLVE_PANELS`](capacitance::MAX_SOLVE_PANELS) panels, 8192. A
+//! mesh above it is solved window by window, as
+//! [`capacitance::windowed`](crate::capacitance::windowed) describes:
+//! every section of a conductor, a tile of `section_um` micrometres of
+//! [`Options::windows`], in a window of every panel within `halo_um`
+//! micrometres of it, and the charge of every panel is joined into the
+//! network as the dense one is, through
+//! [`rc::extract_windowed_multilayer`] and its stratified form.
+//! [`Options::windowed`] takes that path below the limit too, so that the
+//! two can be compared on one layout; without it a mesh of 8192 panels or
+//! fewer is solved densely. Under [`Options::default`] the halo is 5 µm
+//! and the section 10 µm: in the tables of `capacitance::windowed`, nine
+//! lines of 0.5 µm at a pitch of 1 µm over a ground plane, the halo lies
+//! between the rows of 4.5 and 6.5 µm, whose worst entry against a dense
+//! solve is 2.0e-3 and 1.2e-3 of the geometric mean of the two diagonal
+//! entries, and the section is the 10 µm row of the table of sections,
+//! 8.6e-4 at a halo of 4 µm. The error on another layout is to be
+//! measured on it: `windowed` with a finite halo against the dense path,
+//! as `pex/tests/pipeline.rs` does.
+//!
+//! A window above the limit is [`Error::WindowTooLarge`], with the
+//! conductor, the count and the limit: shorten the section or the halo, or
+//! coarsen the panels. Nothing falls back to another path. Every other
+//! fault of the windowed solve and of its join is an [`Error::Join`] that
+//! names the [`rc::Error`]: an invalid control, a window that does not
+//! solve or a matrix that breaks an invariant (`Window`), a coupling whose
+//! two estimates disagree (`InconsistentCoupling`) or a node of negative
+//! share (`NegativeShare`).
+//!
+//! *Cost, measured.* `cargo test --release -p pex --test pipeline -- \
+//! --ignored --nocapture` runs the two gated tests of `pex/tests/pipeline.rs`
+//! and prints their times, and `/usr/bin/time -v` around each gives the
+//! peak memory of its process. Measured on 2026-12-27 with rustc 1.100.0,
+//! each test on one thread of a shared host, in two runs whose times
+//! differed with its load. 250 lines of 4 µm by 0.5 µm at a pitch of 1 µm,
+//! thin sheets in a dielectric of 3.9 over a ground plane at zero, in
+//! panels of 0.25 µm and cells of 0.5 µm, 8000 panels and just below the
+//! limit, at threshold zero: the dense path took 166 to 197 s and peaked
+//! at 856 to 910 MB; the windowed path, with a halo of 2.5 µm and each
+//! line whole, 10 to 12 s in 250 windows of at most 192 panels, and
+//! differed from the dense one by at most 6.1e-5 on a net's total
+//! capacitance and 3.6e-3 on a coupling over the geometric mean of the
+//! two totals, alike in both runs. The same bus of twenty lines of 10 µm
+//! in panels of 0.5 µm, with a halo of 1.5 µm in sections of 2.5 µm, runs
+//! in every test run and differs by at most 3.2e-3 and 9.6e-3. 192 lines
+//! of 16 µm, 24,576 panels, took 17 to 20 s by the windowed path with a
+//! halo of 1 µm in sections of 4 µm, 768 windows of at most 144 panels,
+//! in a test that peaks at 112 MB with the matrix solved once more.
 //!
 //! # Summary
 //!
 //! [`Extraction::json`] writes the summary as one JSON object: the design,
-//! the panel count, the net and port counts, one object per net with its
+//! the panel count, which solve ran (`solve`: `dense`, or `windowed` with
+//! the halo and the section, the number of windows, the panels of the
+//! largest, whether every window held the whole mesh, the pairs of nets
+//! whose coupling the halo dropped and the asymmetry), the net and port
+//! counts, one object per net with its
 //! pins, its node count, its capacitance to ground
 //! (`ground_capacitance_f`), its capacitance to each other net
 //! (`coupling_capacitance_f`, by net name) and the resistance in ohms
 //! between each pair of its pins (`resistance_ohm`), what the reduction
-//! did, and the warnings. The members are in a fixed order and the
+//! did, and the warnings. The asymmetry is the largest disagreement
+//! between the two estimates of one coupling before they were combined,
+//! over the geometric mean of the two diagonal entries; it is not an error
+//! estimate, and says nothing of the error against a dense solve, which is
+//! that of the halo. The dropped pairs are every pair of nets no window
+//! held together, lower name first and in byte order, as many as there
+//! are. The members are in a fixed order and the
 //! couplings by net name, so that the same layout gives the same bytes
-//! whatever the order of its shapes, cuts and pins.
+//! whatever the order of its shapes, cuts and pins, on either path.
 //!
 //! # Errors
 //!
 //! An [`Error`] names the stage that failed and what it reported: the
 //! resolution of the layout, a pin named like an unknown, the panel mesh,
-//! the dense limit, the solve, the resistance of a net, the join or the
+//! the dense solve, a window above the dense limit, the resistance of a
+//! net, the join, with the windowed solve, or the
 //! reduction. Nothing is built on a fault.
 //!
 //! # Example
@@ -88,7 +146,7 @@
 //! ```
 //! use pex::capacitance::{Boundary, Medium};
 //! use pex::layout::{Direction, Layout, Pin, PinKind, Shape};
-//! use pex::pipeline::{extract, Dielectric, Options};
+//! use pex::pipeline::{extract, Dielectric, Options, Solve};
 //! use pex::resistance::Point;
 //! use pex::stackup::{ConductorLayer, Stackup};
 //!
@@ -148,6 +206,8 @@
 //! assert_eq!(extraction.summary.nets.len(), 2);
 //! assert_eq!(extraction.summary.port_count, 4);
 //! assert!(extraction.summary.warnings.is_empty());
+//! // The mesh is small, so one dense solve gave the charges.
+//! assert_eq!(extraction.summary.solve, Solve::Dense);
 //! // The wires couple: each net has a capacitance to the other.
 //! assert!(extraction.summary.nets[0].coupling_capacitance_f["b"] > 0.0);
 //! // One block per net, a connection per pin, and the pins as ports.
@@ -165,7 +225,9 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::capacitance::{self, Maxwell, Medium, SolveError, StratifiedMedium, SurfaceConvention};
+use crate::capacitance::{
+    self, Maxwell, Medium, SolveError, StratifiedMedium, SurfaceConvention, WindowError, Windowed,
+};
 use crate::layout::{self, Layout, Net, NetPin, Nets, PinKind};
 use crate::rc;
 use crate::reduce::{self, Kind, Network};
@@ -173,6 +235,14 @@ use crate::resistance::{self, Conductor, MeshControl, MultilayerExtraction, Solv
 use crate::spef;
 use crate::spice;
 use crate::stackup::Stackup;
+
+/// The halo of the windowed solve under [`Options::default`], in
+/// micrometres.
+pub const DEFAULT_HALO_UM: f64 = 5.0;
+
+/// The section side of the windowed solve under [`Options::default`], in
+/// micrometres.
+pub const DEFAULT_SECTION_UM: f64 = 10.0;
 
 /// What [`extract`] is given beyond the layout, the stackup and the
 /// dielectric: the settings of every stage.
@@ -188,8 +258,14 @@ pub struct Options {
     pub sheets: MeshControl,
     /// The solver of every resistance extraction.
     pub solver: Solver,
-    /// The settings of the capacitance solve.
+    /// The settings of the capacitance solve, dense or windowed.
     pub solve: capacitance::SolveControl,
+    /// The halo and the section side of the windowed solve, taken above
+    /// the dense limit and, under `windowed`, below it.
+    pub windows: capacitance::WindowControl,
+    /// Take the windowed solve below the dense limit too, so that the two
+    /// paths can be compared on one layout.
+    pub windowed: bool,
     /// The time-constant threshold of the reduction, in seconds: zero
     /// keeps every node.
     pub threshold_s: f64,
@@ -204,6 +280,11 @@ impl Default for Options {
             sheets: MeshControl::default(),
             solver: Solver::default(),
             solve: capacitance::SolveControl::default(),
+            windows: capacitance::WindowControl {
+                halo_um: DEFAULT_HALO_UM,
+                section_um: DEFAULT_SECTION_UM,
+            },
+            windowed: false,
             threshold_s: 0.0,
         }
     }
@@ -264,11 +345,12 @@ impl Extraction {
         let summary = &self.summary;
         let report = Report {
             schema: "pex-layout-extraction",
-            schema_version: 1,
+            schema_version: 2,
             pex_version: env!("CARGO_PKG_VERSION"),
             design: &self.design.name,
             dbu_um: summary.dbu_um,
             panels: summary.panels,
+            solve: &summary.solve,
             net_count: summary.net_count,
             port_count: summary.port_count,
             nets: &summary.nets,
@@ -304,6 +386,8 @@ pub struct Summary {
     pub dbu_um: f64,
     /// The panels of the capacitance solve.
     pub panels: usize,
+    /// Which capacitance solve ran, and what the windowed one reports.
+    pub solve: Solve,
     /// The nets in the files: those with two pins or more.
     pub net_count: usize,
     /// The pins of those nets, the ports of the SPICE subcircuit.
@@ -314,6 +398,87 @@ pub struct Summary {
     pub reduction: reduce::Report,
     /// One per net of the layout left out of the files, by name.
     pub warnings: Vec<Warning>,
+}
+
+/// Which capacitance solve gave the charges of the network.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "path", rename_all = "snake_case")]
+pub enum Solve {
+    /// One dense solve of the whole mesh.
+    Dense,
+    /// A windowed solve, and what it reports.
+    Windowed(Windows),
+}
+
+/// What the windowed solve of an [`Extraction`] reports: the controls it
+/// ran with and what it dropped, as [`Windowed`] holds them, by net name.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Windows {
+    /// The halo, in micrometres: the distance within which metal enters
+    /// the window of a section. Infinite, which takes everything, is
+    /// written as `null`.
+    pub halo_um: f64,
+    /// The side of the tiles that divide a conductor into sections, in
+    /// micrometres. Infinite, which leaves each conductor whole, is
+    /// written as `null`.
+    pub section_um: f64,
+    /// The windows solved, one per section.
+    pub windows: usize,
+    /// The panels of the largest window.
+    pub largest_window: usize,
+    /// Whether every window held the whole mesh, so nothing was dropped.
+    pub complete: bool,
+    /// Every pair of nets no window held together, lower name first and
+    /// in byte order: their coupling was dropped and is absent from the
+    /// network and from the maps of both. A net a window held only in
+    /// part is coupled through that part and is not listed.
+    pub dropped: Vec<[String; 2]>,
+    /// The two estimates of one coupling that differed most before they
+    /// were combined, `None` when no two nets shared a window. It is not
+    /// an error estimate: see [Summary](#summary).
+    pub asymmetry: Option<Asymmetry>,
+}
+
+/// The two estimates of one coupling that differed most before they were
+/// combined.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Asymmetry {
+    /// The two nets, in byte order.
+    pub nets: [String; 2],
+    /// The coupling in farads from the windows of the first net.
+    pub from_first: f64,
+    /// The coupling in farads from the windows of the second.
+    pub from_second: f64,
+    /// `|from_first − from_second|` over the geometric mean of the two
+    /// diagonal entries.
+    pub relative: f64,
+}
+
+impl Windows {
+    /// The report of `solve`, a windowed solve over nets.
+    fn of(solve: &Windowed) -> Self {
+        let asymmetry = solve.asymmetry.map(|worst| {
+            let [first, second] = [worst.row, worst.column].map(|k| solve.conductors[k].clone());
+            Asymmetry {
+                nets: [first, second],
+                from_first: worst.from_row,
+                from_second: worst.from_column,
+                relative: worst.relative,
+            }
+        });
+        Self {
+            halo_um: solve.control.halo_um,
+            section_um: solve.control.section_um,
+            windows: solve.windows,
+            largest_window: solve.largest_window,
+            complete: solve.complete,
+            dropped: solve
+                .dropped_pairs()
+                .map(|[a, b]| [a.to_owned(), b.to_owned()])
+                .collect(),
+            asymmetry,
+        }
+    }
 }
 
 /// One net of a [`Summary`].
@@ -402,6 +567,7 @@ struct Report<'a> {
     design: &'a str,
     dbu_um: f64,
     panels: usize,
+    solve: &'a Solve,
     net_count: usize,
     port_count: usize,
     nets: &'a [NetSummary],
@@ -437,14 +603,19 @@ pub enum Error {
     PinNamesACell { pin: String },
     /// The panel mesh could not be cut.
     Mesh(capacitance::Error),
-    /// The panel mesh has `panels` panels, above the `limit` of one dense
-    /// solve.
-    TooManyPanels { panels: usize, limit: usize },
-    /// The capacitance solve failed.
+    /// The dense solve failed.
     Solve(SolveError),
+    /// The window of the sections of conductor `conductor` has `panels`
+    /// panels, above the `limit` of one dense solve.
+    WindowTooLarge {
+        conductor: String,
+        panels: usize,
+        limit: usize,
+    },
     /// The resistance extraction of a net failed.
     Resistance(resistance::Error),
-    /// The sheets and the charges could not be joined.
+    /// The sheets and the charges could not be joined, or the windowed
+    /// solve failed: see [Dense and windowed](#dense-and-windowed).
     Join(rc::Error),
     /// The network could not be reduced.
     Reduce(reduce::Error),
@@ -460,12 +631,17 @@ impl fmt::Display for Error {
                  `<net>:<layer>:<k>`: rename it"
             ),
             Self::Mesh(error) => write!(f, "{error}"),
-            Self::TooManyPanels { panels, limit } => write!(
-                f,
-                "the panel mesh has {panels} panels, above the limit of {limit} of a dense \
-                 solve: coarsen the panels"
-            ),
             Self::Solve(error) => write!(f, "{error}"),
+            Self::WindowTooLarge {
+                conductor,
+                panels,
+                limit,
+            } => write!(
+                f,
+                "the window of conductor `{conductor}` holds {panels} panels, above the limit \
+                 of {limit} of one dense solve: shorten the section or the halo, or coarsen \
+                 the panels"
+            ),
             Self::Resistance(error) => write!(f, "{error}"),
             Self::Join(error) => write!(f, "{error}"),
             Self::Reduce(error) => write!(f, "{error}"),
@@ -492,7 +668,6 @@ pub fn extract(
     let (extracted, warnings) = partition(&nets);
     let panels =
         capacitance::mesh(&nets.geometry(options.surface), &options.panels).map_err(Error::Mesh)?;
-    let maxwell = solve(&panels, dielectric, &options.solve)?;
     let sheets = extracted
         .iter()
         .map(|&net| nets.conductors(net, true).map_err(Error::Layout))
@@ -518,8 +693,14 @@ pub fn extract(
             extraction,
         })
         .collect();
-    let joined = rc::extract_multilayer(&multilayer, &panels, &maxwell, stackup, nets.dbu_um())
-        .map_err(Error::Join)?;
+    let (joined, solved) = join(
+        &multilayer,
+        &panels,
+        dielectric,
+        options,
+        stackup,
+        nets.dbu_um(),
+    )?;
     let reduction = joined
         .network
         .reduce(options.threshold_s)
@@ -537,7 +718,7 @@ pub fn extract(
         &extractions,
         &joined,
         &reduction,
-        panels.panels.len(),
+        solved,
         warnings,
     );
     Ok(Extraction {
@@ -589,6 +770,70 @@ fn partition(nets: &Nets<'_>) -> (Vec<usize>, Vec<Warning>) {
     (extracted, warnings)
 }
 
+/// What the capacitance solve gives the summary: the panels of the mesh
+/// and which solve charged them.
+struct Solved {
+    /// The panels of the mesh.
+    panels: usize,
+    /// The solve that charged them.
+    solve: Solve,
+}
+
+/// Joins the resistive `nets` with the charges of their panels: those of
+/// one dense solve of `panels` in `dielectric`, or, when `options.windowed`
+/// is set or the mesh is above the dense limit, those of a windowed solve
+/// under the windows of `options`; see [Dense and
+/// windowed](#dense-and-windowed). Returns the join and what the solve
+/// reports, for the summary.
+fn join(
+    nets: &[rc::MultilayerNet<'_>],
+    panels: &capacitance::PanelMesh,
+    dielectric: &Dielectric,
+    options: &Options,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<(rc::Extraction, Solved), Error> {
+    let solved = |solve| Solved {
+        panels: panels.panels.len(),
+        solve,
+    };
+    if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
+        let (window, control) = (&options.windows, &options.solve);
+        let found = match dielectric {
+            Dielectric::Homogeneous(medium) => rc::extract_windowed_multilayer(
+                nets, panels, medium, window, control, stackup, dbu_um,
+            ),
+            Dielectric::Stratified(medium) => rc::extract_windowed_multilayer_stratified(
+                nets, panels, medium, window, control, stackup, dbu_um,
+            ),
+        }
+        .map_err(windowed_error)?;
+        let solve = Solve::Windowed(Windows::of(&found.solve));
+        return Ok((found.extraction, solved(solve)));
+    }
+    let maxwell = solve(panels, dielectric, &options.solve)?;
+    let joined =
+        rc::extract_multilayer(nets, panels, &maxwell, stackup, dbu_um).map_err(Error::Join)?;
+    Ok((joined, solved(Solve::Dense)))
+}
+
+/// The error of a windowed join: a window above the dense limit is
+/// [`Error::WindowTooLarge`], every other fault the [`Error::Join`] that
+/// names it.
+fn windowed_error(error: rc::Error) -> Error {
+    match error {
+        rc::Error::Window(WindowError::Solve {
+            conductor: Some(conductor),
+            error: SolveError::TooManyPanels { panels, limit },
+        }) => Error::WindowTooLarge {
+            conductor,
+            panels,
+            limit,
+        },
+        error => Error::Join(error),
+    }
+}
+
 /// The dense solve of `panels` in `dielectric`.
 fn solve(
     panels: &capacitance::PanelMesh,
@@ -599,10 +844,7 @@ fn solve(
         Dielectric::Homogeneous(medium) => capacitance::solve(panels, medium, control),
         Dielectric::Stratified(medium) => capacitance::solve_stratified(panels, medium, control),
     };
-    result.map_err(|error| match error {
-        SolveError::TooManyPanels { panels, limit } => Error::TooManyPanels { panels, limit },
-        error => Error::Solve(error),
-    })
+    result.map_err(Error::Solve)
 }
 
 /// The sheets of a net as [`resistance::extract_multilayer_mesh`] takes them.
@@ -677,7 +919,7 @@ fn summary(
     extractions: &[MultilayerExtraction],
     joined: &rc::Extraction,
     reduction: &reduce::Reduction,
-    panels: usize,
+    solved: Solved,
     warnings: Vec<Warning>,
 ) -> Summary {
     let count = joined.nets.len();
@@ -740,9 +982,11 @@ fn summary(
         })
         .collect();
     let port_count = summaries.iter().map(|net| net.pins.len()).sum();
+    let Solved { panels, solve } = solved;
     Summary {
         dbu_um: nets.dbu_um(),
         panels,
+        solve,
         net_count: summaries.len(),
         port_count,
         nets: summaries,
