@@ -37,7 +37,7 @@ struct RawCut {
 }
 
 #[derive(Deserialize)]
-struct RawPin {
+pub(crate) struct RawPin {
     name: String,
     #[serde(flatten)]
     kind: RawPinKind,
@@ -49,16 +49,17 @@ struct RawPin {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum RawPinKind {
+pub(crate) enum RawPinKind {
     Port,
     Instance { path: Vec<String> },
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawDirection {
+pub(crate) enum RawDirection {
     Input,
     Output,
+    #[default]
     #[serde(rename = "inout")]
     InOut,
 }
@@ -85,7 +86,7 @@ impl From<RawPinKind> for PinKind {
 /// A coordinate as a pair `[x, y]` or as an object `{ "x": …, "y": … }`.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Coord {
+pub(crate) enum Coord {
     Pair(i64, i64),
     Map { x: i64, y: i64 },
 }
@@ -124,17 +125,18 @@ pub(super) fn read(text: &str) -> Result<Layout, serde_json::Error> {
                 centre: cut.centre.into(),
             })
             .collect(),
-        pins: raw
-            .pins
-            .into_iter()
-            .map(|pin| Pin {
-                name: pin.name,
-                kind: pin.kind.into(),
-                direction: pin.direction.into(),
-                layer: pin.layer,
-                min: pin.min.into(),
-                max: pin.max.into(),
-            })
-            .collect(),
+        pins: raw.pins.into_iter().map(pin).collect(),
     })
+}
+
+/// One pin of the raw form as the model holds it.
+pub(crate) fn pin(pin: RawPin) -> Pin {
+    Pin {
+        name: pin.name,
+        kind: pin.kind.into(),
+        direction: pin.direction.into(),
+        layer: pin.layer,
+        min: pin.min.into(),
+        max: pin.max.into(),
+    }
 }

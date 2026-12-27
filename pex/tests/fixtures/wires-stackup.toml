@@ -1,0 +1,25 @@
+dielectrics = []
+
+[[conductors]]
+name = "M1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 0.5
+thickness_um = 0.5
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "M2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 1.4
+thickness_um = 0.4
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+
+[[vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 2.0
+cut_width_um = 0.2

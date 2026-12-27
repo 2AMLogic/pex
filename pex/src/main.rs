@@ -3,7 +3,8 @@
 //! summary, through [`pex::pipeline`].
 //!
 //! ```text
-//! pex --layout <layout.json> --stackup <stackup.json|toml>
+//! pex --layout <layout.json|gds> --stackup <stackup.json|toml>
+//!     [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
 //!     [--spef <file>] [--spice <file>] [--json <file>]
 //!     (--epsilon-r <f> [--ground-plane <z um>]
 //!      | --stratified [--top-epsilon-r <f>] [--backside open|ground]
@@ -14,8 +15,14 @@
 //! ```
 //!
 //! The layout is the [JSON form](pex::layout::Layout::from_json) of the
-//! model and the stackup is a JSON or TOML stackup document, by its
-//! extension. At least one output is named. The dielectric is one
+//! model, a `.json` file, or a binary GDSII stream, a `.gds` file, read
+//! by [`pex::gds`] against the stackup and a
+//! [layer map](pex::gds::LayerMap), a JSON or TOML document by its
+//! extension: the stream's top cell, or the cell `--cell` names, kept
+//! to the window `--window` gives in micrometres. What the stream draws
+//! that the model takes neither is a warning on the standard error, by
+//! layer and datatype. The stackup is a JSON or TOML stackup document,
+//! by its extension. At least one output is named. The dielectric is one
 //! homogeneous permittivity, with the dielectric open or bounded below by
 //! a ground plane at `z` micrometres, or the slabs of the stackup, under a
 //! half space of `--top-epsilon-r` (1.0, air) and over an open backside of
@@ -51,6 +58,7 @@ use std::process::ExitCode;
 use pex::capacitance::{
     Backside, Boundary, Medium, SolveError, StratifiedMedium, SurfaceConvention,
 };
+use pex::gds::{self, LayerMap, Library};
 use pex::layout::Layout;
 use pex::pipeline::{self, Dielectric, Options};
 use pex::spef;
@@ -61,7 +69,8 @@ const USAGE: &str = "\
 pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON summary
 
 USAGE:
-    pex --layout <layout.json> --stackup <stackup.json|toml>
+    pex --layout <layout.json|gds> --stackup <stackup.json|toml>
+        [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
         [--spef <file>] [--spice <file>] [--json <file>]
         (--epsilon-r <f> [--ground-plane <z um>] |
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
@@ -70,8 +79,11 @@ USAGE:
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
-    --layout <file>        The layout model in its JSON form
+    --layout <file>        The layout model in its JSON form (.json), or a binary GDSII stream (.gds)
     --stackup <file>       A stackup document, JSON or TOML by its extension
+    --layer-map <file>     The layer map of a GDSII stream: via layers, label layers, pins, JSON or TOML
+    --cell <name>          The cell of the stream to read; without it, the only cell no other references
+    --window <x0,y0,x1,y1> Keep a GDSII stream to the window, in micrometres; whole shapes
     --spef <file>          Write the IEEE 1481 SPEF file
     --spice <file>         Write the SPICE subcircuit of the reduced network
     --json <file>          Write the JSON summary
@@ -114,6 +126,9 @@ fn main() -> ExitCode {
 struct Args {
     layout: Option<PathBuf>,
     stackup: Option<PathBuf>,
+    layer_map: Option<PathBuf>,
+    cell: Option<String>,
+    window: Option<String>,
     spef: Option<PathBuf>,
     spice: Option<PathBuf>,
     json: Option<PathBuf>,
@@ -186,6 +201,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
         match flag.as_str() {
             "--layout" => parsed.layout = Some(reader.path(&flag)?),
             "--stackup" => parsed.stackup = Some(reader.path(&flag)?),
+            "--layer-map" => parsed.layer_map = Some(reader.path(&flag)?),
+            "--cell" => parsed.cell = Some(reader.value(&flag)?),
+            "--window" => parsed.window = Some(reader.value(&flag)?),
             "--spef" => parsed.spef = Some(reader.path(&flag)?),
             "--spice" => parsed.spice = Some(reader.path(&flag)?),
             "--json" => parsed.json = Some(reader.path(&flag)?),
@@ -225,6 +243,9 @@ enum Fault {
     },
     Stackup(StackupError),
     Layout(serde_json::Error),
+    Gds(gds::Error),
+    LayerMapJson(serde_json::Error),
+    LayerMapToml(toml::de::Error),
     Medium(SolveError),
     Extract(pipeline::Error),
     Spef(spef::Error),
@@ -249,6 +270,13 @@ impl fmt::Display for Fault {
             Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Stackup(error) => write!(f, "{error}"),
             Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
+            Self::Gds(error) => write!(f, "the GDSII stream cannot be read: {error}"),
+            Self::LayerMapJson(error) => {
+                write!(f, "the layer map is not in its JSON form: {error}")
+            }
+            Self::LayerMapToml(error) => {
+                write!(f, "the layer map is not in its TOML form: {error}")
+            }
             Self::Medium(error) => write!(f, "the dielectric slabs are not a medium: {error}"),
             Self::Extract(error) => write!(f, "{error}"),
             Self::Spef(error) => write!(f, "the SPEF file cannot be written: {error}"),
@@ -282,6 +310,86 @@ fn stackup(path: &Path) -> Result<Stackup, Fault> {
         }
     }
     .map_err(Fault::Stackup)
+}
+
+/// The layout at `path`: the JSON form of the model for a `.json`
+/// file, or a GDSII stream for a `.gds` file, read against the stackup
+/// with the layer map at `map` when one is named, the cell `cell`
+/// names over the one the map names, and the window `window` gives over
+/// the one of the map. The warnings of the stream come back with the
+/// layout.
+fn layout(
+    path: &Path,
+    stackup: &Stackup,
+    map: Option<&Path>,
+    cell: Option<&str>,
+    window: Option<&str>,
+) -> Result<(Layout, Vec<gds::Warning>), Fault> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => {
+            let text = read(path)?;
+            Layout::from_json(&text)
+                .map(|layout| (layout, Vec::new()))
+                .map_err(Fault::Layout)
+        }
+        Some("gds") => {
+            let bytes = fs::read(path).map_err(|source| Fault::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+            let map = match map {
+                Some(path) => layer_map(path)?,
+                None => LayerMap::default(),
+            };
+            let map = LayerMap {
+                cell: cell.map(str::to_owned).or(map.cell),
+                window_um: match window {
+                    Some(text) => Some(parse_window(text)?),
+                    None => map.window_um,
+                },
+                ..map
+            };
+            let read = Library::from_bytes(&bytes)
+                .and_then(|library| library.read(stackup, &map))
+                .map_err(Fault::Gds)?;
+            Ok((read.layout, read.warnings))
+        }
+        _ => Err(Fault::Usage(format!(
+            "the layout {} is neither a .json nor a .gds file",
+            path.display()
+        ))),
+    }
+}
+
+/// The layer map at `path`: JSON or TOML by its extension.
+fn layer_map(path: &Path) -> Result<LayerMap, Fault> {
+    let text = read(path)?;
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => LayerMap::from_json(&text).map_err(Fault::LayerMapJson),
+        Some("toml") => LayerMap::from_toml(&text).map_err(Fault::LayerMapToml),
+        _ => Err(Fault::Usage(format!(
+            "the layer map {} is neither a .json nor a .toml file",
+            path.display()
+        ))),
+    }
+}
+
+/// The window of `--window`, four numbers in micrometres.
+fn parse_window(text: &str) -> Result<[f64; 4], Fault> {
+    let wrong = || {
+        Fault::Usage(format!(
+            "--window needs four numbers x0,y0,x1,y1 in micrometres, got {text:?}"
+        ))
+    };
+    let values: Vec<f64> = text
+        .split(',')
+        .map(|value| value.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| wrong())?;
+    match values.as_slice() {
+        [x0, y0, x1, y1] => Ok([*x0, *y0, *x1, *y1]),
+        _ => Err(wrong()),
+    }
 }
 
 /// The dielectric of the solve from the command line, resolved against
@@ -389,6 +497,15 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     }
     let mut named: Vec<(&str, &Path)> =
         vec![("--layout", &layout_path), ("--stackup", &stackup_path)];
+    if let Some(map) = &args.layer_map {
+        if let Some((first, _)) = named.iter().find(|(_, other)| same_file(other, map)) {
+            return Err(Fault::Usage(format!(
+                "--layer-map and {first} name the same file, {}: each is to be its own",
+                map.display()
+            )));
+        }
+        named.push(("--layer-map", map));
+    }
     for (flag, path) in outputs
         .iter()
         .filter_map(|(flag, path)| path.as_ref().map(|path| (*flag, path)))
@@ -401,11 +518,20 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         }
         named.push((flag, path));
     }
-    let layout = Layout::from_json(&read(&layout_path)?).map_err(Fault::Layout)?;
     let stackup = stackup(&stackup_path)?;
+    let (layout, stream_warnings) = layout(
+        &layout_path,
+        &stackup,
+        args.layer_map.as_deref(),
+        args.cell.as_deref(),
+        args.window.as_deref(),
+    )?;
     let dielectric = dielectric(&args, &stackup)?;
     let extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
         .map_err(Fault::Extract)?;
+    for warning in &stream_warnings {
+        eprintln!("pex: warning: {warning}");
+    }
     for warning in &extraction.summary.warnings {
         eprintln!("pex: warning: {}: {warning}", warning.code);
     }

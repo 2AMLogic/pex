@@ -257,7 +257,7 @@ use crate::stackup::{ConductorLayer, Stackup};
 
 pub use crate::bias::Region;
 
-mod json;
+pub(crate) mod json;
 mod landing;
 mod merge;
 
