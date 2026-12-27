@@ -31,7 +31,21 @@ net, on one layer or across layers through vias, with the panel charges of one
 capacitance solve into the distributed RC network it reduces. Such a network
 is written as a SPICE `.subckt` by `pex::spice::write_network_subckt`, and as
 IEEE 1481 SPEF by `pex::spef`, one `*D_NET` block per net, from the nets and
-connections the caller names. End-to-end layout extraction remains planned.
+connections the caller names. `pex::layout` merges the shapes, via cuts and
+pins of a layout drawn against a stackup into nets with their sheets, and
+`pex::pipeline` takes a layout model and a stackup through all of it to a
+reduced RC network, a SPEF file, a SPICE `.subckt` and a JSON summary; the
+`pex` command runs that pipeline on the layout in its JSON form:
+
+```sh
+pex --layout layout.json --stackup stackup.json \
+    --spef out.spef --spice out.spice --json out.json \
+    --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
+```
+
+`pex --help` lists the options; the JSON form of the layout is documented in
+[`pex::layout`](pex/src/layout.rs). The pipeline solves the capacitance
+densely, so a layout of more than 8192 panels is refused by name.
 
 ## Why build this
 
@@ -88,7 +102,9 @@ geometry, dielectric stackup descriptions, and
    as a SPICE `.subckt` with a JSON extraction report of its port mapping, and
    a reduced RC network as a `.subckt`;
    `pex::spef` writes a reduced RC network as SPEF, one `*D_NET` block per
-   net.
+   net. `pex::pipeline` takes a layout model and a stackup through the
+   resistance, capacitance and reduction stages above to the two files and a
+   JSON summary, and the `pex` command runs it.
 
 ## Correctness
 
@@ -192,19 +208,41 @@ the written one at the seventh digit. The test skips where the program is
 absent; the capture of the run at OpenROAD `26Q3-1510-g6cb3f2b704` is
 committed in `pex/tests/fixtures/opensta-spef.txt`.
 
-CI runs every check against ngspice: the three above, and that of
+`cargo test --test pipeline` checks the layout pipeline `pex::pipeline` and
+the `pex` command. A hand-written model of two nets across two layers joined
+by a cut, with a port and an instance pin on each net, is extracted into
+SPEF, SPICE and the JSON summary: the network passes
+`pex::verify` before and after a reduction, the direct-current conductance
+among the pins, a Schur complement of the network solved by the test's own
+code, is the same before and after and is the resistance the summary
+reports; a net with no pin or with one is a warning by name and in no
+file; a mesh above the dense panel limit is `TooManyPanels` and the command
+exits non-zero having written no file; under an etch bias the resistance and
+the capacitance are those of the layout drawn at its etched size, and differ
+from the unbiased and the oppositely biased ones; and the bytes of the three
+files are the same across runs and input orders. With ngspice on `PATH` the
+written subcircuit is run: the port currents at 1 Hz are the columns of
+that direct-current matrix within `1e-9`, and with every port at one volt
+the current is that of the total capacitance to ground. With `openroad` on
+`PATH`, OpenSTA reads the written SPEF file through `read_spef` and the wire
+capacitance it reports for each net is the total of the net's block within
+`1e-6` relative; the capture of the run is committed in
+`pex/tests/fixtures/opensta-pipeline-spef.txt`.
+
+CI runs every check against ngspice: the three above, that of
 `pex/tests/reduce.rs`, `cargo test --test reduce -- ngspice --nocapture`,
 which compares the AC port currents of a ladder and of its reduction with
-the nodal solves of that file. Each of its runners installs ngspice from the
-Ubuntu package and prints its version. A test that needs ngspice and cannot
+the nodal solves of that file, and that of `pex/tests/pipeline.rs`. Each of
+its runners installs ngspice from the Ubuntu package and prints its version. A test that needs ngspice and cannot
 start it prints that it is skipped and passes, which prints `ok` as a test
 that ran does. So CI runs the tests with `PEX_REQUIRE_NGSPICE=1`, which makes
 a missing ngspice a failure that names the variable, and then runs the
 ngspice tests again with their output shown, where the log says what each of
 them measured. Without the variable, a developer who has no ngspice still
-gets the skip. The OpenSTA check is the one check against a simulator that
-CI does not run: no runner installs `openroad`, so it still runs only where
-`openroad` is installed, and the committed capture stands in elsewhere.
+gets the skip. The OpenSTA checks, of `pex/tests/spef.rs` and
+`pex/tests/pipeline.rs`, are the one check against a simulator that CI does
+not run: no runner installs `openroad`, so they still run only where
+`openroad` is installed, and the committed captures stand in elsewhere.
 
 ## Licence
 

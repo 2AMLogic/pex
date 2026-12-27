@@ -4,6 +4,7 @@ pub mod benchmarks;
 pub mod bias;
 pub mod capacitance;
 pub mod layout;
+pub mod pipeline;
 pub mod rc;
 pub mod reduce;
 pub mod resistance;

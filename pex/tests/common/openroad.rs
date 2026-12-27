@@ -1,5 +1,7 @@
-//! The OpenSTA harness of the acceptance test of the written SPEF file,
-//! `pex/tests/spef.rs`, which declares it by path. OpenSTA is run as the
+//! The OpenSTA harness of the acceptance tests of written SPEF files,
+//! `pex/tests/spef.rs` and `pex/tests/pipeline.rs`, which declare it by
+//! path, and the buffer cell their designs are built from, [LEF] and
+//! [Liberty](liberty), written here from scratch. OpenSTA is run as the
 //! program `openroad`, which reads a LEF; it is used as an external
 //! program and none of its source is read.
 //!
@@ -57,5 +59,109 @@ pub fn openroad_output(files: &[(&str, &str)], script: &str) -> String {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     fs::remove_dir_all(&dir).unwrap();
+    text
+}
+
+/// The LEF of the OpenSTA design: one routing layer and one cell, a
+/// buffer with the input `A` and the output `Z`.
+pub const LEF: &str = "VERSION 5.8 ;\n\
+BUSBITCHARS \"[]\" ;\n\
+DIVIDERCHAR \"/\" ;\n\
+UNITS\n\
+  DATABASE MICRONS 1000 ;\n\
+END UNITS\n\
+MANUFACTURINGGRID 0.005 ;\n\
+SITE unit\n\
+  SIZE 0.46 BY 2.72 ;\n\
+  CLASS CORE ;\n\
+END unit\n\
+LAYER met1\n\
+  TYPE ROUTING ;\n\
+  DIRECTION HORIZONTAL ;\n\
+  PITCH 0.34 ;\n\
+  WIDTH 0.14 ;\n\
+  END met1\n\
+MACRO BUF\n\
+  CLASS CORE ;\n\
+  ORIGIN 0 0 ;\n\
+  SIZE 1.38 BY 2.72 ;\n\
+  PIN A\n\
+    DIRECTION INPUT ;\n\
+    USE SIGNAL ;\n\
+    PORT\n\
+      LAYER met1 ;\n\
+        RECT 0 1.2 0.2 1.4 ;\n\
+    END\n\
+  END A\n\
+  PIN Z\n\
+    DIRECTION OUTPUT ;\n\
+    USE SIGNAL ;\n\
+    PORT\n\
+      LAYER met1 ;\n\
+        RECT 1.18 1.2 1.38 1.4 ;\n\
+    END\n\
+  END Z\n\
+END BUF\n\
+END LIBRARY\n";
+
+/// The Liberty of the OpenSTA design: the library `demo` and the cell
+/// `BUF`, its pins with a capacitance and one combinational timing arc
+/// with 2 by 2 tables.
+const LIBERTY: &str = "library (demo) {\n\
+  technology (cmos);\n\
+  delay_model : table_lookup;\n\
+  time_unit : \"1ns\";\n\
+  capacitive_load_unit (1, fF);\n\
+  pulling_resistance_unit : \"1kohm\";\n\
+  voltage_unit : \"1V\";\n\
+  current_unit : \"1mA\";\n\
+  operating_conditions (typical) {\n\
+    process : 1;\n\
+    voltage : 1;\n\
+    temperature : 25;\n\
+  }\n\
+  default_operating_conditions : typical;\n\
+  lu_table_template (timing_2x2) {\n\
+    variable_1 : input_net_transition;\n\
+    variable_2 : total_output_net_capacitance;\n\
+    index_1 (\"0.0, 1.0\");\n\
+    index_2 (\"0.0, 1.0\");\n\
+  }\n\
+  cell (BUF) {\n\
+    area : 3.75;\n\
+    pin (A) {\n\
+      direction : input;\n\
+      capacitance : 1.0;\n\
+    }\n\
+    pin (Z) {\n\
+      direction : output;\n\
+      function : \"A\";\n\
+      timing () {\n\
+        related_pin : \"A\";\n\
+        timing_sense : positive_unate;\n\
+        timing_type : combinational;\n\
+";
+const LIBERTY_ARCS: [&str; 4] = [
+    "cell_rise",
+    "cell_fall",
+    "rise_transition",
+    "fall_transition",
+];
+const LIBERTY_END: &str = "      }\n\
+    }\n\
+  }\n\
+}\n";
+
+/// The Liberty text, its four tables written by one rule.
+pub fn liberty() -> String {
+    let mut text = String::from(LIBERTY);
+    for arc in LIBERTY_ARCS {
+        text.push_str(&format!("        {arc} (timing_2x2) {{\n"));
+        text.push_str("          index_1 (\"0.0, 1.0\");\n");
+        text.push_str("          index_2 (\"0.0, 1.0\");\n");
+        text.push_str("          values (\"0.0, 0.1\", \"0.1, 0.2\");\n");
+        text.push_str("        }\n");
+    }
+    text.push_str(LIBERTY_END);
     text
 }

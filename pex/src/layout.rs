@@ -3,7 +3,8 @@
 //! a net across layers joined by its via cuts, and the pins that name its
 //! terminals. The result feeds [`capacitance::mesh`] and the resistance
 //! extraction of [`resistance::extract_multilayer`] as they stand; nothing
-//! here reads a file, runs a command line or writes a netlist.
+//! here runs a command line or writes a netlist, and the one form it reads
+//! is [the JSON form](Layout::from_json) of the model.
 //!
 //! # Model
 //!
@@ -13,7 +14,10 @@
 //! name of its net or none. A [`Cut`] is one square of a via layer about a
 //! database point. A [`Pin`] names a terminal and gives the rectangle of
 //! its patch on a conductor layer; the patch adds no metal and is the
-//! rectangle terminal [`resistance`] holds at one potential.
+//! rectangle terminal [`resistance`] holds at one potential. A pin is a
+//! port of the design or a pin of an instance, its [`PinKind`], and has a
+//! [`Direction`], as a SPEF `*CONN` record states both; its
+//! [`node_name`](Pin::node_name) is the name of its network node.
 //!
 //! # Merge
 //!
@@ -69,7 +73,11 @@
 //!
 //! # Pins and landings
 //!
-//! A pin needs a unique, nonblank name. A patch of zero width or height
+//! A pin needs a unique, nonblank [`node_name`](Pin::node_name): its name
+//! as a port, or the path of its instance joined by `/` and its name after
+//! a `:`, as a SPEF file writes the pin, as a pin of an instance. An
+//! instance path that is empty or holds a blank level is
+//! [`Error::BlankInstancePath`]. A patch of zero width or height
 //! gives [`Error::ZeroAreaPin`]. Its positive-area overlap must select
 //! exactly one region on the pin's layer. Zero matches give [`Error::PinOffMetal`]
 //! and multiple matches give [`Error::AmbiguousPin`].
@@ -77,6 +85,57 @@
 //! A cut lands on exactly one region on each of its two layers. Zero matches
 //! give [`Error::MissingLanding`] and multiple matches give [`Error::AmbiguousLanding`].
 //! Repeated cuts at the same centre on the same via layer resolve to one physical cut.
+//!
+//! # JSON form
+//!
+//! [`Layout::from_json`] reads the model from a JSON object, until a
+//! reader of a layout format lands:
+//!
+//! ```text
+//! {
+//!   "dbu_um": 0.001,
+//!   "shapes": [
+//!     { "layer": "M1", "net": "a", "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]],
+//!       "holes": [] }
+//!   ],
+//!   "cuts": [ { "via": 0, "centre": [9000, 1000] } ],
+//!   "pins": [
+//!     { "name": "in", "kind": "port", "direction": "input", "layer": "M1",
+//!       "min": [500, 500], "max": [1500, 1500] },
+//!     { "name": "Z", "kind": "instance", "path": ["U1"], "direction": "output",
+//!       "layer": "M2", "min": [6000, 300], "max": [7000, 1300] }
+//!   ]
+//! }
+//! ```
+//!
+//! `dbu_um` is required; `shapes`, `cuts` and `pins` are empty when left
+//! out, and so are `holes` and `net`. A coordinate is a pair `[x, y]` of
+//! integers or an object `{ "x": …, "y": … }`. A `net` of `null` derives
+//! the net from connectivity. A pin's `kind` is `"port"`, or `"instance"`
+//! with a `path`, one level per entry; its `direction` is `"input"`,
+//! `"output"` or `"inout"`. Nothing is checked beyond the syntax: the
+//! rules of the model are [`Layout::resolve`]'s to enforce.
+//!
+//! ```
+//! use pex::layout::Layout;
+//! use pex::resistance::Point;
+//!
+//! let layout = Layout::from_json(r#"
+//!   { "dbu_um": 0.001,
+//!     "shapes": [ { "layer": "M1", "outline": [[0, 0], [10, 0], [10, 2], [0, 2]] } ],
+//!     "cuts": [],
+//!     "pins": [
+//!       { "name": "a", "kind": "port", "direction": "input", "layer": "M1",
+//!         "min": [0, 0], "max": [1, 1] },
+//!       { "name": "b", "kind": "port", "direction": "output", "layer": "M1",
+//!         "min": { "x": 9, "y": 1 }, "max": { "x": 10, "y": 2 } }
+//!     ]
+//!   }
+//! "#).unwrap();
+//! assert_eq!(layout.dbu_um, 0.001);
+//! assert_eq!(layout.shapes[0].outline[2], Point::new(10, 2));
+//! assert_eq!(layout.pins[1].min, Point::new(9, 1));
+//! ```
 //!
 //! # Etch bias
 //!
@@ -92,7 +151,7 @@
 //! joins it through a cut, and two pins name the terminals of the net.
 //!
 //! ```
-//! use pex::layout::{Cut, Layout, Pin, Shape};
+//! use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
 //! use pex::resistance::Point;
 //! use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
 //!
@@ -134,12 +193,16 @@
 //!     pins: vec![
 //!         Pin {
 //!             name: "in".into(),
+//!             kind: PinKind::Port,
+//!             direction: Direction::Input,
 //!             layer: "M1".into(),
 //!             min: Point::new(100, 200),
 //!             max: Point::new(200, 300),
 //!         },
 //!         Pin {
-//!             name: "out".into(),
+//!             name: "Z".into(),
+//!             kind: PinKind::Instance { path: vec!["U1".into()] },
+//!             direction: Direction::Output,
 //!             layer: "M2".into(),
 //!             min: Point::new(600, 300),
 //!             max: Point::new(700, 400),
@@ -151,6 +214,10 @@
 //! assert_eq!(nets.nets().len(), 1);
 //! let net = &nets.nets()[0];
 //! assert_eq!(net.name, "net0");
+//! assert_eq!(
+//!     net.pins().map(|pin| format!("{} -> {}", pin.name, pin.node_name())).collect::<Vec<_>>(),
+//!     ["in -> in", "Z -> U1:Z"]
+//! );
 //! // The L, counter-clockwise from its lowest vertex.
 //! assert_eq!(
 //!     net.regions[0].region.outline,
@@ -185,14 +252,23 @@ use crate::groups::Groups;
 use crate::resistance::{
     self, in_range, validate_region, Conductor, Point, RegionError, Segment, Terminal, ViaCut,
 };
+pub use crate::spef::Direction;
 use crate::stackup::{ConductorLayer, Stackup};
 
 pub use crate::bias::Region;
 
+mod json;
 mod landing;
 mod merge;
 
 use landing::Patch;
+
+/// The divider between two levels of the path of an instance, as a SPEF
+/// file declares it.
+const DIVIDER: char = '/';
+/// The delimiter between the path of an instance and the pin on it, as a
+/// SPEF file declares it.
+const DELIMITER: char = ':';
 
 /// A polygon with holes drawn on a conductor layer.
 #[derive(Debug, Clone, PartialEq)]
@@ -218,17 +294,53 @@ pub struct Cut {
     pub centre: Point,
 }
 
+/// What a [`Pin`] is to the design, as a SPEF `*CONN` record says: a port
+/// of the design or a pin of an instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinKind {
+    /// A port of the design.
+    Port,
+    /// A pin of an instance: `path` names the instance, one level of its
+    /// hierarchical path per entry from the outermost in.
+    Instance { path: Vec<String> },
+}
+
 /// A named terminal: a patch that adds no metal, held at one potential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
-    /// Name of the terminal, unique in the layout and not blank.
+    /// Name of the terminal, unique in the layout as [`Pin::node_name`]
+    /// writes it and not blank: the name of a port, or the name of the pin
+    /// on its instance.
     pub name: String,
+    /// A port of the design, or a pin of an instance.
+    pub kind: PinKind,
+    /// Which way the net goes through the pin, as the design sees it.
+    pub direction: Direction,
     /// Name of a conductor layer of the stackup.
     pub layer: String,
     /// A corner of the patch.
     pub min: Point,
     /// The opposite corner of the patch.
     pub max: Point,
+}
+
+impl Pin {
+    /// The name of the network node of the pin, and of its resistance
+    /// terminal: the name of a port, or the path of its instance joined by
+    /// `/` and its name after a `:`, as a SPEF file writes the pin.
+    pub fn node_name(&self) -> String {
+        node_name(&self.name, &self.kind)
+    }
+}
+
+/// The [`node_name`](Pin::node_name) of a pin of `name` and `kind`.
+fn node_name(name: &str, kind: &PinKind) -> String {
+    match kind {
+        PinKind::Port => name.to_owned(),
+        PinKind::Instance { path } => {
+            format!("{}{DELIMITER}{name}", path.join(&DIVIDER.to_string()))
+        }
+    }
 }
 
 /// A layout drawn against a stackup, in integer database units.
@@ -253,19 +365,31 @@ pub struct NetRegion {
     /// holes, each ring started at its lowest vertex, the holes sorted
     /// from there.
     pub region: Region,
-    /// The pins on the region, by name.
+    /// The pins on the region, by [`node_name`](NetPin::node_name).
     pub pins: Vec<NetPin>,
 }
 
 /// A pin on a region of a net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetPin {
-    /// Name of the terminal.
+    /// The name of the pin, as [`Pin::name`](Pin) gives it.
     pub name: String,
+    /// A port of the design, or a pin of an instance.
+    pub kind: PinKind,
+    /// Which way the net goes through the pin, as the design sees it.
+    pub direction: Direction,
     /// The lower-left corner of the patch.
     pub min: Point,
     /// The upper-right corner of the patch.
     pub max: Point,
+}
+
+impl NetPin {
+    /// The [`node_name`](Pin::node_name) of the pin, the name of its
+    /// network node and of its resistance terminal.
+    pub fn node_name(&self) -> String {
+        node_name(&self.name, &self.kind)
+    }
 }
 
 /// A via cut landing on a net.
@@ -335,8 +459,11 @@ pub enum Error {
     BlankNet { shape: usize },
     /// The pin's name is whitespace only.
     BlankPin(usize),
-    /// The pin repeats the name of an earlier one.
+    /// The pin repeats the [`node_name`](Pin::node_name) of an earlier one.
     DuplicatePin(usize),
+    /// The pin is a pin of an instance whose path is empty or holds a
+    /// level that is whitespace only.
+    BlankInstancePath(usize),
     /// A corner of the pin's patch is beyond the `2^40` limit.
     PinCoordinate { pin: usize, value: i64 },
     /// The pin has zero width or height.
@@ -410,6 +537,10 @@ impl fmt::Display for Error {
             Self::BlankNet { shape } => write!(f, "shape {shape} names a blank net"),
             Self::BlankPin(pin) => write!(f, "pin {pin} has a blank name"),
             Self::DuplicatePin(pin) => write!(f, "pin {pin} repeats an earlier name"),
+            Self::BlankInstancePath(pin) => write!(
+                f,
+                "pin {pin} is a pin of an instance whose path is empty or has a blank level"
+            ),
             Self::PinCoordinate { pin, value } => write!(
                 f,
                 "coordinate {value} of pin {pin} exceeds the +/-2^40 limit"
@@ -553,6 +684,16 @@ fn on_segment(p: Point, s: Segment) -> bool {
 }
 
 impl Layout {
+    /// Loads a layout from [its JSON form](#json-form).
+    ///
+    /// # Errors
+    ///
+    /// [`serde_json::Error`] for text that is not the JSON form of a
+    /// layout: the diagnosis carries its line and column.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        json::read(text)
+    }
+
     /// Resolves the layout against `stackup`: merges the shapes of each
     /// layer into regions, joins them into nets through cuts and binds the
     /// pins to their regions. The nets are sorted by name, and the result
@@ -618,12 +759,17 @@ impl Layout {
 
         // Each pin on one region of its layer.
         let mut pins_of: Vec<Vec<NetPin>> = vec![Vec::new(); regions.len()];
-        let mut names: HashSet<&str> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::new();
         for (index, pin) in self.pins.iter().enumerate() {
             if pin.name.trim().is_empty() {
                 return Err(Error::BlankPin(index));
             }
-            if !names.insert(pin.name.as_str()) {
+            if let PinKind::Instance { path } = &pin.kind {
+                if path.is_empty() || path.iter().any(|level| level.trim().is_empty()) {
+                    return Err(Error::BlankInstancePath(index));
+                }
+            }
+            if !names.insert(pin.node_name()) {
                 return Err(Error::DuplicatePin(index));
             }
             if !layers.contains_key(pin.layer.as_str()) {
@@ -656,6 +802,8 @@ impl Layout {
                 [] => return Err(Error::PinOffMetal { pin: index }),
                 [one] => pins_of[*one].push(NetPin {
                     name: pin.name.clone(),
+                    kind: pin.kind.clone(),
+                    direction: pin.direction,
                     min,
                     max,
                 }),
@@ -783,7 +931,7 @@ impl Layout {
                 cuts: Vec::new(),
             });
             position[region] = net.regions.len();
-            pins.sort_by(|a, b| a.name.cmp(&b.name));
+            pins.sort_by_key(|pin| pin.node_name());
             net.regions.push(NetRegion {
                 layer: merged.layer,
                 region: merged.region,
@@ -898,7 +1046,7 @@ impl<'a> Nets<'a> {
                 terminals: region
                     .pins
                     .iter()
-                    .map(|pin| Terminal::rect(pin.name.clone(), pin.min, pin.max))
+                    .map(|pin| Terminal::rect(pin.node_name(), pin.min, pin.max))
                     .collect(),
             };
             let conductor = if etched {
