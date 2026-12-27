@@ -124,9 +124,9 @@
 //! between the two estimates of one coupling before they were combined,
 //! over the geometric mean of the two diagonal entries; it is not an error
 //! estimate, and says nothing of the error against a dense solve, which is
-//! that of the halo. The dropped pairs are every pair of nets no window
-//! held together, lower name first and in byte order, as many as there
-//! are. The members are in a fixed order and the
+//! that of the halo. The dropped pairs are every pair of nets neither of
+//! which has a window that held the other, lower name first and in byte
+//! order, as many as there are. The members are in a fixed order and the
 //! couplings by net name, so that the same layout gives the same bytes
 //! whatever the order of its shapes, cuts and pins, on either path.
 //!
@@ -428,15 +428,51 @@ pub struct Windows {
     pub largest_window: usize,
     /// Whether every window held the whole mesh, so nothing was dropped.
     pub complete: bool,
-    /// Every pair of nets no window held together, lower name first and
-    /// in byte order: their coupling was dropped and is absent from the
-    /// network and from the maps of both. A net a window held only in
-    /// part is coupled through that part and is not listed.
-    pub dropped: Vec<[String; 2]>,
+    /// Every pair of nets neither of which has a window that held the
+    /// other: their coupling was dropped and is absent from the network
+    /// and from the maps of both. A net a window held only in part is
+    /// coupled through that part and is not listed.
+    pub dropped: DroppedPairs,
     /// The two estimates of one coupling that differed most before they
     /// were combined, `None` when no two nets shared a window. It is not
     /// an error estimate: see [Summary](#summary).
     pub asymmetry: Option<Asymmetry>,
+}
+
+/// The pairs of nets whose coupling the halo dropped: each name held once
+/// and each pair as two indices, as the pairs grow with the square of the
+/// nets. Written as a list of pairs of names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedPairs {
+    /// The names of the nets, in byte order.
+    nets: Vec<String>,
+    /// Indices into `nets`, lower first, in order.
+    pairs: Vec<[usize; 2]>,
+}
+
+impl DroppedPairs {
+    /// The pairs by net name, lower first, in byte order.
+    pub fn iter(&self) -> impl Iterator<Item = [&str; 2]> + '_ {
+        self.pairs
+            .iter()
+            .map(|pair| pair.map(|net| self.nets[net].as_str()))
+    }
+
+    /// The number of pairs.
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Whether no pair was dropped.
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+}
+
+impl Serialize for DroppedPairs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
 }
 
 /// The two estimates of one coupling that differed most before they were
@@ -456,7 +492,7 @@ pub struct Asymmetry {
 
 impl Windows {
     /// The report of `solve`, a windowed solve over nets.
-    fn of(solve: &Windowed) -> Self {
+    fn of(solve: Windowed) -> Self {
         let asymmetry = solve.asymmetry.map(|worst| {
             let [first, second] = [worst.row, worst.column].map(|k| solve.conductors[k].clone());
             Asymmetry {
@@ -472,10 +508,10 @@ impl Windows {
             windows: solve.windows,
             largest_window: solve.largest_window,
             complete: solve.complete,
-            dropped: solve
-                .dropped_pairs()
-                .map(|[a, b]| [a.to_owned(), b.to_owned()])
-                .collect(),
+            dropped: DroppedPairs {
+                nets: solve.conductors,
+                pairs: solve.dropped,
+            },
             asymmetry,
         }
     }
@@ -808,7 +844,7 @@ fn join(
             ),
         }
         .map_err(windowed_error)?;
-        let solve = Solve::Windowed(Windows::of(&found.solve));
+        let solve = Solve::Windowed(Windows::of(found.solve));
         return Ok((found.extraction, solved(solve)));
     }
     let maxwell = solve(panels, dielectric, &options.solve)?;

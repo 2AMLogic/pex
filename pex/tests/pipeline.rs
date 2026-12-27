@@ -356,7 +356,7 @@ fn total(net: &NetSummary) -> f64 {
 /// The summary `found` against the summary `reference` of the same nets,
 /// each in the order of its nets: the largest relative difference of a
 /// net's total capacitance, and of a coupling over the geometric mean of
-/// the totals of its two nets, the normalization of the tables of
+/// the reference totals of its two nets, the normalization of the tables of
 /// `pex::capacitance::windowed`. A coupling one summary lacks is zero.
 fn differences(reference: &Summary, found: &Summary) -> (f64, f64) {
     fn by_name(summary: &Summary) -> BTreeMap<&str, &NetSummary> {
@@ -383,7 +383,7 @@ fn differences(reference: &Summary, found: &Summary) -> (f64, f64) {
             .map(String::as_str)
             .collect();
         for to in others {
-            let scale = (total(net) * total(found[to])).sqrt();
+            let scale = (total(other) * total(reference[to])).sqrt();
             worst.1 = worst
                 .1
                 .max((coupling(net, to) - coupling(other, to)).abs() / scale);
@@ -923,7 +923,9 @@ fn the_windowed_path_below_the_limit_agrees_with_the_dense_one() {
     let expected: Vec<[String; 2]> = (0..20)
         .flat_map(|i| (i + 3..20).map(move |j| [format!("n{i:03}"), format!("n{j:03}")]))
         .collect();
-    assert_eq!(windows.dropped, expected);
+    assert!(windows.dropped.iter().eq(expected
+        .iter()
+        .map(|pair| [pair[0].as_str(), pair[1].as_str()])));
     let asymmetry = windows.asymmetry.as_ref().expect("two estimates");
     assert!(asymmetry.nets[0] < asymmetry.nets[1]);
     assert!(asymmetry.relative > 0.0);
@@ -971,6 +973,7 @@ fn the_windowed_path_below_the_limit_agrees_with_the_dense_one() {
         ),
         (Some("windowed"), Some(80), Some(false), 153)
     );
+    assert_eq!(report["dropped"], serde_json::json!(expected));
     let figures = &report["asymmetry"];
     assert_eq!(
         figures["nets"].as_array().unwrap(),

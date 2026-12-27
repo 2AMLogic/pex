@@ -51,9 +51,10 @@
 //! # What is dropped
 //!
 //! Metal outside a window is absent from it: it neither couples to the
-//! section nor screens it. A pair of conductors that no window holds
-//! together has a coupling of exactly zero and is listed in
-//! [`Windowed::dropped`]. A conductor that a window holds only in part is
+//! section nor screens it. A pair of conductors of which neither's own
+//! windows hold the other has a coupling of exactly zero and is listed in
+//! [`Windowed::dropped`], even when both are in a window of a third
+//! conductor. A conductor that a window holds only in part is
 //! coupled through that part alone and is not listed.
 //! [`Windowed::complete`] says whether every window held the whole mesh, in
 //! which case nothing at all was dropped. The result repeats the halo and
@@ -82,8 +83,8 @@
 //! # Cost and limits
 //!
 //! Each window must fit the dense limit of 8192 panels; all are sized before
-//! any is solved, and the first too large is a [`WindowError::Solve`] of
-//! [`SolveError::TooManyPanels`]. Choose a shorter section or halo then. The
+//! any is solved, and the first too large, at which the sizing stops, is a
+//! [`WindowError::Solve`] of [`SolveError::TooManyPanels`]. Choose a shorter section or halo then. The
 //! checks of the whole mesh still compare every pair of panels, and the
 //! result is a dense matrix over conductors. No runtime is claimed here.
 //!
@@ -181,10 +182,10 @@ pub struct Windowed {
     pub largest_window: usize,
     /// Whether every window held every panel, so nothing was dropped.
     pub complete: bool,
-    /// Pairs of conductor indices, lower first, that no window held
-    /// together: their coupling was dropped and reads zero. The indices are
-    /// into `conductors`; [`dropped_pairs`](Self::dropped_pairs) gives the
-    /// conductors by ID.
+    /// Pairs of conductor indices, lower first, neither of which has a
+    /// window that held the other: their coupling was dropped and reads
+    /// zero. The indices are into `conductors`;
+    /// [`dropped_pairs`](Self::dropped_pairs) gives the conductors by ID.
     pub dropped: Vec<[usize; 2]>,
     /// The largest disagreement before the two estimates of a coupling were
     /// combined; `None` when no pair of conductors shared a window.
@@ -492,6 +493,13 @@ struct Section {
     panels: Vec<usize>,
 }
 
+/// The first window of more panels than one dense solve takes.
+#[derive(Debug, PartialEq, Eq)]
+struct Oversized {
+    conductor: usize,
+    panels: usize,
+}
+
 /// A factored window: its panels, their facets, and the potential matrix
 /// with the diagonal of its factor.
 type Factored<'a> = (&'a [usize], Vec<Facet>, Vec<f64>, Vec<f64>);
@@ -554,16 +562,15 @@ fn windowed(
         input.iter().map(|&i| images[i].clone()).collect()
     };
 
-    let sections = sections(&ordered, &owner, window);
-    if let Some(section) = sections.iter().find(|s| s.window.len() > MAX_SOLVE_PANELS) {
-        return Err(WindowError::Solve {
-            conductor: Some(conductors[section.conductor].clone()),
+    let sections = sections(&ordered, &owner, window, MAX_SOLVE_PANELS).map_err(|over| {
+        WindowError::Solve {
+            conductor: Some(conductors[over.conductor].clone()),
             error: SolveError::TooManyPanels {
-                panels: section.window.len(),
+                panels: over.panels,
                 limit: MAX_SOLVE_PANELS,
             },
-        });
-    }
+        }
+    })?;
 
     let count = conductors.len();
     let rules = Rules::new();
@@ -640,8 +647,15 @@ fn windowed(
 }
 
 /// The sections of every conductor, in order of conductor and tile, each
-/// with its window.
-fn sections(facets: &[Facet], owner: &[usize], window: &WindowControl) -> Vec<Section> {
+/// with its window. The first window of more than `limit` panels ends the
+/// collection: a wide halo puts the whole mesh in every window, so the
+/// windows are not all held before they are sized.
+fn sections(
+    facets: &[Facet],
+    owner: &[usize],
+    window: &WindowControl,
+    limit: usize,
+) -> Result<Vec<Section>, Oversized> {
     let boxes: Vec<[f64; 4]> = facets.iter().map(footprint).collect();
     let origin = boxes.iter().fold([f64::INFINITY; 2], |low, b| {
         [low[0].min(b[0]), low[1].min(b[1])]
@@ -669,7 +683,7 @@ fn sections(facets: &[Facet], owner: &[usize], window: &WindowControl) -> Vec<Se
                     h[3].max(b[3]),
                 ]
             });
-            let window = (0..facets.len())
+            let window: Vec<usize> = (0..facets.len())
                 .filter(|&other| {
                     distance(boxes[other], hull) <= halo
                         && panels
@@ -677,11 +691,17 @@ fn sections(facets: &[Facet], owner: &[usize], window: &WindowControl) -> Vec<Se
                             .any(|&own| distance(boxes[other], boxes[own]) <= halo)
                 })
                 .collect();
-            Section {
+            if window.len() > limit {
+                return Err(Oversized {
+                    conductor,
+                    panels: window.len(),
+                });
+            }
+            Ok(Section {
                 conductor,
                 window,
                 panels,
-            }
+            })
         })
         .collect()
 }
@@ -758,6 +778,40 @@ mod tests {
             check(&[vec![1.0, -2.0], vec![-2.0, 3.0]]),
             Err(WindowError::Inconsistent { row: 0, column: 0, value }) if value == -1.0
         ));
+    }
+
+    #[test]
+    fn sizing_stops_at_the_first_window_above_the_limit() {
+        // Panels at x = 0, 10, 11, 12 µm: with a halo of 0.75 µm and a
+        // section to each, the windows have 1, 2, 3 and 2 panels.
+        let facets: Vec<Facet> = [0.0, 10.0, 11.0, 12.0]
+            .iter()
+            .map(|&x| {
+                let (x0, x1) = (x * MICROMETRE, (x + 0.5) * MICROMETRE);
+                let y = 0.5 * MICROMETRE;
+                Facet::new(&[[x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, y, 0.0], [x0, y, 0.0]])
+                    .expect("a rectangle")
+            })
+            .collect();
+        let owner = [0, 1, 2, 3];
+        let window = WindowControl {
+            halo_um: 0.75,
+            section_um: 0.75,
+        };
+        let sizes: Vec<usize> = sections(&facets, &owner, &window, 3)
+            .expect("all fit")
+            .iter()
+            .map(|s| s.window.len())
+            .collect();
+        assert_eq!(sizes, [1, 2, 3, 2]);
+        // The first too large, not the largest.
+        assert_eq!(
+            sections(&facets, &owner, &window, 1).err(),
+            Some(Oversized {
+                conductor: 1,
+                panels: 2
+            })
+        );
     }
 
     #[test]
