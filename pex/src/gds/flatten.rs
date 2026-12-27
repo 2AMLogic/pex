@@ -12,18 +12,15 @@
 //! which places a cell in the frame of the top cell rather than in
 //! that of its parent.
 //!
-//! A PATH becomes the rectangles of its segments, the outer quarter of
-//! a mitred joint at every turn and, by its type, an extension at each
-//! end: pieces that touch or overlap, which the layout merges. Its
-//! segments are to be parallel to an axis, none doubling back, and its
-//! width even, or its outline leaves the grid. A
-//! BOX is a rectangle of its four corners. The hierarchy is walked in
+//! A PATH becomes one outline with mitred joints and the end extensions
+//! of its path type. Its segments are axis-aligned, none doubling back,
+//! and its width is even in database units. A BOX is a closed walk
+//! around the four corners of a rectangle. The hierarchy is walked in
 //! the order of the stream, each reference where it stands; an array
 //! places its members in the order of its columns and rows, and its
 //! spacings, the ends the record gives over the counts, are to be
 //! whole database units. A cell whose extent misses the window is not
-//! entered, and an element, a PATH with all its pieces, is kept whole
-//! when its extent meets the
+//! entered, and an element is kept whole when its extent meets the
 //! window: nothing is cut at the edge of a window, so a net that
 //! crosses it stays one.
 
@@ -550,24 +547,18 @@ pub(crate) fn flatten(
                 end_extn,
                 points,
             } => {
-                let pieces = path(
+                let outline = path(
                     *pathtype, *width, *bgn_extn, *end_extn, points, placement, where_,
                 )?;
-                // The window takes or leaves the whole path.
-                let whole = pieces
-                    .iter()
-                    .filter_map(|outline| Extent::of(outline))
-                    .reduce(Extent::hull);
-                for outline in pieces {
-                    keep(
-                        PlacedKind::Polygon {
-                            layer: *layer,
-                            datatype: *datatype,
-                            outline,
-                        },
-                        whole,
-                    )?;
-                }
+                let extent = Extent::of(&outline);
+                keep(
+                    PlacedKind::Polygon {
+                        layer: *layer,
+                        datatype: *datatype,
+                        outline,
+                    },
+                    extent,
+                )?;
             }
             Element::Text {
                 layer,
@@ -690,41 +681,38 @@ fn polygon(
     Ok(outline)
 }
 
-/// The outline of a box, counter-clockwise from its lowest corner: its
-/// distinct points are to be the four corners of their extent.
+/// The outline of a closed rectangular box, counter-clockwise from
+/// its lowest corner.
 fn rectangle(
     points: &[(i64, i64)],
     placement: Placement,
     where_: Where<'_>,
 ) -> Result<Vec<Point>, Error> {
-    let mut corners: Vec<Point> = Vec::with_capacity(points.len());
-    for &point in points {
-        let point = placed_point(point, placement, where_)?;
-        if !corners.contains(&point) {
-            corners.push(point);
-        }
+    let malformed = || Error::SkewedBox {
+        place: place_of(where_),
+    };
+    let [a, b, c, d, last] = points else {
+        return Err(malformed());
+    };
+    let other = ((a.0, c.1), (c.0, a.1));
+    if a != last || a.0 == c.0 || a.1 == c.1 || ![(*b, *d), (*d, *b)].contains(&other) {
+        return Err(malformed());
     }
-    let (x0, x1) = corners
-        .iter()
-        .fold((i64::MAX, i64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
-    let (y0, y1) = corners
-        .iter()
-        .fold((i64::MAX, i64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
-    let outline = [
+    let (a, c) = (
+        placed_point(*a, placement, where_)?,
+        placed_point(*c, placement, where_)?,
+    );
+    let (x0, x1) = (a.x.min(c.x), a.x.max(c.x));
+    let (y0, y1) = (a.y.min(c.y), a.y.max(c.y));
+    Ok(vec![
         Point::new(x0, y0),
         Point::new(x1, y0),
         Point::new(x1, y1),
         Point::new(x0, y1),
-    ];
-    if corners.len() != 4 || outline.iter().any(|corner| !corners.contains(corner)) {
-        return Err(Error::SkewedBox {
-            place: place_of(where_),
-        });
-    }
-    Ok(outline.to_vec())
+    ])
 }
 
-/// The pieces of a PATH in the frame of the top cell.
+/// The mitred outline of a PATH in the frame of the top cell.
 fn path(
     pathtype: i64,
     width: Option<i64>,
@@ -733,16 +721,7 @@ fn path(
     points: &[(i64, i64)],
     placement: Placement,
     where_: Where<'_>,
-) -> Result<Vec<Vec<Point>>, Error> {
-    let source = points;
-    let mut points: Vec<(i64, i64)> = Vec::with_capacity(source.len());
-    for &point in source {
-        let point = placed_point(point, placement, where_)?;
-        let value = (point.x, point.y);
-        if points.last() != Some(&value) {
-            points.push(value);
-        }
-    }
+) -> Result<Vec<Point>, Error> {
     let width = width.unwrap_or(0);
     if width == 0 {
         return Err(Error::ZeroWidthPath {
@@ -757,41 +736,66 @@ fn path(
         });
     }
     let half = i64::try_from(width / 2).expect("a width of four bytes");
-    let rectangle = |x0: i64, y0: i64, x1: i64, y1: i64| {
-        vec![
-            Point::new(x0, y0),
-            Point::new(x1, y0),
-            Point::new(x1, y1),
-            Point::new(x0, y1),
-        ]
-    };
-    let square = |x: i64, y: i64| rectangle(x - half, y - half, x + half, y + half);
-    let direction = |from: (i64, i64), to: (i64, i64)| -> Result<(i64, i64), Error> {
-        match (to.0.cmp(&from.0), to.1.cmp(&from.1)) {
-            (std::cmp::Ordering::Equal, _) => Ok((0, (to.1 - from.1).signum())),
-            (_, std::cmp::Ordering::Equal) => Ok(((to.0 - from.0).signum(), 0)),
-            _ => Err(Error::ObliquePath {
-                place: place_of(where_),
-            }),
-        }
+    let mut points = points
+        .iter()
+        .map(|&point| placed_point(point, placement, where_).map(|p| (p.x, p.y)))
+        .collect::<Result<Vec<_>, _>>()?;
+    points.dedup();
+    let degenerate = || Error::DegeneratePath {
+        place: place_of(where_),
     };
     let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
-        return Err(Error::DegeneratePath {
-            place: place_of(where_),
-        });
+        return Err(degenerate());
     };
-    if points.len() == 1 {
-        return match pathtype {
-            2 => Ok(vec![square(first.0, first.1)]),
-            _ => Err(Error::DegeneratePath {
-                place: place_of(where_),
-            }),
-        };
+    if points.len() == 1 && pathtype != 2 {
+        return Err(degenerate());
     }
-    // The points at which the path turns, with its two ends: a point
-    // on a straight run is no joint.
-    let mut vertices = vec![first];
-    let mut heading = direction(first, points[1])?;
+    let (begin, end) = match pathtype {
+        0 => (0, 0),
+        2 => (half, half),
+        4 if bgn_extn >= 0 && end_extn >= 0 => (bgn_extn, end_extn),
+        4 => {
+            return Err(Error::NegativePathExtension {
+                place: place_of(where_),
+            });
+        }
+        1 => {
+            return Err(Error::RoundEndPath {
+                place: place_of(where_),
+            });
+        }
+        other => {
+            return Err(Error::UnknownPathType {
+                place: place_of(where_),
+                pathtype: other,
+            })
+        }
+    };
+    let direction = |from: (i64, i64), to: (i64, i64)| {
+        let dx = (to.0 - from.0).signum();
+        let dy = (to.1 - from.1).signum();
+        if dx != 0 && dy != 0 {
+            return Err(Error::ObliquePath {
+                place: place_of(where_),
+            });
+        }
+        Ok((dx, dy))
+    };
+    // A single extended point is a square, which can face either way.
+    let mut heading = match points.get(1) {
+        Some(&second) => direction(first, second)?,
+        None => (1, 0),
+    };
+    let mut outline = Vec::with_capacity(2 * points.len());
+    let mut left = Vec::with_capacity(points.len());
+    let mut offset = |(x, y), (dx, dy)| {
+        outline.push(Point::new(x + dy * half, y - dx * half));
+        left.push(Point::new(x - dy * half, y + dx * half));
+    };
+    offset(
+        (first.0 - heading.0 * begin, first.1 - heading.1 * begin),
+        heading,
+    );
     for pair in points[1..].windows(2) {
         let next = direction(pair[0], pair[1])?;
         if next == (-heading.0, -heading.1) {
@@ -800,89 +804,30 @@ fn path(
             });
         }
         if next != heading {
-            vertices.push(pair[0]);
+            // At a right angle the sum of the two normals reaches the
+            // intersection of the offset lines on each side of the turn.
+            offset(pair[0], (heading.0 + next.0, heading.1 + next.1));
             heading = next;
         }
     }
-    vertices.push(last);
-    let points = vertices;
-    let mut pieces = Vec::new();
-    for pair in points.windows(2) {
-        let (from, to) = (pair[0], pair[1]);
-        let (dx, dy) = direction(from, to)?;
-        let (x0, x1) = if dx == 0 {
-            (from.0 - half, from.0 + half)
-        } else {
-            (from.0.min(to.0), from.0.max(to.0))
-        };
-        let (y0, y1) = if dy == 0 {
-            (from.1 - half, from.1 + half)
-        } else {
-            (from.1.min(to.1), from.1.max(to.1))
-        };
-        pieces.push(rectangle(x0, y0, x1, y1));
+    offset(
+        (last.0 + heading.0 * end, last.1 + heading.1 * end),
+        heading,
+    );
+    outline.extend(left.into_iter().rev());
+    outline.dedup();
+    if outline.first() == outline.last() {
+        outline.pop();
     }
-    // A mitred joint adds the quarter outside the turn, which neither
-    // segment covers.
-    for turn in points.windows(3) {
-        let at = turn[1];
-        let (inward, outward) = (direction(turn[0], at)?, direction(at, turn[2])?);
-        let (x, y) = (
-            at.0 + (inward.0 - outward.0) * half,
-            at.1 + (inward.1 - outward.1) * half,
-        );
-        pieces.push(rectangle(
-            at.0.min(x),
-            at.1.min(y),
-            at.0.max(x),
-            at.1.max(y),
-        ));
-    }
-    let mut cap = |end: (i64, i64), inner: (i64, i64), by: i64| -> Result<(), Error> {
-        if by < 0 {
-            return Err(Error::NegativePathExtension {
-                place: place_of(where_),
-            });
-        }
-        if by == 0 {
-            return Ok(());
-        }
-        let (dx, dy) = direction(inner, end)?;
-        let (x0, x1) = if dx == 0 {
-            (end.0 - half, end.0 + half)
-        } else {
-            (end.0.min(end.0 + dx * by), end.0.max(end.0 + dx * by))
-        };
-        let (y0, y1) = if dy == 0 {
-            (end.1 - half, end.1 + half)
-        } else {
-            (end.1.min(end.1 + dy * by), end.1.max(end.1 + dy * by))
-        };
-        pieces.push(rectangle(x0, y0, x1, y1));
-        Ok(())
-    };
-    match pathtype {
-        0 => {}
-        // Each extension runs from its end away from the path.
-        2 => {
-            cap(first, points[1], half)?;
-            cap(last, points[points.len() - 2], half)?;
-        }
-        4 => {
-            cap(first, points[1], bgn_extn)?;
-            cap(last, points[points.len() - 2], end_extn)?;
-        }
-        1 => {
-            return Err(Error::RoundEndPath {
-                place: place_of(where_),
-            })
-        }
-        other => {
-            return Err(Error::UnknownPathType {
-                place: place_of(where_),
-                pathtype: other,
-            })
-        }
-    }
-    Ok(pieces)
+    validate_region(&outline, &[]).map_err(|source| Error::InvalidPolygon {
+        place: place_of(where_),
+        source,
+    })?;
+    let (first, _) = outline
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, p)| (p.x, p.y))
+        .expect("a validated outline");
+    outline.rotate_left(first);
+    Ok(outline)
 }

@@ -1661,7 +1661,7 @@ fn geometry_the_grid_cannot_hold_is_refused_by_name() {
         (
             one(&[r#box(68, 0, &[(0, 0), (10, 0), (10, 10), (5, 5), (0, 0)])]),
             Error::SkewedBox { place: place(0) },
-            "element 0 of cell `TOP` is a box whose points are not the corners of a rectangle",
+            "element 0 of cell `TOP` is a box without five points tracing a closed rectangle",
         ),
         (
             one(&[path(68, Some(0), None, None, &[(0, 0), (100, 0)])]),
@@ -1709,8 +1709,7 @@ fn paths_and_boxes_become_polygons() {
     use gds::*;
     let stackup = stackup();
     let map = LayerMap::default();
-    // A bent path of two segments: two rectangles and the outer quarter
-    // of their joint, merged into one L; a flush end adds nothing.
+    // A bent path makes one L-shaped polygon with flush ends.
     let stream = one(&[path(
         68,
         Some(0),
@@ -1722,17 +1721,16 @@ fn paths_and_boxes_become_polygons() {
         .unwrap()
         .read(&stackup, &map)
         .unwrap();
-    assert_eq!(read.layout.shapes.len(), 3);
+    assert_eq!(read.layout.shapes.len(), 1);
     assert_eq!(
-        read.layout
-            .shapes
-            .iter()
-            .map(|s| s.outline.clone())
-            .collect::<Vec<_>>(),
+        read.layout.shapes[0].outline,
         [
-            rect(0, 0, 1000, 200),
-            rect(900, 100, 1100, 1000),
-            rect(1000, 0, 1100, 100),
+            Point::new(0, 0),
+            Point::new(1100, 0),
+            Point::new(1100, 1000),
+            Point::new(900, 1000),
+            Point::new(900, 200),
+            Point::new(0, 200),
         ]
     );
     let nets = read.layout.resolve(&stackup).unwrap();
@@ -1748,9 +1746,9 @@ fn paths_and_boxes_become_polygons() {
             Point::new(0, 200)
         ]
     );
-    // Extended ends add half the width at each end; a custom extension
-    // adds a rectangle; a negative width is the width; a single extended point
-    // is a square.
+    // Extended ends add half the width at each end. A custom extension
+    // lengthens the outline. Negative widths use their magnitude and a
+    // single extended point gives a square.
     let stream = one(&[path(
         68,
         Some(2),
@@ -1768,11 +1766,7 @@ fn paths_and_boxes_become_polygons() {
             .iter()
             .map(|s| s.outline.clone())
             .collect::<Vec<_>>(),
-        [
-            rect(100, 0, 1000, 200),
-            rect(0, 0, 100, 200),
-            rect(1000, 0, 1100, 200)
-        ]
+        [rect(0, 0, 1100, 200)]
     );
     let stream = one(&[path(
         68,
@@ -1791,7 +1785,7 @@ fn paths_and_boxes_become_polygons() {
             .iter()
             .map(|s| s.outline.clone())
             .collect::<Vec<_>>(),
-        [rect(100, 0, 1000, 200), rect(-200, 0, 100, 200)]
+        [rect(-200, 0, 1000, 200)]
     );
     let stream = one(&[path(
         68,
@@ -1982,20 +1976,24 @@ fn a_layer_map_that_cannot_be_read_is_refused_by_name() {
             gds_datatype: 5
         }
     );
-    let text = STACKUP
+    let two_conductors = STACKUP
         .replace("[[vias]]", "[[conductors]]\nname = \"M1B\"\ngds_layer = 68\ngds_datatype = 44\nz_bottom_um = 0.5\nthickness_um = 0.5\nsheet_resistance_ohm_per_sq = 0.1\netch_bias_um = 0.0\n\n[[vias]]");
-    let two = Stackup::from_toml(&text).unwrap();
+    let two = Stackup::from_toml(&two_conductors).unwrap();
     assert_eq!(two.conductors.len(), 3);
     assert_eq!(
         with_labels(vec![label(68, 5)], &two),
         Error::AmbiguousLabelLayer { gds_layer: 68 }
     );
-    // The patch and the window.
+    // The patch and the window, on a stream with a port to bind.
+    let stream = one(&[
+        boundary(68, 20, &square(0, 0, 1000, 1000)),
+        text(68, 5, "A", (500, 500)),
+    ]);
     let with = |patch: Option<f64>, window: Option<[f64; 4]>| {
         let map = LayerMap {
             pin_patch_um: patch,
             window_um: window,
-            ..LayerMap::default()
+            ..labels_only()
         };
         Library::from_bytes(&stream)
             .unwrap()
@@ -2410,6 +2408,26 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     let (ok, stderr) = run(&["--json", "x.json", "--layer-map", "x.json"]);
     assert!(!ok && stderr.contains("name the same file"), "{stderr}");
     assert!(!dir.exists("x.json"));
+    let absolute_map = dir.path("map.json");
+    let (ok, stderr) = run(&[
+        "--json",
+        absolute_map.to_str().unwrap(),
+        "--layer-map",
+        "map.json",
+    ]);
+    assert!(!ok && stderr.contains("name the same file"), "{stderr}");
+    assert_eq!(fs::read_to_string(&absolute_map).unwrap(), MAP);
+    fs::create_dir(dir.path("sub")).unwrap();
+    let (ok, stderr) = run(&[
+        "--spef",
+        "out-new",
+        "--json",
+        "sub/../out-new",
+        "--layer-map",
+        "map.json",
+    ]);
+    assert!(!ok && stderr.contains("name the same file"), "{stderr}");
+    assert!(!dir.exists("out-new"));
     // A truncated stream and a file of text are refused by name.
     fs::write(dir.path("cut.gds"), &GDS[..GDS.len() - 1]).unwrap();
     fs::write(dir.path("text.gds"), "hello").unwrap();
@@ -2651,6 +2669,167 @@ fn a_via_polygon_that_is_not_the_cut_is_refused_by_name() {
 }
 
 #[test]
+fn a_via_path_lands_once_with_the_footprint_of_its_entire_stroke() {
+    use gds::*;
+    let map = LayerMap {
+        vias: vec![pex::gds::ViaMap {
+            via: 0,
+            gds_layer: 67,
+            gds_datatype: 20,
+        }],
+        ..LayerMap::default()
+    };
+    let stream = |length, extension| {
+        one(&[
+            path(
+                67,
+                Some(4),
+                Some(200),
+                Some((extension, extension)),
+                &[(0, 0), (length, 0)],
+            ),
+            boundary(68, 20, &square(-300, -200, 500, 200)),
+            boundary(69, 20, &square(-300, -200, 500, 200)),
+        ])
+    };
+    refused(
+        &stream(200, 200),
+        &map,
+        Error::CutFootprint {
+            place: pex::gds::Place {
+                cell: "TOP".to_owned(),
+                element: 0,
+            },
+            cut_width_um: 0.2,
+        },
+        "element 0 of cell `TOP` is on a via layer and is not the square cut of 0.2 \
+         micrometres of the stackup",
+    );
+    let stackup = stackup();
+    let read = Library::from_bytes(&stream(100, 50))
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap();
+    assert_eq!(read.layout.cuts, [cut(50, 0)]);
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(nets.nets().len(), 1);
+    assert_eq!(nets.nets()[0].cuts.len(), 1);
+}
+
+#[test]
+fn a_short_flush_leg_does_not_add_metal_beyond_its_end() {
+    use gds::*;
+    let map = LayerMap {
+        pin_patch_um: Some(0.02),
+        ..labels_only()
+    };
+    let stackup = stackup();
+    // Reverse the centreline too, so the short leg is tested at both ends.
+    for points in [[(0, 0), (50, 0), (50, 1000)], [(50, 1000), (50, 0), (0, 0)]] {
+        let stream = one(&[
+            path(68, Some(0), Some(200), None, &points),
+            boundary(68, 20, &square(-40, 20, -20, 50)),
+            text(68, 5, "A", (50, 500)),
+            text(68, 5, "B", (-30, 35)),
+        ]);
+        let read = Library::from_bytes(&stream)
+            .unwrap()
+            .read(&stackup, &map)
+            .unwrap();
+        let nets = read.layout.resolve(&stackup).unwrap();
+        let [a, b] = nets.nets() else {
+            panic!("expected two separate nets");
+        };
+        assert_eq!((&*a.name, &*b.name), ("A", "B"));
+        let outline = &a.regions[0].region.outline;
+        let doubled_area: i64 = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(a, b)| a.x * b.y - b.x * a.y)
+            .sum();
+        assert_eq!(doubled_area, 420_000);
+    }
+}
+
+#[test]
+fn a_text_at_an_edge_places_its_port_on_the_metal_it_names() {
+    use gds::*;
+    let stream = one(&[
+        boundary(68, 20, &square(-5, -1, 0, 1)),
+        boundary(68, 20, &[(0, 4), (1, -1), (3, -1), (3, 4), (0, 4)]),
+        text(68, 5, "A", (0, 0)),
+    ]);
+    let stackup = stackup();
+    let map = LayerMap {
+        pin_patch_um: Some(0.001),
+        ..labels_only()
+    };
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap();
+    let nets = read.layout.resolve(&stackup).unwrap();
+    let [a, other] = nets.nets() else {
+        panic!("expected the labelled metal and a separate conductor");
+    };
+    assert_eq!(a.name, "A");
+    assert_eq!(
+        a.pins().map(|pin| pin.node_name()).collect::<Vec<_>>(),
+        ["A"]
+    );
+    assert_eq!(other.pins().count(), 0);
+}
+
+#[test]
+fn a_layout_with_only_described_pins_needs_no_text_patch() {
+    use gds::*;
+    let mut stream = one(&[boundary(68, 20, &square(0, 0, 10, 2))]);
+    let units = reals(UNITS, &[0.001, 1e-9]);
+    let at = stream
+        .windows(units.len())
+        .position(|bytes| bytes == units)
+        .unwrap();
+    stream.splice(at..at + units.len(), reals(UNITS, &[0.001, 5e-6]));
+    let stackup = stackup();
+    let map = LayerMap {
+        pins: vec![
+            instance("A", "U1", Direction::Input, "M1", (0, 0), (1, 2)),
+            instance("B", "U1", Direction::Output, "M1", (9, 0), (10, 2)),
+        ],
+        ..LayerMap::default()
+    };
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap();
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(nets.nets()[0].pins().count(), 2);
+}
+
+#[test]
+fn a_box_requires_a_closed_walk_around_its_four_corners() {
+    use gds::*;
+    for points in [
+        [(0, 0), (100, 0), (100, 100), (0, 100)].as_slice(),
+        &[(0, 0), (100, 100), (100, 0), (0, 100), (0, 0)],
+    ] {
+        let stream = one(&[r#box(68, 20, points)]);
+        assert_eq!(
+            Library::from_bytes(&stream)
+                .unwrap()
+                .read(&stackup(), &LayerMap::default())
+                .unwrap_err(),
+            Error::SkewedBox {
+                place: pex::gds::Place {
+                    cell: "TOP".to_owned(),
+                    element: 0
+                },
+            }
+        );
+    }
+}
+
+#[test]
 fn a_port_and_a_pin_of_an_instance_of_one_name_are_two_terminals() {
     use gds::*;
     let stream = one(&[
@@ -2704,7 +2883,7 @@ fn a_path_keeps_its_footprint_and_is_windowed_whole() {
         ..LayerMap::default()
     };
     assert_eq!(outlines(&bent, &window), outlines(&bent, &map));
-    assert_eq!(outlines(&bent, &window).len(), 3);
+    assert_eq!(outlines(&bent, &window).len(), 1);
     // No points, and a segment that doubles back.
     let place = pex::gds::Place {
         cell: "TOP".to_owned(),
@@ -2733,9 +2912,27 @@ fn a_path_keeps_its_footprint_and_is_windowed_whole() {
             &[(0, 0), (1000, 0), (500, 0)],
         )]),
         &map,
-        Error::ReversedPath { place },
+        Error::ReversedPath {
+            place: place.clone(),
+        },
         "element 0 of cell `TOP` is a path that doubles back on itself",
     );
+    let crossing_offsets = one(&[path(
+        68,
+        Some(0),
+        Some(200),
+        None,
+        &[(0, 0), (1000, 0), (1000, 100), (0, 100)],
+    )]);
+    assert!(matches!(
+        Library::from_bytes(&crossing_offsets)
+            .unwrap()
+            .read(&stackup(), &map),
+        Err(Error::InvalidPolygon {
+            place: found,
+            source: pex::resistance::RegionError::SelfIntersecting { .. },
+        }) if found == place
+    ));
 }
 
 #[test]

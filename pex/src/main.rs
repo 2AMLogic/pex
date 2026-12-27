@@ -54,7 +54,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pex::capacitance::{
@@ -506,28 +506,23 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
             "an output is needed: --spef, --spice or --json".to_owned(),
         ));
     }
-    let mut named: Vec<(&str, &Path)> =
-        vec![("--layout", &layout_path), ("--stackup", &stackup_path)];
-    if let Some(map) = &args.layer_map {
-        if let Some((first, _)) = named.iter().find(|(_, other)| same_file(other, map)) {
-            return Err(Fault::Usage(format!(
-                "--layer-map and {first} name the same file, {}: each is to be its own",
-                map.display()
-            )));
-        }
-        named.push(("--layer-map", map));
-    }
-    for (flag, path) in outputs
-        .iter()
-        .filter_map(|(flag, path)| path.as_ref().map(|path| (*flag, path)))
-    {
-        if let Some((first, _)) = named.iter().find(|(_, other)| same_file(other, path)) {
+    let mut named = vec![
+        ("--layout", resolved_path(&layout_path)),
+        ("--stackup", resolved_path(&stackup_path)),
+    ];
+    let map = args.layer_map.as_deref().map(|path| ("--layer-map", path));
+    let outputs = outputs
+        .into_iter()
+        .filter_map(|(flag, path)| path.as_deref().map(|path| (flag, path)));
+    for (flag, path) in map.into_iter().chain(outputs) {
+        let resolved = resolved_path(path);
+        if let Some((first, _)) = named.iter().find(|(_, other)| *other == resolved) {
             return Err(Fault::Usage(format!(
                 "{flag} and {first} name the same file, {}: each is to be its own",
                 path.display()
             )));
         }
-        named.push((flag, path));
+        named.push((flag, resolved));
     }
     let stackup = stackup(&stackup_path)?;
     let (layout, stream_warnings) = layout(
@@ -565,15 +560,23 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     publish(&files)
 }
 
-/// Whether two paths name one file, as far as their components go: a
-/// leading `.` aside, which is not part of the name.
-fn same_file(a: &Path, b: &Path) -> bool {
-    named(a).eq(named(b))
-}
-
-/// The components of `path` that name it.
-fn named(path: &Path) -> impl Iterator<Item = Component<'_>> {
-    path.components().filter(|part| *part != Component::CurDir)
+/// The file's resolved path, or a new output's name in its resolved parent.
+fn resolved_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(parent) = parent.canonicalize() {
+            return parent.join(name);
+        }
+    }
+    // A missing or inaccessible parent will be diagnosed when opening the file.
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Writes the `files` through a staging file beside each, renamed into

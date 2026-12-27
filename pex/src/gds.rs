@@ -15,17 +15,18 @@
 //! A conductor layer of the stackup takes every polygon drawn on its
 //! `gds_layer` and `gds_datatype`, as the stackup already names them.
 //! A via layer has no GDS layer of its own, so the layer map gives each
-//! one a pair, and every polygon drawn there is one cut at the centre
-//! of its extent. It is to be the square of the `cut_width_um` of the
-//! via layer: any other footprint is refused. A polygon on any other pair is listed in a warning
-//! with its count, by layer and datatype; so is a text.
+//! one a pair. Each element there must have the square footprint of the
+//! via layer's `cut_width_um` and becomes one cut at its centre. A polygon
+//! on any other pair is listed in a warning with its count, by layer and
+//! datatype; so is a text.
 //!
 //! A text on a pair the map names a label layer names the net under it:
 //! the conductor layer of the same GDS layer, and the shapes of it that
 //! hold the point of the text. The first text of a name binds a port of
 //! that name there, a square of `pin_patch_um` micrometres about the
-//! point, which adds no metal; a later text of the same name is that
-//! label again and binds nothing more. A text over metal that a text
+//! point, which adds no metal. A one-DBU patch uses a quadrant that
+//! overlaps the labelled metal in positive area. A later text of the same
+//! name binds nothing more. A text over metal that a text
 //! of another name already named is a short, refused where the text is.
 //! A text over no metal of its layer is a warning and binds nothing.
 //! The pins of the map are added as they stand: a stream has cell names
@@ -59,15 +60,11 @@
 //! nothing. Nothing is cut at the edge of the window, so a net that
 //! crosses it stays one.
 //!
-//! A `PATH` becomes the rectangles of its segments, the outer quarter
-//! of a mitred joint at every turn, and a rectangle of its extension at
-//! each end that has one; the pieces touch or overlap and the layout
-//! merges them, and a window takes or leaves them together. Its segments
-//! are to be parallel to an axis, none doubling back, and its width even
-//! in database units,
-//! or it is refused; so is a round-ended path, whose ends no polygon of
-//! the grid holds. A `BOX` is the rectangle of its corners, which are
-//! to be those of their extent. A `BOUNDARY` is read without its
+//! A `PATH` becomes one outline from its offset edges, mitred joints and
+//! end extensions. Its segments must be axis-aligned, its width even in
+//! database units, and its outline a simple ring. Paths that double back
+//! or have round ends are refused. A `BOX` is a closed walk around the
+//! four corners of a rectangle. A `BOUNDARY` is read without its
 //! closing point and without a vertex repeated next to itself, and is
 //! to be a simple ring.
 //!
@@ -124,8 +121,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
+use crate::layout::landing::Patch;
 use crate::layout::{Cut, Layout, Pin, PinKind, Shape};
-use crate::resistance::{Point, RegionError};
+use crate::resistance::{in_range, Point, RegionError, Segment, COORDINATE_LIMIT};
 use crate::stackup::Stackup;
 
 mod elements;
@@ -395,14 +393,14 @@ pub enum Error {
         /// The points it holds.
         points: usize,
     },
-    /// A boundary that is no simple ring, as the engines take one.
+    /// An element whose footprint is no simple ring, as the engines take one.
     InvalidPolygon {
         /// Where it was drawn.
         place: Place,
         /// What is wrong with the ring.
         source: RegionError,
     },
-    /// A box whose points are not the corners of a rectangle.
+    /// A box whose points do not make a closed rectangle.
     SkewedBox {
         /// Where it was drawn.
         place: Place,
@@ -510,10 +508,17 @@ pub enum Error {
         /// The GDS datatype.
         gds_datatype: u32,
     },
-    /// The side of the patch of a port is not finite and positive.
+    /// The port patch side does not give a positive, representable grid size.
     InvalidPatch {
         /// The value.
         pin_patch_um: f64,
+    },
+    /// The patch of a text port cannot land on its conductor within the grid.
+    LabelPatchOffMetal {
+        /// Where the text was drawn.
+        place: Place,
+        /// The name of the text.
+        text: String,
     },
     /// The window is not finite, or empty.
     InvalidWindow {
@@ -660,7 +665,7 @@ impl fmt::Display for Error {
             Self::SkewedBox { place } => {
                 write!(
                     f,
-                    "{place} is a box whose points are not the corners of a rectangle"
+                    "{place} is a box without five points tracing a closed rectangle"
                 )
             }
             Self::ZeroWidthPath { place } => write!(f, "{place} is a path of no width"),
@@ -747,7 +752,11 @@ impl fmt::Display for Error {
             ),
             Self::InvalidPatch { pin_patch_um } => write!(
                 f,
-                "the patch of a port, {pin_patch_um} micrometres, is not finite and positive"
+                "the patch of a port, {pin_patch_um} micrometres, has no positive, representable grid width"
+            ),
+            Self::LabelPatchOffMetal { place, text } => write!(
+                f,
+                "{place}, the text `{text}`, has no port patch on its metal within the database grid"
             ),
             Self::InvalidWindow { window_um } => write!(
                 f,
@@ -801,6 +810,59 @@ struct Label {
     layer: String,
     at: Point,
     place: Place,
+}
+
+impl Label {
+    /// Binds a patch to one of the outlines containing the label point.
+    fn port(self, patch_um: f64, dbu_um: f64, metal: &[&[Point]]) -> Result<Pin, Error> {
+        let side = (patch_um / dbu_um).round();
+        if !(1.0..=(2 * COORDINATE_LIMIT) as f64).contains(&side) {
+            return Err(Error::InvalidPatch {
+                pin_patch_um: patch_um,
+            });
+        }
+        let side = side as i64;
+        let half = side / 2;
+        // A larger patch contains the label in its interior. A one-DBU
+        // square has the label at a corner and can face away from the metal.
+        let offsets: &[(i64, i64)] = if side == 1 {
+            &[(0, 0), (-1, 0), (0, -1), (-1, -1)]
+        } else {
+            &[(-half, -half)]
+        };
+        for &(dx, dy) in offsets {
+            let min = Point::new(self.at.x + dx, self.at.y + dy);
+            let max = Point::new(min.x + side, min.y + side);
+            if !in_range(min.x, min.y) || !in_range(max.x, max.y) {
+                continue;
+            }
+            let patch = Patch::Rect { min, max };
+            if side > 1
+                || metal.iter().any(|outline| {
+                    let edges: Vec<_> = outline
+                        .iter()
+                        .copied()
+                        .zip(outline.iter().copied().cycle().skip(1))
+                        .map(|(a, b)| Segment { a, b })
+                        .collect();
+                    patch.overlaps(&edges, &[])
+                })
+            {
+                return Ok(Pin {
+                    name: self.text,
+                    kind: PinKind::Port,
+                    direction: self.direction,
+                    layer: self.layer,
+                    min,
+                    max,
+                });
+            }
+        }
+        Err(Error::LabelPatchOffMetal {
+            place: self.place,
+            text: self.text,
+        })
+    }
 }
 
 impl Library {
@@ -921,14 +983,6 @@ impl Library {
                 }
             }
         }
-        let patch_um = map.pin_patch_um.unwrap_or(PIN_PATCH_UM);
-        let side = (patch_um / self.dbu_um).round();
-        if !(patch_um.is_finite() && patch_um > 0.0 && side >= 1.0) {
-            return Err(Error::InvalidPatch {
-                pin_patch_um: patch_um,
-            });
-        }
-        let side = side as i64;
         let window = match map.window_um {
             None => None,
             Some(window) => {
@@ -1054,8 +1108,9 @@ impl Library {
         let mut bound: HashSet<String> = pins.iter().map(Pin::node_name).collect();
         let mut warnings = Vec::new();
         let mut lost = Vec::new();
+        let patch_um = map.pin_patch_um.unwrap_or(PIN_PATCH_UM);
         for label in texts {
-            let mut named = false;
+            let mut metal = Vec::new();
             for shape in &mut shapes {
                 if shape.layer != label.layer || !contains(&shape.outline, label.at) {
                     continue;
@@ -1071,9 +1126,9 @@ impl Library {
                     Some(_) => {}
                     None => shape.net = Some(label.text.clone()),
                 }
-                named = true;
+                metal.push(shape.outline.as_slice());
             }
-            if !named {
+            if metal.is_empty() {
                 lost.push(Warning::LabelOffMetal {
                     text: label.text,
                     layer: label.layer,
@@ -1082,15 +1137,7 @@ impl Library {
                 continue;
             }
             if bound.insert(label.text.clone()) {
-                let half = side / 2;
-                pins.push(Pin {
-                    name: label.text,
-                    kind: PinKind::Port,
-                    direction: label.direction,
-                    layer: label.layer,
-                    min: Point::new(label.at.x - half, label.at.y - half),
-                    max: Point::new(label.at.x - half + side, label.at.y - half + side),
-                });
+                pins.push(label.port(patch_um, self.dbu_um, &metal)?);
             }
         }
         for ((gds_layer, gds_datatype), (polygons, texts)) in unmapped {
