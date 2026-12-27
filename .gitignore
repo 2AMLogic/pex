@@ -118,3 +118,6 @@ __pycache__/
 # Interactive workbench build staging and compiled WASM artefacts
 site/dist/
 *.wasm
+
+# Repo Skills handoff note (session-local, never committed)
+/.claude/handoff.md
