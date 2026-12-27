@@ -362,7 +362,8 @@ fn ports(spice: &str) -> Vec<String> {
 
 /// A deck of `subckt`, the written subcircuit, with a voltage source from
 /// each port to ground at its element of `volts`, whose currents through the
-/// sources are written to `raw` by an AC analysis at `frequency`.
+/// sources are written to `raw` by an AC analysis over the decade from
+/// `frequency`; its first point is at `frequency`.
 fn deck(subckt: &str, ports: &[String], volts: &[f64], frequency: f64, raw: &Path) -> String {
     let mut deck = String::from("* pex::pipeline acceptance test\n");
     deck.push_str(subckt);
@@ -371,7 +372,8 @@ fn deck(subckt: &str, ports: &[String], volts: &[f64], frequency: f64, raw: &Pat
     }
     deck.push_str(&format!("XDUT {} dut\n", ports.join(" ")));
     deck.push_str(&format!(
-        ".ac dec 1 {frequency} {frequency}\n.control\nrun\nset filetype=ascii\nwrite {}",
+        ".ac dec 10 {frequency} {}\n.control\nrun\nset filetype=ascii\nwrite {}",
+        10.0 * frequency,
         raw.display()
     ));
     for p in 0..ports.len() {
@@ -392,9 +394,13 @@ fn ngspice_currents(
     let text = ngspice_raw(|raw| deck(subckt, ports, volts, frequency, raw));
     assert!(text.contains("Flags: complex\n"), "{text}");
     let points = parse_raw(&text).points;
-    assert_eq!(points.len(), 1, "{text}");
-    // ngspice reports the current through a source from its positive to
-    // its negative node, so the current entering the port is its negative.
+    assert!(!points.is_empty(), "{text}");
+    assert!(close(points[0][0][0], frequency, 1e-12), "{text}");
+    // The first point is the one at the frequency. A sweep of one point
+    // alone writes no row in every ngspice, so the deck sweeps a decade.
+    // ngspice reports the current through a source
+    // from its positive to its negative node, so the current entering the
+    // port is its negative.
     points[0][1..].iter().map(|[re, im]| [-re, -im]).collect()
 }
 
