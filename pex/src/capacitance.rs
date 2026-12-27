@@ -1687,8 +1687,10 @@ fn mesh_within(
 pub const EPSILON_0: f64 = 8.854_187_812_8e-12;
 
 /// Largest mesh one dense solve takes. The matrix holds one double per
-/// pair of panels, 512 MiB at this limit.
-const MAX_SOLVE_PANELS: usize = 8192;
+/// pair of panels, 512 MiB at this limit. [`solve_windowed`] takes each
+/// window to it, and `pex::pipeline` solves a mesh above it window by
+/// window.
+pub const MAX_SOLVE_PANELS: usize = 8192;
 
 /// Two panels are near when their centroids are no further apart than this
 /// many times the sum of their radii.

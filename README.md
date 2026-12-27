@@ -46,8 +46,12 @@ pex --layout layout.json --stackup stackup.json \
 ```
 
 `pex --help` lists the options; the JSON form of the layout is documented in
-[`pex::layout`](pex/src/layout.rs). The pipeline solves the capacitance
-densely, so a layout of more than 8192 panels is refused by name.
+[`pex::layout`](pex/src/layout.rs). The pipeline solves the capacitance in
+one dense solve up to 8192 panels and, above them, window by window, with a
+halo of 5 µm and in sections of 10 µm by default (`--halo`, `--section`);
+`--windowed` takes the windowed path below the limit too, so that the two
+can be compared, and the JSON summary says which ran and what the windowed
+solve dropped.
 
 ## Why build this
 
@@ -220,11 +224,30 @@ SPEF, SPICE and the JSON summary: the network passes
 among the pins, a Schur complement of the network solved by the test's own
 code, is the same before and after and is the resistance the summary
 reports; a net with no pin or with one is a warning by name and in no
-file; a mesh above the dense panel limit is `TooManyPanels` and the command
-exits non-zero having written no file; under an etch bias the resistance and
-the capacitance are those of the layout drawn at its etched size, and differ
-from the unbiased and the oppositely biased ones; and the bytes of the three
-files are the same across runs and input orders. With ngspice on `PATH` the
+file; a mesh above the dense panel limit takes the windowed path, whose
+summary names the path, the controls, the windows, the dropped couplings
+and the asymmetry, and a window itself above the limit is `WindowTooLarge`
+and the command exits non-zero having written no file; a bus of twenty
+lines of 10 µm by 0.5 µm at a pitch of 1 µm, thin sheets in cells of
+0.5 µm over a ground plane, extracted both ways with a halo of 1.5 µm in
+sections of 2.5 µm (`cargo test --test pipeline
+the_windowed_path_below -- --nocapture`), differs from the dense path by
+at most 3.2e-3 on a net's total capacitance and 9.6e-3 on a coupling over
+the geometric mean of the two totals, within its tolerances of 1e-2 and
+2e-2, and gives the same windowed bytes under reordered input; under an
+etch bias the resistance and the capacitance are those of the layout drawn
+at its etched size, and differ from the unbiased and the oppositely biased
+ones; and the bytes of the three files are the same across runs and input
+orders. Two runs are gated, since a dense solve near the limit and a
+windowed solve of 24,576 panels take minutes unoptimized:
+`cargo test --release -p pex --test pipeline -- --ignored --nocapture`
+extracts a bus of 8000 panels, just below the limit, both ways with a
+finite halo and holds each total and coupling to the same tolerances, and
+a bus of 24,576 panels, every line a net, through the windowed path, its
+capacitances non-negative, each coupling alike on both nets and each net's
+ground and couplings its entry of the windowed matrix diagonal within
+`1e-9` of the largest; the tests print their times, and `/usr/bin/time -v`
+around them gives the peak memory of each path. With ngspice on `PATH` the
 written subcircuit is run: the port currents at 1 Hz are the columns of
 that direct-current matrix within `1e-9`, and with every port at one volt
 the current is that of the total capacitance to ground. With `openroad` on
