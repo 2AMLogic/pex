@@ -44,6 +44,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -220,7 +221,7 @@ enum Fault {
     Usage(String),
     Read {
         path: PathBuf,
-        source: std::io::Error,
+        source: io::Error,
     },
     Stackup(StackupError),
     Layout(serde_json::Error),
@@ -231,7 +232,7 @@ enum Fault {
     Json(serde_json::Error),
     Write {
         path: PathBuf,
-        source: std::io::Error,
+        source: io::Error,
     },
 }
 
@@ -437,35 +438,80 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn named(path: &Path) -> impl Iterator<Item = Component<'_>> {
     path.components().filter(|part| *part != Component::CurDir)
 }
+
 /// Writes the `files` through a staging file beside each, renamed into
-/// place once every one is staged: a destination that cannot be written
-/// leaves every existing file as it was and no staging file behind.
+/// place once every one is staged. A file that cannot be staged or renamed
+/// into place leaves every existing file as it was: the destinations
+/// already replaced are put back, and no staging file stays behind.
 fn publish(files: &[(PathBuf, String)]) -> Result<(), Fault> {
+    let beside = |path: &Path, index: usize, suffix: &str| {
+        path.parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(format!(".pex-{}-{index}{suffix}", std::process::id()))
+    };
+    let fault = |path: &Path, source| Fault::Write {
+        path: path.to_owned(),
+        source,
+    };
     let mut staged = Vec::with_capacity(files.len());
-    for (path, text) in files {
-        let temp = path.parent().unwrap_or_else(|| Path::new("")).join(format!(
-            ".pex-{}-{}.tmp",
-            std::process::id(),
-            staged.len()
-        ));
-        match fs::write(&temp, text) {
-            Ok(()) => staged.push((temp, path)),
+    let discard = |staged: &[(PathBuf, &PathBuf)]| {
+        for (temp, _) in staged {
+            let _ = fs::remove_file(temp);
+        }
+    };
+    for (index, (path, text)) in files.iter().enumerate() {
+        // Listed before it is written, so a partial write is discarded too.
+        staged.push((beside(path, index, ".tmp"), path));
+        if let Err(source) = fs::write(&staged[index].0, text) {
+            discard(&staged);
+            return Err(fault(path, source));
+        }
+    }
+    let mut replaced = Vec::with_capacity(staged.len());
+    for (index, (temp, path)) in staged.iter().enumerate() {
+        let aside = beside(path, index, ".old.tmp");
+        match replace(temp, path, &aside) {
+            Ok(existed) => replaced.push((*path, existed.then_some(aside))),
             Err(source) => {
-                for (temp, _) in &staged {
-                    let _ = fs::remove_file(temp);
+                for (path, aside) in replaced.iter().rev() {
+                    // Best effort: an original that cannot be put back
+                    // stays under its `.old.tmp` name rather than be lost.
+                    let _ = match aside {
+                        Some(aside) => fs::rename(aside, path),
+                        None => fs::remove_file(path),
+                    };
                 }
-                return Err(Fault::Write {
-                    path: path.clone(),
-                    source,
-                });
+                discard(&staged);
+                return Err(fault(path, source));
             }
         }
     }
-    for (temp, path) in &staged {
-        fs::rename(temp, path).map_err(|source| Fault::Write {
-            path: (*path).clone(),
-            source,
-        })?;
+    for aside in replaced.into_iter().filter_map(|(_, aside)| aside) {
+        let _ = fs::remove_file(aside);
     }
     Ok(())
+}
+
+/// Renames `temp` to `path`, first moving what is at `path` to `aside`, and
+/// returns whether there was anything. On an error `path` is as it was.
+fn replace(temp: &Path, path: &Path, aside: &Path) -> io::Result<bool> {
+    let existed = match fs::symlink_metadata(path) {
+        // A directory could be moved aside, but it is not an output.
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(io::Error::other("it is a directory"));
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if existed {
+        fs::rename(path, aside)?;
+    }
+    if let Err(error) = fs::rename(temp, path) {
+        if existed {
+            let _ = fs::rename(aside, path);
+        }
+        return Err(error);
+    }
+    Ok(existed)
 }

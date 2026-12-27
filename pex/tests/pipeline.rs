@@ -1096,6 +1096,15 @@ impl Drop for Directory {
     }
 }
 
+/// The names of the staging files left in the directory.
+fn staging_files(dir: &Directory) -> Vec<String> {
+    fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect()
+}
+
 fn stackup_toml() -> String {
     r#"dielectrics = []
 [[conductors]]
@@ -1374,11 +1383,56 @@ fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
         "old\n"
     );
     assert!(!dir.exists("no-dir/out.spice"));
-    let leftovers: Vec<String> = fs::read_dir(&dir.0)
+    let leftovers = staging_files(&dir);
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // A directory is staged beside but not renamed over, so the fault comes
+    // after the outputs before it have been replaced: they are put back, a
+    // new one is removed, and no staging file is left behind.
+    fs::create_dir(dir.path("out.dir")).unwrap();
+    for outputs in [
+        ["existing.spef", "new.spice", "out.dir"],
+        ["out.dir", "new.spice", "existing.spef"],
+        ["existing.spef", "out.dir", "new.spice"],
+    ] {
+        let mut args = vec![
+            "--layout",
+            "layout.json",
+            "--stackup",
+            "stackup.json",
+            "--epsilon-r",
+            "3.9",
+        ];
+        // The files are published in the order SPEF, SPICE, JSON.
+        for (flag, path) in ["--spef", "--spice", "--json"].into_iter().zip(outputs) {
+            args.extend([flag, path]);
+        }
+        let (ok, stderr) = dir.pex(&args);
+        assert!(!ok && stderr.contains("cannot write out.dir"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(dir.path("existing.spef")).unwrap(),
+            "old\n"
+        );
+        assert!(!dir.exists("new.spice"));
+        assert_eq!(fs::read_dir(dir.path("out.dir")).unwrap().count(), 0);
+        let leftovers = staging_files(&dir);
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+    // A run that succeeds replaces the file and keeps no copy of it.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "existing.spef",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(fs::read_to_string(dir.path("existing.spef"))
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".tmp"))
-        .collect();
+        .starts_with("*SPEF"));
+    let leftovers = staging_files(&dir);
     assert!(leftovers.is_empty(), "{leftovers:?}");
     // Two outputs, or an output and an input, are not one file.
     let (ok, stderr) = dir.pex(&[
