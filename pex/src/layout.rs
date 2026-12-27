@@ -790,29 +790,21 @@ impl Layout {
                 pins,
             });
         }
-        let mut joined: Vec<(String, NetCut)> = cuts
-            .iter()
-            .map(|&(index, lower, upper)| {
-                let cut = &self.cuts[index];
-                (
-                    name_of[&groups.root(lower)].clone(),
-                    NetCut {
-                        via: cut.via,
-                        centre: cut.centre,
-                        lower: position[lower],
-                        upper: position[upper],
-                    },
-                )
-            })
-            .collect();
-        joined.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(a.1.via.cmp(&b.1.via))
-                .then(a.1.centre.x.cmp(&b.1.centre.x))
-                .then(a.1.centre.y.cmp(&b.1.centre.y))
-        });
-        for (name, cut) in joined {
-            nets.get_mut(&name).expect("a named net").cuts.push(cut);
+        for &(index, lower, upper) in &cuts {
+            let cut = &self.cuts[index];
+            nets.get_mut(name_of[&groups.root(lower)].as_str())
+                .expect("a named net")
+                .cuts
+                .push(NetCut {
+                    via: cut.via,
+                    centre: cut.centre,
+                    lower: position[lower],
+                    upper: position[upper],
+                });
+        }
+        for net in nets.values_mut() {
+            net.cuts
+                .sort_unstable_by_key(|cut| (cut.via, cut.centre.x, cut.centre.y));
         }
         Ok(Nets {
             stackup,

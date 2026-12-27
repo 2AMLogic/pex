@@ -654,6 +654,93 @@ fn each_physical_via_cut_contributes_once() {
 }
 
 #[test]
+fn the_cuts_of_each_net_are_by_via_layer_then_centre() {
+    let stack = stackup(0.0);
+    // Two nets on three layers each, `a` below `b`.
+    let shapes = vec![
+        shape("M1", Some("a"), rect(0, 0, 4000, 1000)),
+        shape("M2", Some("a"), rect(0, 0, 4000, 1000)),
+        shape("M3", Some("a"), rect(0, 0, 4000, 1000)),
+        shape("M1", Some("b"), rect(0, 1200, 4000, 2200)),
+        shape("M2", Some("b"), rect(0, 1200, 4000, 2200)),
+        shape("M3", Some("b"), rect(0, 1200, 4000, 2200)),
+    ];
+    // The cuts of both nets interleaved, one drawn twice and two of `a`
+    // tied on x.
+    let cuts = vec![
+        cut(1, 2000, 1800),
+        cut(0, 500, 200),
+        cut(0, 1000, 1400),
+        cut(0, 500, 800),
+        cut(1, 1500, 200),
+        cut(0, 500, 800),
+        cut(1, 1000, 1400),
+    ];
+    // Via layer, centre and the two landings, by via layer, x, then y.
+    let expected = [
+        [
+            (0, 500, 200, 0, 1),
+            (0, 500, 800, 0, 1),
+            (1, 1500, 200, 1, 2),
+        ],
+        [
+            (0, 1000, 1400, 0, 1),
+            (1, 1000, 1400, 1, 2),
+            (1, 2000, 1800, 1, 2),
+        ],
+    ];
+    for (shapes, cuts) in [
+        (shapes.clone(), cuts.clone()),
+        (
+            shapes.into_iter().rev().collect(),
+            cuts.into_iter().rev().collect(),
+        ),
+    ] {
+        let nets = layout(shapes, cuts, vec![]).resolve(&stack).unwrap();
+        assert_eq!(
+            nets.nets()
+                .iter()
+                .map(|net| net.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        for (index, (net, expected)) in nets.nets().iter().zip(expected).enumerate() {
+            let drawn: Vec<_> = net
+                .cuts
+                .iter()
+                .map(|c| (c.via, c.centre.x, c.centre.y, c.lower, c.upper))
+                .collect();
+            assert_eq!(drawn, expected, "the cuts of {}", net.name);
+            let sheets = nets.conductors(index, false).unwrap();
+            let drawn: Vec<_> = sheets
+                .cuts
+                .iter()
+                .map(|c| {
+                    (
+                        c.layer.lower.as_str(),
+                        c.layer.upper.as_str(),
+                        c.centre.x,
+                        c.centre.y,
+                    )
+                })
+                .collect();
+            let wanted: Vec<_> = expected
+                .iter()
+                .map(|&(via, x, y, ..)| {
+                    (
+                        stack.vias[via].lower.as_str(),
+                        stack.vias[via].upper.as_str(),
+                        x,
+                        y,
+                    )
+                })
+                .collect();
+            assert_eq!(drawn, wanted, "the cuts handed on for {}", net.name);
+        }
+    }
+}
+
+#[test]
 fn two_named_nets_that_connect_are_a_short() {
     let stack = stackup(0.0);
     let abutting = vec![
