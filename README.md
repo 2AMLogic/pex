@@ -13,8 +13,10 @@ either network as a SPICE `.subckt` with a JSON report of the port mapping,
 matrices and diagnostics; the report of a multilayer network also records
 each layer's sheet resistance, the coordinate scale and the resistance of
 every cut. The `pex::stackup` module loads and validates dielectric, conductor
-and via layers from TOML or JSON, and
-`pex::benchmarks` and `pex::verify` provide analytic RC references and physical
+and via layers from TOML or JSON, and reads the dielectric layers of a stack
+from the shared structure file (JSON, format version 1) together with a
+process table of conductors and vias. `pex::benchmarks` and `pex::verify`
+provide analytic RC references and physical
 invariant checks. `pex::bias` moves a shape by the etch bias of its layer,
 which `pex::capacitance` applies to every shape and
 `pex::resistance::extract_biased` to a sheet. `pex::capacitance` computes the Maxwell capacitance matrix
@@ -48,15 +50,19 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
-`pex --help` lists the options; the JSON form of the layout is documented in
-[`pex::layout`](pex/src/layout.rs). `pex::gds` reads a GDSII stream, by its
-`.gds` extension, into the same model against the stackup and a
-[layer map](pex/src/gds.rs) that gives the via layers their GDS layers,
-the label layers whose texts name nets and bind ports, the cell to read
-and a window; what the stream draws that the model takes neither is a
-warning by layer and datatype. A layout of any other name is read as the
-JSON form, which takes none of `--layer-map`, `--cell` and `--window`. The pipeline solves the capacitance
-densely, so a layout of more than 8192 panels is refused by name.
+`pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
+the JSON layout format. For a `.gds` file, [`pex::gds`](pex/src/gds.rs)
+reads a binary GDSII stream into the same model. The layer map identifies
+via and label layers. Label text on metal names the net and binds its port.
+The map can also select a cell and a window. The reader reports unmapped
+geometry by layer and datatype. Other layout filenames select JSON input.
+The `--layer-map`, `--cell` and `--window` options apply only to GDSII.
+
+The pipeline solves capacitance in one dense solve up to 8192 panels.
+Above that limit it solves window by window, with a default halo of 5 µm
+(`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
+run the windowed solver below the limit too. The JSON summary records
+which solver ran and what the windowed solve dropped.
 
 ## Why build this
 
@@ -89,9 +95,10 @@ geometry, dielectric stackup descriptions, and
    values.
 2. **Stackup and geometry model (partially implemented).** Validated TOML and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
-   resistance, etch bias and via cuts. A binary GDSII stream is read into the
-   layout model with a layer map (`pex::gds`); OASIS and DEF/LEF ingestion
-   remain planned.
+   resistance, etch bias and via cuts. The shared structure file (JSON,
+   format version 1) supplies the dielectric layers while the process table
+   supplies the conductors and vias. `pex::gds` reads binary GDSII into the
+   layout model with a layer map. OASIS and DEF/LEF ingestion remain planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.
@@ -228,11 +235,30 @@ SPEF, SPICE and the JSON summary: the network passes
 among the pins, a Schur complement of the network solved by the test's own
 code, is the same before and after and is the resistance the summary
 reports; a net with no pin or with one is a warning by name and in no
-file; a mesh above the dense panel limit is `TooManyPanels` and the command
-exits non-zero having written no file; under an etch bias the resistance and
-the capacitance are those of the layout drawn at its etched size, and differ
-from the unbiased and the oppositely biased ones; and the bytes of the three
-files are the same across runs and input orders. With ngspice on `PATH` the
+file; a mesh above the dense panel limit takes the windowed path, whose
+summary names the path, the controls, the windows, the dropped couplings
+and the asymmetry, and a window itself above the limit is `WindowTooLarge`
+and the command exits non-zero having written no file; a bus of twenty
+lines of 10 µm by 0.5 µm at a pitch of 1 µm, thin sheets in cells of
+0.5 µm over a ground plane, extracted both ways with a halo of 1.5 µm in
+sections of 2.5 µm (`cargo test --test pipeline
+the_windowed_path_below -- --nocapture`), differs from the dense path by
+at most 3.2e-3 on a net's total capacitance and 9.6e-3 on a coupling over
+the geometric mean of the two totals, within its tolerances of 1e-2 and
+2e-2, and gives the same windowed bytes under reordered input; under an
+etch bias the resistance and the capacitance are those of the layout drawn
+at its etched size, and differ from the unbiased and the oppositely biased
+ones; and the bytes of the three files are the same across runs and input
+orders. Two runs are gated, since a dense solve near the limit and a
+windowed solve of 24,576 panels take minutes unoptimized:
+`cargo test --release -p pex --test pipeline -- --ignored --nocapture`
+extracts a bus of 8000 panels, just below the limit, both ways with a
+finite halo and holds each total and coupling to the same tolerances, and
+a bus of 24,576 panels, every line a net, through the windowed path, its
+capacitances non-negative, each coupling alike on both nets and each net's
+ground and couplings its entry of the windowed matrix diagonal within
+`1e-9` of the largest; the tests print their times, and `/usr/bin/time -v`
+around them gives the peak memory of each path. With ngspice on `PATH` the
 written subcircuit is run: the port currents at 1 Hz are the columns of
 that direct-current matrix within `1e-9`, and with every port at one volt
 the current is that of the total capacitance to ground. With `openroad` on

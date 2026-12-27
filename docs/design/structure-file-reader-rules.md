@@ -8,10 +8,13 @@ mean to `pex`, the rules a reader in `pex` would follow, and what `pex` asks
 of the file, which is nothing.
 
 Every statement about current `pex` behaviour was checked on `main` at
-`dc3f1ff` and names the file and line it rests on. **No reader exists.**
-The reader rules say what a reader is to do once one is built under a later
-issue; they describe no code in the tree. Nothing under `pex/src` or
-`pex-wasm/src` changes with this note.
+`dc3f1ff` and names the file and line it rests on; the line numbers are
+those of that commit. **No reader existed when this was written.** The
+reader rules say what a reader is to do.
+[#142](https://github.com/2AMLogic/pex/issues/142) built one,
+`Stackup::from_structure_file`, and [the reader](#the-reader) says where it
+is and how it is used. Nothing under `pex/src` or `pex-wasm/src` changed
+with the note itself.
 
 ## The proposal, as far as `pex` reads it
 
@@ -170,10 +173,11 @@ may also write zero. A reader never meets `resistivity_ohm_cm`.
 positive, as it must be on a slab `pex` loads (`stackup.rs:543`) and in a
 medium `pex` builds (`stratified.rs:143-149`). The file asks only that `re`
 be finite, so that refusal is `pex`'s own. `im` must be zero, of either
-sign: a layer whose `im` is below zero is refused.
+sign: a layer whose `im` is not zero is refused. One below zero is a loss
+`pex` cannot carry; one above zero the file itself forbids.
 
 So a dielectric loss and a conductivity never meet in a `Stackup` a reader
-builds. A layer with `im` below zero is refused whatever else it writes. A
+builds. A layer with `im` not zero is refused whatever else it writes. A
 layer with `im` of zero and a `conductivity_s_m` solves with conduction
 alone.
 
@@ -240,7 +244,9 @@ A reader refuses every document the file says a reader refuses:
   `eps_r`.
 
 A reader also refuses two layers of `pex`'s own: one whose `im` is below
-zero, and one whose `re` is not positive (R5).
+zero, and one whose `re` is not positive (R5). The file allows the first and
+says nothing against the second. An `im` above zero is refused too, as the
+file requires.
 
 A layer's `name` serves one purpose in `pex`: naming the layer in a refusal.
 `DielectricLayer` has no name.
@@ -299,11 +305,11 @@ stays as proposed: optional, SI, left out when there is no conduction. Only
 `solve_admittance` at a positive frequency does anything with it (R9).
 
 **4. `eps_r` with an imaginary part, next to a conductivity: `agree`.**
-`pex`'s reader rule is R5: a layer whose `im` is below zero is refused, not
+`pex`'s reader rule is R5: a layer whose `im` is not zero is refused, not
 read as `re` with the loss dropped, because a reader does not read past a
 value the file writes; `im` of zero is read as a real permittivity. With
 that rule the two losses never meet in a `pex` stack, so there is no case of
-one winning: a layer with `im` below zero is refused whatever its
+one winning: a layer with `im` not zero is refused whatever its
 `conductivity_s_m`, and a layer with `im` of zero and a conductivity solves
 with conduction alone. Version 1 has no need to forbid both on one layer.
 The rule is a limit of `pex`, to be lifted in `pex` if ever, not a fault in
@@ -365,23 +371,52 @@ cut-off, so a conductor laid on it is written at a `z_bottom_um` of `1.0`
 whatever depth the caller gives. The depth, the ground and the air are in
 the reader's arguments and the solve's, as in #89; none is in the file.
 
-## For the issue that builds the reader
+## The reader
 
-- It lives in `pex::stackup` beside the loaders, which it does not change.
-  Its inputs are the text of the file, the process table and the cut-off
-  depth of R2. The simplest process table is a stackup document whose
-  `dielectrics` is empty, loaded by `from_toml` or `from_json` unchanged, so
-  that the rules for conductors and vias are checked once, in one place. A
-  table that also writes dielectrics is refused: the stack is described in
-  one place.
-- It returns a `Stackup` and the notes of R6.
-- Its tests cover each refusal of R8, the heights of R1 on the example above,
-  a file whose only layer is the open bottom layer (its slab runs from `-d`
-  to `0`), the two losses of R5, the two halves of R6, and that `StratifiedMedium::new`
-  finds the faces it computes abutting.
-- Two rules can be relaxed later in `pex` alone: R5, if `pex` carries a
-  dielectric loss into `solve_admittance`, and R6, if `pex` consumes a
-  sibling's material library. Neither needs a new `format_version`.
+The reader is `Stackup::from_structure_file`, in
+`pex/src/stackup/structure.rs` beside the loaders, which it does not
+change. Its inputs are the text of the file, the process table and the
+cut-off depth of R2, in micrometres. The simplest process table is a
+stackup document whose `dielectrics` is empty, loaded by `from_toml` or
+`from_json` unchanged, so that the rules for conductors and vias are
+checked once, in one place: the reader runs the loaders' own checks on the
+table again, since a `Stackup` can also be built directly, and refuses a
+table that also writes dielectrics. The stack is described in one place.
+
+It returns a `StructureStackup`: the `Stackup`, and the notes of R6 beside
+it, `non_conducting_material_layers`. Every refusal is a variant of
+`StructureError`, named for its rule in the tests of the module: the
+document is checked for its version first, then its keys, then each layer
+in turn, and a refusal about a layer names the layer. A cut-off depth is
+required when the first layer leaves `thickness` out and ignored otherwise.
+
+```rust
+use pex::capacitance::{Backside, StratifiedMedium};
+use pex::stackup::Stackup;
+
+let process_table = Stackup::from_json(process_table_json)?;
+let read = Stackup::from_structure_file(&structure_file, &process_table, Some(4.0))?;
+for name in &read.non_conducting_material_layers {
+    eprintln!("{name} has a material and no conductivity: an insulator here");
+}
+// Air above and ground below are the solve's, not the file's.
+let medium = StratifiedMedium::new(&read.stackup, 1.0, Backside::Ground)?;
+```
+
+The tests of the module are named for the rules they cover, `r1_` to `r8_`:
+each refusal of R8, the heights of R1 on the example above, a file whose
+only layer is the open bottom layer (its slab runs from `-d` to `0`), the
+two losses of R5, the two halves of R6, a non-unit conversion of R7, and
+that `StratifiedMedium::new` finds the faces it computes abutting. The
+`r9_` tests of `pex/tests/capacitance.rs` take a stack with three ports,
+solve it from its shared form and from its native form with the same
+panels, backside and settings, and find the Maxwell matrices equal bit for
+bit, the admittances at the relaxation frequency of silicon equal bit for
+bit, and `G` exactly zero at zero frequency from either.
+
+Two rules can be relaxed later in `pex` alone: R5, if `pex` carries a
+dielectric loss into `solve_admittance`, and R6, if `pex` consumes a
+sibling's material library. Neither needs a new `format_version`.
 
 `pex-wasm` takes its dielectrics as slabs of `pex`'s own document today
 (`MediumInput::Stratified`, `pex-wasm/src/main.rs:305-318`). Whether its

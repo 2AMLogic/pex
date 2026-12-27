@@ -6,7 +6,23 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #138**: Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI
+- **PR #137**: refactor: build layout via cuts directly in each resolved net
+- **Issue #117** (closed): Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI
+- **Issue #136** (closed): Build layout via cuts directly in each resolved net
+
 ### 2026-12-26
+
+- **PR #135**: refactor(pex-wasm): echo resistance terminals from the request type
+- **PR #134**: refactor: move merged polygons and shape indices together through layout resolution
+- **PR #131**: refactor: share one exact Fraction between slabs, merge and landing
+- **PR #129**: refactor: share one union-find and the name_of/twice_area helpers
+- **Issue #133** (closed): Echo resistance terminals from the request type in pex-wasm instead of a mirrored output type
+- **Issue #132** (closed): Move merged polygons and shape indices together through layout resolution
+- **Issue #130** (closed): Share one exact Fraction type between capacitance slabs, layout merge and via landing
+- **Issue #127** (closed): Share one union-find and the duplicated name_of/twice_area helpers across the geometry modules
 
 - **PR #126**: refactor: share the wire fixtures and invariant tolerance between the rc test suites
 - **PR #124**: refactor(rc): stream resistance links into the elements instead of buffering each net

@@ -31,11 +31,11 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | Plan item | State on `main` | Evidence |
 |---|---|---|
 | 1. Analytic benchmark harness | Implemented | `pex::benchmarks`, `pex::verify`, [`pex/benchmarks/analytic-rc.json`](pex/benchmarks/analytic-rc.json), #2 |
-| 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4 |
+| 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate, and the shared dielectric structure file (JSON, format version 1) is read into a stackup together with a process table of conductors and vias. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4, #142 |
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
 | 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix holds every conductor at a potential; floating fill, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve, dense or windowed above the dense panel limit, into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86, #119 |
-| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117 |
+| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, its capacitance dense below the panel limit and windowed above it, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117, #141 |
 
 Also in place: the licence gate in CI (cargo-deny, copyleft-notice scan and
 the spec-route path check), #1.
@@ -44,8 +44,7 @@ Not yet on `main`, although the README names them:
 
 - GDS/OASIS and DEF/LEF ingestion (plan item 2, #118 and #120) is not
   started. The `pex` command reads the layout model in its JSON form until
-  the readers land, and the pipeline is dense only: a layout of more than
-  8192 panels is refused by name until windowing (#119) joins it.
+  the readers land.
 - Validation against Magic reference runs
   ([README §Correctness](README.md#correctness)). The only external
   programs the tests call today are ngspice, for the written subcircuits,
@@ -88,21 +87,16 @@ filed. See [Later](#later).
 
 Named in [README §The plan](README.md#the-plan). The README numbers them
 but does not otherwise rank them against each other. After #117 the path
-from the layout model to the netlist is complete in `pex::pipeline`; what
+from the layout model to the netlist is complete in `pex::pipeline`, and
+after #141 it takes the windowed solve above the dense panel limit; what
 is left is ingestion, the readers of #118 and #120 that build the model
-from a file, and the windowed solve of #119 for layouts over the dense
-panel limit.
+from a file.
 
 - **GDS/OASIS polygon and connectivity ingestion** (plan item 2), the missing
   half of end-to-end layout extraction. The README places `pex` between
   `klayout-tools` layout geometry and `capsaicin` / `chronos` simulation and
   timing, and [`CLAUDE.md`](CLAUDE.md) says to consume sibling functionality
   rather than duplicate it.
-- **A reader for the shared dielectric structure file** (plan item 2), not
-  filed. `pex` is to take its dielectric stack from the file and keep
-  `conductors` and `vias` as its process table. Its answers to the six
-  questions of #89, and the reader rules they settle, are in
-  [`docs/design/structure-file-reader-rules.md`](docs/design/structure-file-reader-rules.md).
 - **Floating-fill awareness in windowed extraction, and 3D capacitance**
   (plan item 4, beyond what #39 scopes).
 - **Field-calibrated validation**: further comparisons with `geode-fem`

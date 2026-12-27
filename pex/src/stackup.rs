@@ -75,6 +75,17 @@
 //! bottom face above the stackup origin and may be negative; its top face is at
 //! `z_bottom_um + thickness_um`.
 //!
+//! # The shared structure file
+//!
+//! A dielectric stack written once for several tools, none of which owns it,
+//! is a structure file: JSON, of format version 1.
+//! [`Stackup::from_structure_file`] reads the dielectrics of a stack from one
+//! and its `conductors` and `vias` from a process table, which is a stackup
+//! document of this module whose `dielectrics` is empty, loaded by either
+//! loader. The reader is stricter than the loaders, as the file asks: it
+//! refuses a key it has never seen and a version other than `1`. The
+//! [`structure`] module states its rules.
+//!
 //! # Example
 //!
 //! ```
@@ -141,6 +152,11 @@ use std::fmt;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
+
+/// The reader of the shared dielectric structure file.
+pub mod structure;
+
+pub use structure::{StructureError, StructureStackup};
 
 /// Ohm centimetres in one ohm metre: a resistivity `ρ` in Ω·cm is the
 /// conductivity `100 / ρ` in S/m.
@@ -238,7 +254,8 @@ pub struct ViaLayer {
 /// A planar process stackup, in document order.
 ///
 /// The fields are public, so a value can also be built directly; only
-/// [`Stackup::from_toml`] and [`Stackup::from_json`] check the rules.
+/// [`Stackup::from_toml`], [`Stackup::from_json`] and
+/// [`Stackup::from_structure_file`] check the rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stackup {
     /// Insulating slabs.
