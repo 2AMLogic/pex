@@ -1,15 +1,17 @@
 //! The ngspice harness shared by the acceptance tests of the written
 //! subcircuits: `pex/tests/resistance.rs` of a resistor network and
 //! `pex/tests/capacitance.rs` of a shunt RC network. Each test crate that
-//! needs it declares `mod common;`. The OpenSTA harness of
-//! `pex/tests/spef.rs` is in [`openroad`](openroad.rs), declared by path
-//! by that crate alone. The checks of the invariants of an RC network, and
-//! the dense linear solver, that `pex/tests/rc.rs` and `pex/tests/reduce.rs`
-//! share are in [`network`](network.rs), declared by path by those two
-//! crates alone. The wire fixtures, and the tolerance rule of those
-//! checks, that `pex/tests/rc.rs` and `pex/tests/rc_windowed.rs` share
-//! are in [`wire_fixtures`](wire_fixtures.rs), declared by path by those
-//! two crates alone.
+//! needs it declares `mod common;`. The OpenSTA harness of the SPEF tests,
+//! `pex/tests/spef.rs` and `pex/tests/pipeline.rs`, with the buffer cell
+//! their designs are built from, is in [`openroad`](openroad.rs), declared
+//! by path by those two crates. The checks of the invariants of an RC
+//! network, and the dense linear solver, that `pex/tests/rc.rs`,
+//! `pex/tests/reduce.rs` and `pex/tests/pipeline.rs` share are in
+//! [`network`](network.rs), declared by path by those crates. The wire
+//! fixtures, and the tolerance rule of those checks, that
+//! `pex/tests/rc.rs` and `pex/tests/rc_windowed.rs` share are in
+//! [`wire_fixtures`](wire_fixtures.rs), declared by path by those two
+//! crates alone.
 //!
 //! A deck is run by `ngspice -b` in a private directory under the system
 //! temporary directory, which is removed again whatever ngspice did, and

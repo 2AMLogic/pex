@@ -1,6 +1,7 @@
 //! The checks of the invariants of a `pex::reduce::Network` and the dense
-//! linear solver shared by the acceptance tests `pex/tests/rc.rs` and
-//! `pex/tests/reduce.rs`, which declare it by path.
+//! linear solver shared by the acceptance tests `pex/tests/rc.rs`,
+//! `pex/tests/reduce.rs` and `pex/tests/pipeline.rs`, which declare it by
+//! path.
 //!
 //! Every matrix here is built from the elements of a network by this
 //! file's own code, independently of the extraction and of the reduction,

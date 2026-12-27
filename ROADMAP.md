@@ -10,10 +10,13 @@ branch values and DC conservation in its tests ([`CLAUDE.md`](CLAUDE.md)).
 Resistance and capacitance extraction, the TICER reduction, the SPICE
 writers and the SPEF writer exist today, and `pex::rc` joins a resistance mesh
 per net with the panel charges of one capacitance solve into a distributed RC
-network, for nets on one layer or across layers through vias; the work now is
-layout ingestion, which completes the path from layout to netlist.
+network, for nets on one layer or across layers through vias. `pex::layout`
+resolves a layout model into nets and `pex::pipeline` takes it, with a
+stackup, to a reduced network, SPEF, SPICE and a JSON summary through the
+`pex` command; the work now is layout ingestion, the file readers that feed
+the model.
 
-Status as of 2026-12-24, `main` @ `c7bdb99` with #70. This file orders the
+Status as of 2026-12-27, `main` @ `b39b1dd` with #137. This file orders the
 work. It is not the evidence of record: the plan and its status are in
 [README §The plan](README.md#the-plan), the reproducing commands in
 [README §Correctness](README.md#correctness), the rules in
@@ -32,16 +35,17 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
 | 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix holds every conductor at a potential; floating fill, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve, dense or windowed above the dense panel limit, into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86, #119 |
-| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names | `pex::spice`, `pex::spef`, #36, #52, #44, #69 |
+| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117 |
 
 Also in place: the licence gate in CI (cargo-deny, copyleft-notice scan and
 the spec-route path check), #1.
 
 Not yet on `main`, although the README names them:
 
-- End-to-end layout extraction is "still planned"
-  ([README](README.md), current status): nothing builds the nets and their
-  sheets from a layout, and GDS/OASIS ingestion is not filed.
+- GDS/OASIS and DEF/LEF ingestion (plan item 2, #118 and #120) is not
+  started. The `pex` command reads the layout model in its JSON form until
+  the readers land, and the pipeline is dense only: a layout of more than
+  8192 panels is refused by name until windowing (#119) joins it.
 - Validation against Magic reference runs
   ([README §Correctness](README.md#correctness)). The only external
   programs the tests call today are ngspice, for the written subcircuits,
@@ -82,11 +86,12 @@ filed. See [Later](#later).
 
 ## Later
 
-Named in [README §The plan](README.md#the-plan) and not yet filed as issues.
-The README numbers them but does not otherwise rank them against each other.
-After #70, GDS/OASIS ingestion is the half of the path that is left:
-`pex::rc` takes sheets and a capacitance solve, the SPEF writer takes a
-network and a description of its nets, and nothing builds these from a layout.
+Named in [README §The plan](README.md#the-plan). The README numbers them
+but does not otherwise rank them against each other. After #117 the path
+from the layout model to the netlist is complete in `pex::pipeline`; what
+is left is ingestion, the readers of #118 and #120 that build the model
+from a file, and the windowed solve of #119 for layouts over the dense
+panel limit.
 
 - **GDS/OASIS polygon and connectivity ingestion** (plan item 2), the missing
   half of end-to-end layout extraction. The README places `pex` between
@@ -133,8 +138,8 @@ Ruled out by [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
 ## Open direction questions
 
 1. With the TICER reduction (plan item 5, #59), the SPEF writer (plan
-   item 6, #69) and nets across layers (#86) done, is GDS/OASIS ingestion
-   (plan item 2), which is still not filed, next?
+   item 6, #69), nets across layers (#86) and the layout pipeline (#117)
+   done, is GDS/OASIS ingestion (plan item 2, #118 and #120) next?
 2. Plan item 4 says "2.5D and 3D", and #39 scopes only the 2.5D
    stratified-medium solver. Is a 3D capacitance solver in scope for `pex`
    itself, or is 3D limited to validating against `geode-fem` references?

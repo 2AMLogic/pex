@@ -3,7 +3,7 @@
 //! every fault is a named error. `cargo test --test layout` runs them.
 
 use pex::capacitance::{self, MeshControl, SurfaceConvention};
-use pex::layout::{Cut, Error, Layout, Pin, Shape};
+use pex::layout::{Cut, Direction, Error, Layout, Pin, PinKind, Shape};
 use pex::resistance::{self, Conductor, Point, Solver};
 use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
 
@@ -64,9 +64,22 @@ fn shape(layer: &str, net: Option<&str>, outline: Vec<Point>) -> Shape {
 fn pin(name: &str, layer: &str, x0: i64, y0: i64, x1: i64, y1: i64) -> Pin {
     Pin {
         name: name.into(),
+        kind: PinKind::Port,
+        direction: Direction::Input,
         layer: layer.into(),
         min: Point::new(x0, y0),
         max: Point::new(x1, y1),
+    }
+}
+
+fn instance_pin(name: &str, path: &[&str], x0: i64, y0: i64, x1: i64, y1: i64) -> Pin {
+    Pin {
+        kind: PinKind::Instance {
+            path: path.iter().map(|level| (*level).to_string()).collect(),
+        },
+        direction: Direction::Output,
+        layer: "M1".into(),
+        ..pin(name, "M1", x0, y0, x1, y1)
     }
 }
 
@@ -960,6 +973,114 @@ fn blank_and_repeated_names_and_unknown_layers_are_refused() {
         matches!(error, Error::InvalidRing { shape: 0, .. }),
         "{error}"
     );
+}
+
+#[test]
+fn an_instance_pin_is_named_by_its_path_and_its_pin() {
+    let stack = stackup(0.0);
+    let wire = shape("M1", None, rect(0, 0, 1000, 200));
+    // The same pin name on two instances: two node names, apart.
+    let nets = layout(
+        vec![wire.clone()],
+        vec![],
+        vec![
+            instance_pin("A", &["U1"], 100, 0, 200, 100),
+            instance_pin("A", &["U2", "U3"], 500, 0, 600, 100),
+            pin("enable", "M1", 800, 100, 900, 200),
+        ],
+    )
+    .resolve(&stack)
+    .unwrap();
+    let pins: Vec<(&str, String, &PinKind, Direction)> = nets.nets()[0]
+        .pins()
+        .map(|pin| (pin.name.as_str(), pin.node_name(), &pin.kind, pin.direction))
+        .collect();
+    assert_eq!(pins[0].0, "A");
+    assert_eq!(
+        pins[0],
+        (
+            "A",
+            "U1:A".to_string(),
+            &PinKind::Instance {
+                path: vec!["U1".into()]
+            },
+            Direction::Output
+        )
+    );
+    assert_eq!(pins[1].1, "U2/U3:A");
+    assert_eq!(
+        pins[2],
+        (
+            "enable",
+            "enable".to_string(),
+            &PinKind::Port,
+            Direction::Input
+        )
+    );
+    // The terminals of the sheet are the node names.
+    let sheets = nets.conductors(0, false).unwrap();
+    let terminals: Vec<&str> = sheets.layers[0]
+        .1
+        .terminals
+        .iter()
+        .map(|terminal| terminal.name.as_str())
+        .collect();
+    assert_eq!(terminals, ["U1:A", "U2/U3:A", "enable"]);
+
+    // A port that spells the node name of an instance pin repeats it.
+    let error = layout(
+        vec![wire.clone()],
+        vec![],
+        vec![
+            instance_pin("A", &["U1"], 100, 0, 200, 100),
+            pin("U1:A", "M1", 800, 100, 900, 200),
+        ],
+    )
+    .resolve(&stack)
+    .unwrap_err();
+    assert_eq!(error, Error::DuplicatePin(1));
+    for path in [vec![], vec!["U1", " "]] {
+        let mut bad = instance_pin("A", &["U1"], 100, 0, 200, 100);
+        bad.kind = PinKind::Instance {
+            path: path.iter().map(|level| (*level).to_string()).collect(),
+        };
+        let error = layout(vec![wire.clone()], vec![], vec![bad])
+            .resolve(&stack)
+            .unwrap_err();
+        assert_eq!(error, Error::BlankInstancePath(0), "{path:?}");
+    }
+    let json = Layout::from_json(
+        r#"{ "dbu_um": 0.001,
+            "shapes": [{ "layer": "M1", "outline": [[0, 0], [1000, 0], [1000, 200], [0, 200]] }],
+            "cuts": [{ "via": 0, "centre": { "x": 500, "y": 100 } }],
+            "pins": [
+              { "name": "in", "kind": "port", "direction": "inout", "layer": "M1",
+                "min": [100, 0], "max": [200, 100] },
+              { "name": "A", "kind": "instance", "path": ["U1"], "direction": "output",
+                "layer": "M1", "min": [800, 100], "max": [900, 200] }
+            ] }"#,
+    )
+    .unwrap();
+    assert_eq!(json.dbu_um, 0.001);
+    assert_eq!(json.cuts, vec![cut(0, 500, 100)]);
+    assert_eq!(json.pins[0].direction, Direction::InOut);
+    assert_eq!(json.pins[1].node_name(), "U1:A");
+    assert_eq!(
+        Layout::from_json(r#"{ "dbu_um": 0.001, "shapes": [ { "layer": "M1", "outline": [[0, 0]] , "net": null } ] }"#)
+            .unwrap()
+            .shapes[0]
+            .net,
+        None
+    );
+    assert!(Layout::from_json(r#"{ "shapes": [] }"#).is_err());
+    assert!(Layout::from_json(
+        r#"{ "dbu_um": 0.001, "shapes": [ { "layer": "M1", "outline": [[0, 0, 0]] } ] }"#
+    )
+    .is_err());
+    assert!(Layout::from_json(
+        r#"{ "dbu_um": 0.001, "pins": [ { "name": "a", "kind": "port", "direction": "both", "layer": "M1", "min": [0, 0], "max": [1, 1] } ] }"#
+    )
+    .is_err());
 }
 
 #[test]

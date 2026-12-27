@@ -1,0 +1,1351 @@
+//! Acceptance tests for `pex::pipeline`, the layout model to a reduced RC
+//! network with its SPEF file, its SPICE subcircuit and its JSON summary,
+//! and for the `pex` command that drives it.
+//!
+//! Every length is a micrometre, drawn in a database unit of 1 nm. The
+//! capacitances are in farads, the resistances in ohms and the currents in
+//! amperes. The model is two nets across two layers: `in`, a run on `M1`
+//! joined through a cut to a run on `M2`, and `out`, a run on `M2` beside
+//! it that it couples to; `in` has the port `in` and the pin `A` of the
+//! instance `U1`, and `out` the pin `Z` of `U1` and the port `out`. The
+//! medium is a dielectric of 3.9 over a ground plane, the surfaces are of
+//! finite thickness, the panels and the cells are at most 1 µm.
+//!
+//! Every direct-current matrix here is a Schur complement of the nodal
+//! conductance matrix of a network over its internal nodes, built from the
+//! elements by this file's own code and solved by [`solve_dense`], so that
+//! the oracles stay independent of the library: the pins of a net draw what
+//! the reduction keeps and what the summary reports, before and after it.
+//! With ngspice on `PATH`, the written subcircuit is run: the port
+//! currents at a low frequency are those of the direct-current solves, and
+//! with every port at one volt the current is that of the total
+//! capacitance to ground. With `openroad` on `PATH`, OpenSTA reads the
+//! written SPEF file through `read_spef` and annotates every net; the
+//! capture of the run is committed, as `pex/tests/spef.rs` does. Both
+//! checks skip where the program is absent. To refresh the committed
+//! capture with the `openroad` on `PATH`, set `PEX_PIPELINE_SPEF_CAPTURE` to
+//! a file path and run the OpenSTA test with `--nocapture`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod common;
+
+#[path = "common/network.rs"]
+mod network;
+#[path = "common/openroad.rs"]
+mod openroad;
+
+use common::{ngspice_on_path, ngspice_raw, parse_raw};
+use network::{capacitance, check_invariants, conductance, index, solve_dense};
+use openroad::{liberty, openroad_output, openroad_version, LEF};
+use pex::capacitance::{Boundary, Medium, SurfaceConvention};
+use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
+use pex::pipeline::{Code, Dielectric, Error, Extraction, NetSummary, Options, Summary};
+use pex::reduce::{Kind, Network};
+use pex::resistance::Point;
+use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
+
+const DBU_UM: f64 = 0.001;
+const EPSILON_R: f64 = 3.9;
+const LIMIT: usize = 8192;
+
+// The fixtures.
+
+fn dbu(um: f64) -> i64 {
+    (um / DBU_UM).round() as i64
+}
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
+    vec![
+        Point::new(dbu(x0), dbu(y0)),
+        Point::new(dbu(x1), dbu(y0)),
+        Point::new(dbu(x1), dbu(y1)),
+        Point::new(dbu(x0), dbu(y1)),
+    ]
+}
+
+fn conductor(name: &str, gds_layer: u32, z: f64, sheet: f64, bias: f64) -> ConductorLayer {
+    ConductorLayer {
+        name: name.into(),
+        gds_layer,
+        gds_datatype: 20,
+        z_bottom_um: z,
+        thickness_um: 0.3,
+        sheet_resistance_ohm_per_sq: sheet,
+        etch_bias_um: bias,
+    }
+}
+
+/// `M1` at 0.5 µm of 0.1 ohm per square, `M2` at 1.3 µm of 0.05, a via
+/// layer of 2 ohm and 1 µm a cut, every conductor etched by `bias`.
+fn stackup(bias: f64) -> Stackup {
+    Stackup {
+        dielectrics: vec![],
+        conductors: vec![
+            conductor("M1", 68, 0.5, 0.1, bias),
+            conductor("M2", 69, 1.3, 0.05, bias),
+        ],
+        vias: vec![ViaLayer {
+            lower: "M1".into(),
+            upper: "M2".into(),
+            resistance_per_cut_ohm: 2.0,
+            cut_width_um: 1.0,
+        }],
+    }
+}
+
+fn shape(layer: &str, net: Option<&str>, outline: Vec<Point>) -> Shape {
+    Shape {
+        layer: layer.into(),
+        net: net.map(str::to_owned),
+        outline,
+        holes: Vec::new(),
+    }
+}
+
+fn cut(x: f64, y: f64) -> Cut {
+    Cut {
+        via: 0,
+        centre: Point::new(dbu(x), dbu(y)),
+    }
+}
+
+/// A pin whose patch is the square micrometre at `(x, y)`.
+fn pin(name: &str, kind: PinKind, direction: Direction, layer: &str, x: f64, y: f64) -> Pin {
+    Pin {
+        name: name.into(),
+        kind,
+        direction,
+        layer: layer.into(),
+        min: Point::new(dbu(x), dbu(y)),
+        max: Point::new(dbu(x + 1.0), dbu(y + 1.0)),
+    }
+}
+
+fn port(name: &str, direction: Direction, layer: &str, x: f64, y: f64) -> Pin {
+    pin(name, PinKind::Port, direction, layer, x, y)
+}
+
+fn instance(name: &str, path: &[&str], direction: Direction, layer: &str, x: f64, y: f64) -> Pin {
+    pin(
+        name,
+        PinKind::Instance {
+            path: path.iter().map(|level| (*level).to_string()).collect(),
+        },
+        direction,
+        layer,
+        x,
+        y,
+    )
+}
+
+fn layout(shapes: Vec<Shape>, cuts: Vec<Cut>, pins: Vec<Pin>) -> Layout {
+    Layout {
+        dbu_um: DBU_UM,
+        shapes,
+        cuts,
+        pins,
+    }
+}
+
+/// The model: `in` on `M1` from 0 to 10 µm and on `M2` from 8 to 20 µm,
+/// joined by a cut at 9 µm; `out` on `M2` from 12 to 22 µm, 2 µm above
+/// the run of `in`, so that the two couple.
+fn two_nets() -> Layout {
+    layout(
+        vec![
+            shape("M1", Some("in"), rect(0.0, 0.0, 10.0, 2.0)),
+            shape("M2", Some("in"), rect(8.0, 0.0, 20.0, 2.0)),
+            shape("M2", Some("out"), rect(12.0, 4.0, 22.0, 6.0)),
+        ],
+        vec![cut(9.0, 1.0)],
+        vec![
+            port("in", Direction::Input, "M1", 0.5, 0.5),
+            instance("A", &["U1"], Direction::Input, "M2", 18.5, 0.5),
+            instance("Z", &["U1"], Direction::Output, "M2", 12.5, 4.5),
+            port("out", Direction::Output, "M2", 20.5, 4.5),
+        ],
+    )
+}
+
+/// The model in the JSON form the command reads.
+const JSON: &str = r#"{ "dbu_um": 0.001,
+    "shapes": [
+      { "layer": "M1", "net": "in",  "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
+      { "layer": "M2", "net": "in",  "outline": [[8000, 0], [20000, 0], [20000, 2000], [8000, 2000]] },
+      { "layer": "M2", "net": "out", "outline": [[12000, 4000], [22000, 4000], [22000, 6000], [12000, 6000]] }
+    ],
+    "cuts": [ { "via": 0, "centre": [9000, 1000] } ],
+    "pins": [
+      { "name": "in",  "kind": "port",     "direction": "input",  "layer": "M1",
+        "min": [500, 500],     "max": [1500, 1500] },
+      { "name": "A",   "kind": "instance", "path": ["U1"], "direction": "input",
+        "layer": "M2", "min": [18500, 500], "max": [19500, 1500] },
+      { "name": "Z",   "kind": "instance", "path": ["U1"], "direction": "output",
+        "layer": "M2", "min": [12500, 4500], "max": [13500, 5500] },
+      { "name": "out", "kind": "port",     "direction": "output", "layer": "M2",
+        "min": [20500, 4500], "max": [21500, 5500] }
+    ]
+  }"#;
+
+const STACKUP_JSON: &str = r#"{ "dielectrics": [], "conductors": [
+      { "name": "M1", "gds_layer": 68, "gds_datatype": 20, "z_bottom_um": 0.5,
+        "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1, "etch_bias_um": 0.0 },
+      { "name": "M2", "gds_layer": 69, "gds_datatype": 20, "z_bottom_um": 1.3,
+        "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.05, "etch_bias_um": 0.0 }
+    ],
+    "vias": [ { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 2.0, "cut_width_um": 1.0 } ]
+  }"#;
+
+/// Finite-thickness surfaces, panels and cells of at most 1 µm, the design
+/// `top`, no reduction.
+fn options() -> Options {
+    Options {
+        panels: pex::capacitance::MeshControl {
+            max_edge_um: 1.0,
+            edge_grading: 0,
+        },
+        sheets: pex::resistance::MeshControl {
+            max_cell: 1000.0,
+            regions: Vec::new(),
+        },
+        ..Options::default()
+    }
+}
+
+fn dielectric() -> Dielectric {
+    Dielectric::Homogeneous(Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    })
+}
+
+fn run(layout: &Layout, options: &Options) -> Extraction {
+    pex::pipeline::extract(layout, &stackup(0.0), &dielectric(), options).unwrap()
+}
+
+/// The model extracted, unreduced.
+fn model() -> Extraction {
+    run(&two_nets(), &options())
+}
+
+// The oracles.
+
+/// The direct-current conductance matrix among the `pins` of `network`,
+/// by node index: the Schur complement of its nodal conductance matrix
+/// over every other node, ground neither a pin nor eliminated.
+fn schur(network: &Network, ports: &[usize]) -> Vec<Vec<f64>> {
+    let g = conductance(network);
+    let internal: Vec<usize> = (0..network.nodes().len())
+        .filter(|k| !ports.contains(k))
+        .collect();
+    let matrix: Vec<Vec<f64>> = internal
+        .iter()
+        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
+        .collect();
+    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
+    for (c, &p) in ports.iter().enumerate() {
+        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
+        let x = solve_dense(&matrix, &rhs);
+        for (r, &q) in ports.iter().enumerate() {
+            result[r][c] = g[q][p]
+                - internal
+                    .iter()
+                    .zip(&x)
+                    .map(|(&i, &v)| g[q][i] * v)
+                    .sum::<f64>();
+        }
+    }
+    result
+}
+
+/// The indices of the `names` in `network`.
+fn pin_indices(network: &Network, names: &[&str]) -> Vec<usize> {
+    names.iter().map(|name| index(network, name)).collect()
+}
+
+/// The largest absolute entry of `matrix`.
+fn largest(matrix: &[Vec<f64>]) -> f64 {
+    matrix.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
+}
+
+/// Checks a network against the invariants within `1e-12` of its largest
+/// element of each kind.
+fn check(network: &Network) {
+    let scale = |conductance: bool| {
+        network
+            .elements()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    (conductance, e.kind),
+                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
+                )
+            })
+            .map(|e| e.kind.value())
+            .fold(0.0, f64::max)
+    };
+    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
+}
+
+fn close(actual: f64, expected: f64, relative: f64) -> bool {
+    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
+}
+
+/// The net of the summary by name.
+fn net<'a>(summary: &'a Summary, name: &str) -> &'a NetSummary {
+    summary
+        .nets
+        .iter()
+        .find(|net| net.name == name)
+        .expect("the net")
+}
+
+/// The total capacitance of `net` as a SPEF file totals a block: its
+/// capacitance to ground and, at its full value, to each other net.
+fn total(net: &NetSummary) -> f64 {
+    net.ground_capacitance_f + net.coupling_capacitance_f.values().sum::<f64>()
+}
+
+/// The blocks of a SPEF file by net name: the `*D_NET` total in femtofarads
+/// and the counts of its `*CONN`, `*CAP` and `*RES` records.
+fn blocks(spef: &str) -> BTreeMap<String, (f64, usize, usize, usize)> {
+    let mut blocks = BTreeMap::new();
+    let mut name = String::new();
+    let mut section = "";
+    for line in spef.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.is_empty() {
+            continue;
+        }
+        match t[0] {
+            "*D_NET" => {
+                name = t[1].to_owned();
+                blocks.insert(name.clone(), (t[2].parse().unwrap(), 0, 0, 0));
+                section = "";
+            }
+            "*CONN" | "*CAP" | "*RES" => section = t[0],
+            "*END" => section = "",
+            "*P" | "*I" => {
+                let block = blocks.get_mut(&name).unwrap();
+                block.1 += 1;
+                assert_eq!(section, "*CONN", "{line}");
+            }
+            _ if section.is_empty() => {}
+            _ => {
+                let block = blocks.get_mut(&name).unwrap();
+                match section {
+                    "*CAP" => block.2 += 1,
+                    "*RES" => block.3 += 1,
+                    _ => panic!("{line}"),
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// The ports of the written subcircuit, in the order of its `.subckt` card.
+fn ports(spice: &str) -> Vec<String> {
+    spice
+        .lines()
+        .find(|line| line.starts_with(".subckt "))
+        .expect("a .subckt card")
+        .split_whitespace()
+        .skip(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A deck of `subckt`, the written subcircuit, with a voltage source from
+/// each port to ground at its element of `volts`, whose currents through the
+/// sources are written to `raw` by an AC analysis at `frequency`.
+fn deck(subckt: &str, ports: &[String], volts: &[f64], frequency: f64, raw: &Path) -> String {
+    let mut deck = String::from("* pex::pipeline acceptance test\n");
+    deck.push_str(subckt);
+    for (p, (port, volt)) in ports.iter().zip(volts).enumerate() {
+        deck.push_str(&format!("Vp{p} {port} 0 DC 0 AC {volt} 0\n"));
+    }
+    deck.push_str(&format!("XDUT {} dut\n", ports.join(" ")));
+    deck.push_str(&format!(
+        ".ac dec 1 {frequency} {frequency}\n.control\nrun\nset filetype=ascii\nwrite {}",
+        raw.display()
+    ));
+    for p in 0..ports.len() {
+        deck.push_str(&format!(" i(vp{p})"));
+    }
+    deck.push_str("\n.endc\n.end\n");
+    deck
+}
+
+/// The currents entering the ports of `subckt` in ngspice, as `[real,
+/// imaginary]`, at one `frequency`.
+fn ngspice_currents(
+    subckt: &str,
+    ports: &[String],
+    volts: &[f64],
+    frequency: f64,
+) -> Vec<[f64; 2]> {
+    let text = ngspice_raw(|raw| deck(subckt, ports, volts, frequency, raw));
+    assert!(text.contains("Flags: complex\n"), "{text}");
+    let points = parse_raw(&text).points;
+    assert_eq!(points.len(), 1, "{text}");
+    // ngspice reports the current through a source from its positive to
+    // its negative node, so the current entering the port is its negative.
+    points[0][1..].iter().map(|[re, im]| [-re, -im]).collect()
+}
+
+// The tests.
+
+#[test]
+fn a_two_net_two_layer_model_with_a_cut_is_extracted() {
+    let extracted = model();
+    let summary = &extracted.summary;
+    assert_eq!(Layout::from_json(JSON).unwrap(), two_nets());
+    assert_eq!(Stackup::from_json(STACKUP_JSON).unwrap(), stackup(0.0));
+    assert_eq!(
+        (summary.net_count, summary.port_count, summary.panels),
+        (2, 4, 204)
+    );
+    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    assert_eq!(
+        summary.reduction.nodes_after,
+        summary.reduction.nodes_before
+    );
+    assert_eq!(
+        summary
+            .nets
+            .iter()
+            .map(|net| net.name.as_str())
+            .collect::<Vec<_>>(),
+        ["in", "out"]
+    );
+    let (r#in, out) = (net(summary, "in"), net(summary, "out"));
+    assert_eq!(r#in.pins, ["in", "U1:A"]);
+    assert_eq!(out.pins, ["U1:Z", "out"]);
+    // The run of `in` crosses the cut: its 2 ohm are in its resistance,
+    // with 8 µm of M1 and 10 µm of M2, 2 µm wide, on either side.
+    let r = r#in.resistance_ohm[0].ohm;
+    assert_eq!(
+        (
+            r#in.resistance_ohm[0].a.as_str(),
+            r#in.resistance_ohm[0].b.as_str()
+        ),
+        ("in", "U1:A")
+    );
+    assert!((2.2..2.8).contains(&r), "{r} ohm");
+    assert!((0.1..0.3).contains(&out.resistance_ohm[0].ohm));
+    // The nets couple: `out` lies above the run of `in` on M2.
+    assert_eq!(r#in.coupling_capacitance_f.len(), 1);
+    assert!(r#in.coupling_capacitance_f["out"] > 0.0);
+    // The coupling is in the map of each net, at its full value.
+    assert_eq!(
+        out.coupling_capacitance_f["in"],
+        r#in.coupling_capacitance_f["out"]
+    );
+    assert!(r#in.ground_capacitance_f > 0.0 && out.ground_capacitance_f > 0.0);
+    // The network is the summary's: its nodes are on the nets, its pins kept.
+    let network = &extracted.network;
+    assert_eq!(network.nodes().len(), r#in.nodes + out.nodes);
+    let kept: Vec<&str> = network
+        .nodes()
+        .iter()
+        .filter(|node| node.keep)
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(kept, ["in", "U1:A", "U1:Z", "out"]);
+
+    // The SPEF file: one block per net, a connection per pin with its
+    // kind and direction, and each total the capacitances of its net.
+    let spef = extracted.spef().unwrap();
+    assert!(spef.contains("*D_NET in "), "{spef}");
+    for line in ["*P in I", "*I U1:A I", "*I U1:Z O", "*P out O"] {
+        assert!(spef.lines().any(|l| l == line), "no {line:?} in:\n{spef}");
+    }
+    let blocks = blocks(&spef);
+    assert_eq!(blocks.len(), 2);
+    for n in &summary.nets {
+        let (total_ff, conns, _, _) = blocks[&n.name];
+        assert_eq!(conns, n.pins.len(), "{}", n.name);
+        assert!(close(total_ff, total(n) * 1e15, 1e-12), "{}", n.name);
+    }
+    // Every element of the network is a record: the resistances and the
+    // capacitances to ground of one net, a coupling in the block of each.
+    let (ground, coupling, resistors) =
+        network
+            .elements()
+            .iter()
+            .fold((0, 0, 0), |(g, c, r), element| {
+                match (&element.b, element.kind) {
+                    (None, Kind::Capacitance(_)) => (g + 1, c, r),
+                    (Some(_), Kind::Capacitance(_)) => (g, c + 1, r),
+                    (_, Kind::Conductance(_)) => (g, c, r + 1),
+                }
+            });
+    let records: (usize, usize, usize) = blocks
+        .values()
+        .fold((0, 0, 0), |(a, b, c), (_, x, y, z)| (a + x, b + y, c + z));
+    assert_eq!(records, (4, ground + 2 * coupling, resistors));
+
+    // The SPICE subcircuit has the pins as its ports and a card per element.
+    let spice = extracted.spice("dut").unwrap();
+    assert_eq!(ports(&spice), ["in", "U1_A", "U1_Z", "out"]);
+    let cards = spice
+        .lines()
+        .filter(|line| line.starts_with('R') || line.starts_with('C'))
+        .count();
+    assert_eq!(cards, network.elements().len());
+
+    // The JSON summary names the design, the nets and their pins.
+    let json = extracted.json().unwrap();
+    assert!(
+        json.starts_with("{\n  \"schema\": \"pex-layout-extraction\",\n"),
+        "{json}"
+    );
+    assert!(
+        json.ends_with("}\n") && json.contains("\"port_count\": 4,"),
+        "{json}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        value["nets"][0]["coupling_capacitance_f"]["out"].as_f64(),
+        Some(r#in.coupling_capacitance_f["out"])
+    );
+    assert_eq!(value["nets"][1]["resistance_ohm"][0]["b"], "out");
+}
+
+#[test]
+fn the_network_holds_the_invariants_and_its_dc_behaviour_before_and_after_reduction() {
+    let full = model();
+    let mut reduced = options();
+    reduced.threshold_s = 1e-16;
+    let reduced = run(&two_nets(), &reduced);
+    assert!(reduced.summary.reduction.nodes_after < full.summary.reduction.nodes_before);
+    assert!(reduced.summary.reduction.nodes_after >= 4);
+    assert_eq!(
+        reduced.summary.reduction.nodes_before,
+        full.summary.reduction.nodes_before
+    );
+    for extracted in [&full, &reduced] {
+        check(&extracted.network);
+    }
+    // Every pin is a kept node in both, and the summary's node counts are
+    // the network's.
+    for extracted in [&full, &reduced] {
+        for n in &extracted.summary.nets {
+            let count = extracted
+                .network
+                .nodes()
+                .iter()
+                .filter(|node| {
+                    node.name.starts_with(&format!("{}:", n.name)) || n.pins.contains(&node.name)
+                })
+                .count();
+            assert_eq!(count, n.nodes, "{}", n.name);
+        }
+    }
+    // At direct current the pins of each net draw the same before and
+    // after, the other net floating as it only couples; and the summary's
+    // resistance is that of the network, the inverse of the conductance
+    // between the two pins of a floating net.
+    let names = ["in", "U1:A", "U1:Z", "out"];
+    let before = schur(&full.network, &pin_indices(&full.network, &names));
+    let after = schur(&reduced.network, &pin_indices(&reduced.network, &names));
+    let scale = largest(&before);
+    for r in 0..4 {
+        for c in 0..4 {
+            assert!(
+                close(after[r][c], before[r][c], 1e-9),
+                "({r}, {c}): {} against {}",
+                after[r][c],
+                before[r][c]
+            );
+        }
+    }
+    for (net, indexes) in [
+        (net(&full.summary, "in"), [0, 1]),
+        (net(&full.summary, "out"), [2, 3]),
+    ] {
+        let g = |m: &[Vec<f64>], r: usize, c: usize| m[indexes[r]][indexes[c]];
+        for m in [&before, &after] {
+            assert!(close(g(m, 0, 1), -g(m, 0, 0), 1e-9), "a floating pair");
+            let r = 1.0 / g(m, 0, 0);
+            assert!(
+                close(r, net.resistance_ohm[0].ohm, 1e-9),
+                "{r} against {}",
+                net.resistance_ohm[0].ohm
+            );
+        }
+    }
+    // No direct-current path joins the two nets or reaches ground: the
+    // rows of the pins of one net sum to nothing, and the entries between
+    // the nets are nothing.
+    for (r, row) in before.iter().enumerate() {
+        assert!(row.iter().sum::<f64>().abs() <= 1e-9 * scale, "{r}");
+    }
+    assert!([before[0][2], before[0][3], before[1][2], before[1][3]]
+        .iter()
+        .all(|v| v.abs() <= 1e-9 * scale));
+    // The capacitance matrix of each network sums, over its entries, to
+    // the capacitance to ground of the summary, before and after.
+    let c_before = capacitance(&full.network);
+    let c_after = capacitance(&reduced.network);
+    let sum = |m: &[Vec<f64>]| m.iter().flatten().sum::<f64>();
+    let ground = |e: &Extraction| {
+        e.summary
+            .nets
+            .iter()
+            .map(|n| n.ground_capacitance_f)
+            .sum::<f64>()
+    };
+    assert!(
+        close(sum(&c_before), ground(&full), 1e-12),
+        "{} against {}",
+        sum(&c_before),
+        ground(&full)
+    );
+    assert!(close(sum(&c_after), ground(&reduced), 1e-12));
+    assert!(close(sum(&c_after), sum(&c_before), 1e-9));
+}
+
+#[test]
+fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
+    let input = layout(
+        vec![
+            shape("M1", Some("in"), rect(0.0, 0.0, 10.0, 2.0)),
+            shape("M1", Some("stub"), rect(0.0, 4.0, 6.0, 6.0)),
+            shape("M2", Some("plane"), rect(-10.0, -10.0, 30.0, 20.0)),
+        ],
+        vec![],
+        vec![
+            port("in", Direction::Input, "M1", 0.5, 0.5),
+            port("out", Direction::Output, "M1", 8.5, 0.5),
+            port("tip", Direction::InOut, "M1", 4.5, 4.5),
+        ],
+    );
+    let extracted = run(&input, &options());
+    let summary = &extracted.summary;
+    assert_eq!((summary.net_count, summary.port_count), (1, 2));
+    assert_eq!(summary.nets[0].name, "in");
+    assert_eq!(
+        summary.warnings,
+        vec![
+            pex::pipeline::Warning {
+                code: Code::TooFewPins,
+                net: "plane".into(),
+                pins: 0
+            },
+            pex::pipeline::Warning {
+                code: Code::TooFewPins,
+                net: "stub".into(),
+                pins: 1
+            },
+        ]
+    );
+    assert!(summary.warnings[0]
+        .to_string()
+        .contains("net `plane` has 0 pins"));
+    assert!(summary.warnings[1]
+        .to_string()
+        .contains("net `stub` has 1 pin"));
+    let spef = extracted.spef().unwrap();
+    let file = blocks(&spef);
+    assert_eq!(file.keys().map(String::as_str).collect::<Vec<_>>(), ["in"]);
+    assert_eq!(ports(&extracted.spice("dut").unwrap()), ["in", "out"]);
+    let json = extracted.json().unwrap();
+    assert!(json.contains(r#""code": "too_few_pins""#), "{json}");
+    assert!(
+        json.contains(r#""net": "plane""#) && json.contains(r#""net": "stub""#),
+        "{json}"
+    );
+    // A layout of such nets alone gives files with no net and no port.
+    let alone = layout(
+        vec![shape("M1", Some("stub"), rect(0.0, 0.0, 6.0, 2.0))],
+        vec![],
+        vec![port("tip", Direction::InOut, "M1", 1.5, 0.5)],
+    );
+    let extracted = run(&alone, &options());
+    assert_eq!(extracted.network.nodes().len(), 0);
+    assert_eq!(
+        (extracted.summary.net_count, extracted.summary.port_count),
+        (0, 0)
+    );
+    assert_eq!(extracted.summary.warnings.len(), 1);
+    assert_eq!(blocks(&extracted.spef().unwrap()).len(), 0);
+    assert!(extracted
+        .spice("dut")
+        .unwrap()
+        .contains(".subckt dut\n.ends dut\n"));
+}
+
+#[test]
+fn a_mesh_over_the_dense_limit_is_a_named_error() {
+    let square = layout(
+        vec![shape("M1", Some("q"), rect(0.0, 0.0, 10.0, 10.0))],
+        vec![],
+        vec![
+            port("a", Direction::Input, "M1", 0.5, 0.5),
+            port("b", Direction::Output, "M1", 8.5, 8.5),
+        ],
+    );
+    let mut options = options();
+    options.surface = SurfaceConvention::ThinSheet;
+    options.panels.max_edge_um = 0.1;
+    assert_eq!(
+        pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
+        Error::TooManyPanels {
+            panels: 10_000,
+            limit: LIMIT
+        }
+    );
+    // Under the limit the same square is extracted.
+    options.panels.max_edge_um = 0.2;
+    let extracted = run(&square, &options);
+    assert_eq!(extracted.summary.panels, 2500);
+}
+
+#[test]
+fn the_etch_bias_reaches_the_sheets_and_the_panels() {
+    // A 10 by 2 µm wire beside a victim 2 µm above it, each with two
+    // ports, every layer etched by 0.02 µm, 20 units a side.
+    let drawn = |etch: i64| {
+        let grown = |x0: i64, y0: i64, x1: i64, y1: i64| {
+            vec![
+                Point::new(x0 - etch, y0 - etch),
+                Point::new(x1 + etch, y0 - etch),
+                Point::new(x1 + etch, y1 + etch),
+                Point::new(x0 - etch, y1 + etch),
+            ]
+        };
+        layout(
+            vec![
+                shape("M1", Some("w"), grown(0, 0, 10_000, 2000)),
+                shape("M1", Some("v"), grown(0, 4000, 10_000, 6000)),
+            ],
+            vec![],
+            vec![
+                port("l", Direction::Input, "M1", 0.5, 0.5),
+                port("r", Direction::Output, "M1", 8.5, 0.5),
+                port("vl", Direction::Input, "M1", 0.5, 4.5),
+                port("vr", Direction::Output, "M1", 8.5, 4.5),
+            ],
+        )
+    };
+    let extract = |layout: &Layout, bias: f64| {
+        pex::pipeline::extract(layout, &stackup(bias), &dielectric(), &options()).unwrap()
+    };
+    // The resistance of each net between its pins, and the capacitance of
+    // each to ground and between the two.
+    let figures = |extracted: &Extraction| {
+        let w = net(&extracted.summary, "w");
+        let v = net(&extracted.summary, "v");
+        (
+            [w.resistance_ohm[0].ohm, v.resistance_ohm[0].ohm],
+            [
+                w.ground_capacitance_f,
+                v.ground_capacitance_f,
+                w.coupling_capacitance_f["v"],
+            ],
+        )
+    };
+    // The etched wire extracts as the wire drawn at its final size on a
+    // layer of no bias: resistance and capacitance alike.
+    let (biased, reference) = (extract(&drawn(0), 0.02), extract(&drawn(20), 0.0));
+    let (r_biased, c_biased) = figures(&biased);
+    let (r_reference, c_reference) = figures(&reference);
+    for (a, b) in r_biased.iter().zip(&r_reference) {
+        assert!(close(*a, *b, 1e-9), "{a} against {b}");
+    }
+    for (a, b) in c_biased.iter().zip(&c_reference) {
+        assert!(close(*a, *b, 1e-12), "{a:e} against {b:e}");
+    }
+    // The bias ignored, the wire as drawn; reversed, the wire shrunk. The
+    // wire grows: it resists less, holds more to ground and, the gap to
+    // its neighbour closing, couples more.
+    let (ignored, shrunk) = (extract(&drawn(0), 0.0), extract(&drawn(0), -0.02));
+    let (r_ignored, c_ignored) = figures(&ignored);
+    let (r_shrunk, c_shrunk) = figures(&shrunk);
+    assert!(r_biased[0] < r_ignored[0] && r_ignored[0] < r_shrunk[0]);
+    assert!(c_biased[0] > c_ignored[0] && c_ignored[0] > c_shrunk[0]);
+    assert!(c_biased[2] > c_ignored[2] && c_ignored[2] > c_shrunk[2]);
+}
+
+#[test]
+fn a_pin_named_like_an_unknown_and_a_bad_threshold_are_refused() {
+    let mut netted = two_nets();
+    netted.pins[0].name = "in:M1:0".into();
+    assert_eq!(
+        pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).unwrap_err(),
+        Error::PinNamesACell {
+            pin: "in:M1:0".into()
+        }
+    );
+    // Another net's unknown, and a name that only looks like one.
+    netted.pins[0].name = "out:M2:7".into();
+    assert!(matches!(
+        pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).unwrap_err(),
+        Error::PinNamesACell { .. }
+    ));
+    netted.pins[0].name = "in:M1:x".into();
+    netted.pins[3].name = "in:M3:0".into();
+    assert!(pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).is_ok());
+    // A short, and a threshold that is not a number.
+    let mut nan = options();
+    nan.threshold_s = f64::NAN;
+    assert!(matches!(
+        pex::pipeline::extract(&two_nets(), &stackup(0.0), &dielectric(), &nan).unwrap_err(),
+        Error::Reduce(pex::reduce::Error::InvalidThreshold(threshold)) if threshold.is_nan()
+    ));
+    let shorted = layout(
+        vec![
+            shape("M1", Some("a"), rect(0.0, 0.0, 10.0, 2.0)),
+            shape("M1", Some("b"), rect(5.0, 0.0, 15.0, 2.0)),
+        ],
+        vec![],
+        vec![],
+    );
+    assert!(matches!(
+        pex::pipeline::extract(&shorted, &stackup(0.0), &dielectric(), &options()).unwrap_err(),
+        Error::Layout(pex::layout::Error::Short { .. })
+    ));
+}
+
+#[test]
+fn the_bytes_are_the_same_across_runs_and_input_orders() {
+    let first = model();
+    let (spef, spice, json) = (
+        first.spef().unwrap(),
+        first.spice("dut").unwrap(),
+        first.json().unwrap(),
+    );
+    for _ in 0..2 {
+        let again = model();
+        assert_eq!(again.spef().unwrap(), spef);
+        assert_eq!(again.spice("dut").unwrap(), spice);
+        assert_eq!(again.json().unwrap(), json);
+    }
+    let mut reversed = two_nets();
+    reversed.shapes.reverse();
+    reversed.pins.reverse();
+    reversed.cuts.reverse();
+    let other = run(&reversed, &options());
+    assert_eq!(other.spef().unwrap(), spef);
+    assert_eq!(other.spice("dut").unwrap(), spice);
+    assert_eq!(other.json().unwrap(), json);
+    assert!(!spef.contains('\r') && !spice.contains('\r'));
+    // A reduction is as stable.
+    let mut reduced = options();
+    reduced.threshold_s = 1e-16;
+    let a = run(&two_nets(), &reduced);
+    let b = run(&reversed, &reduced);
+    assert_eq!(a.spef().unwrap(), b.spef().unwrap());
+    assert_eq!(a.json().unwrap(), b.json().unwrap());
+    assert_eq!(
+        a.summary.reduction.eliminated.len(),
+        a.summary.reduction.nodes_before - a.summary.reduction.nodes_after
+    );
+}
+
+#[test]
+fn ngspice_runs_the_written_subcircuit() {
+    if !ngspice_on_path() {
+        eprintln!("skipped: ngspice is not on PATH");
+        return;
+    }
+    let mut reduced = options();
+    reduced.threshold_s = 1e-16;
+    for extracted in [model(), run(&two_nets(), &reduced)] {
+        let spice = extracted.spice("dut").unwrap();
+        let ports = ports(&spice);
+        let network = &extracted.network;
+        // The ports are SPICE node names; the matrix is by network node.
+        let nodes: Vec<String> = network
+            .nodes()
+            .iter()
+            .map(|node| node.name.clone())
+            .collect();
+        let spice_nodes = pex::spice::node_names(&nodes).unwrap();
+        let indexes: Vec<usize> = ports
+            .iter()
+            .map(|port| {
+                spice_nodes
+                    .iter()
+                    .position(|node| node == port)
+                    .expect("the port")
+            })
+            .collect();
+        let g = schur(network, &indexes);
+        let scale = largest(&g);
+        // Each port at one volt and the others at zero: at 1 Hz the real
+        // part of every port current is its column of the direct-current
+        // matrix within 1e-9 of the largest entry.
+        let mut worst = 0.0f64;
+        for (excited, column) in g.iter().enumerate() {
+            let volts: Vec<f64> = (0..ports.len()).map(|p| f64::from(p == excited)).collect();
+            let currents = ngspice_currents(&spice, &ports, &volts, 1.0);
+            for (p, [re, im]) in currents.iter().enumerate() {
+                worst = worst.max((re - column[p]).abs() / scale);
+                assert!(
+                    (re - column[p]).abs() <= 1e-9 * scale,
+                    "port {p}, port {excited} at 1 V: {re} against {}",
+                    column[p]
+                );
+                assert!(
+                    im.abs() <= 1e-9 * scale,
+                    "port {p}: {im} A of a low frequency"
+                );
+            }
+        }
+        eprintln!(
+            "{} nodes: the port currents at 1 Hz are the direct-current matrix within {worst:e}",
+            network.nodes().len()
+        );
+        // Every port at one volt: every node of the network is at one volt
+        // too, so the current is that of the capacitance to ground alone,
+        // the sum of the capacitance matrix, at any frequency.
+        let frequency = 1e6;
+        let volts = vec![1.0; ports.len()];
+        let currents = ngspice_currents(&spice, &ports, &volts, frequency);
+        let total: f64 = currents
+            .iter()
+            .map(|[_, im]| im / (std::f64::consts::TAU * frequency))
+            .sum();
+        let expected: f64 = capacitance(network).iter().flatten().sum();
+        assert!(
+            close(total, expected, 1e-9),
+            "{total:e} F against {expected:e} F"
+        );
+        let summary: f64 = extracted
+            .summary
+            .nets
+            .iter()
+            .map(|n| n.ground_capacitance_f)
+            .sum();
+        assert!(close(total, summary, 1e-9));
+        eprintln!(
+            "{} nodes: with every port at 1 V the current is {total:e} F to ground, the \
+             network's {expected:e} F",
+            network.nodes().len()
+        );
+        assert!(currents.iter().all(|[re, _]| re.abs() <= 1e-9 * scale));
+    }
+}
+
+/// The Verilog of the OpenSTA design: the port `in` through the buffer
+/// `U1` to the port `out`, the nets `in` and `out` of the SPEF file.
+const VERILOG: &str =
+    "module top (in, out);\n  input in;\n  output out;\n  BUF U1 (.A(in), .Z(out));\nendmodule\n";
+
+/// The Tcl script of the OpenSTA design: link the design, read the SPEF
+/// file, and report each net.
+const TCL: &str = "read_lef tech.lef\n\
+read_liberty buf.lib\n\
+read_verilog top.v\n\
+link_design top\n\
+read_spef top.spef\n\
+report_net -digits 6 in\n\
+report_net -digits 6 out\n";
+
+/// Checks the output of an OpenSTA run: no warning or error, a version on
+/// the first line, and the wire capacitance of every net within `1e-6`
+/// relative of the total of its block.
+fn check_capture(capture: &str, summary: &Summary) {
+    let mut lines = capture.lines();
+    let version = lines.next().expect("a version on the first line");
+    assert!(!version.is_empty() && !version.contains(' '), "no version");
+    assert_eq!(
+        capture
+            .lines()
+            .filter(|line| line.contains("Wire capacitance"))
+            .count(),
+        summary.nets.len(),
+        "{capture}"
+    );
+    for line in lines {
+        assert!(
+            !(line.contains("[WARNING") || line.contains("[ERROR")),
+            "OpenSTA reported:\n{capture}"
+        );
+    }
+    let lines: Vec<&str> = capture.lines().collect();
+    for n in &summary.nets {
+        let start = lines
+            .iter()
+            .position(|line| *line == format!("Net {}", n.name))
+            .unwrap_or_else(|| panic!("no report for net {} in:\n{capture}", n.name));
+        let wire = lines[start + 1..]
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("Wire capacitance: "))
+            .unwrap_or_else(|| panic!("no wire capacitance for {} in:\n{capture}", n.name));
+        let actual: f64 = wire.parse().unwrap();
+        let expected = total(n) * 1e15;
+        assert!(
+            (actual - expected).abs() <= 1e-6 * expected,
+            "net {}: OpenSTA reads {actual} for {expected}",
+            n.name
+        );
+    }
+}
+
+#[test]
+fn the_committed_opensta_capture_is_clean() {
+    let extracted = model();
+    check_capture(
+        include_str!("fixtures/opensta-pipeline-spef.txt"),
+        &extracted.summary,
+    );
+}
+
+#[test]
+fn opensta_annotates_every_net_of_the_spef_file() {
+    let Some(version) = openroad_version() else {
+        eprintln!("skipped: openroad is not on PATH");
+        return;
+    };
+    let extracted = model();
+    let spef = extracted.spef().unwrap();
+    let output = openroad_output(
+        &[
+            ("tech.lef", LEF),
+            ("buf.lib", &liberty()),
+            ("top.v", VERILOG),
+            ("top.spef", &spef),
+        ],
+        TCL,
+    );
+    let capture = format!("{version}\n{output}");
+    check_capture(&capture, &extracted.summary);
+    if let Some(path) = std::env::var_os("PEX_PIPELINE_SPEF_CAPTURE") {
+        fs::write(path, &capture).unwrap();
+    }
+    let committed = include_str!("fixtures/opensta-pipeline-spef.txt");
+    let committed_version = committed.lines().next().unwrap();
+    if version == committed_version {
+        assert_eq!(capture, committed);
+    } else {
+        eprintln!("openroad {version} is not the committed {committed_version}: the live capture is not compared");
+    }
+}
+
+// The command.
+
+/// A private directory under the system temporary directory, holding the
+/// model and the stackup in their JSON forms, removed when dropped.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("pex-cli-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("layout.json"), JSON).unwrap();
+        fs::write(dir.join("stackup.json"), STACKUP_JSON).unwrap();
+        fs::write(dir.join("stackup.toml"), stackup_toml()).unwrap();
+        fs::write(dir.join("stratified.json"), stratified_stackup()).unwrap();
+        fs::write(dir.join("stackup.txt"), STACKUP_JSON).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.path(name).exists()
+    }
+
+    /// Runs the command with `args` in the directory and returns its
+    /// status and its standard error.
+    fn pex(&self, args: &[&str]) -> (bool, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn stackup_toml() -> String {
+    r#"dielectrics = []
+[[conductors]]
+name = "M1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 0.5
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+[[conductors]]
+name = "M2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 1.3
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+"#
+    .to_string()
+        + "[[vias]]\nlower = \"M1\"\nupper = \"M2\"\nresistance_per_cut_ohm = 2.0\ncut_width_um = 1.0\n"
+}
+
+#[test]
+fn the_command_writes_spef_spice_and_json_from_one_command() {
+    let dir = Directory::new("outputs");
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "out.spef",
+        "--spice",
+        "out.spice",
+        "--json",
+        "out.json",
+        "--epsilon-r",
+        "3.9",
+        "--ground-plane",
+        "0",
+        "--max-edge",
+        "1",
+        "--max-cell",
+        "1000",
+        "--subckt",
+        "dut",
+    ]);
+    assert!(ok, "{stderr}");
+    let extracted = model();
+    assert_eq!(
+        fs::read_to_string(dir.path("out.spef")).unwrap(),
+        extracted.spef().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("out.spice")).unwrap(),
+        extracted.spice("dut").unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("out.json")).unwrap(),
+        extracted.json().unwrap()
+    );
+    // The stackup in TOML, the slabs of a stackup as the dielectric, and
+    // a reduction are all options of the same command.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.toml",
+        "--json",
+        "toml.json",
+        "--epsilon-r",
+        "3.9",
+        "--ground-plane",
+        "0",
+        "--max-edge",
+        "1",
+        "--max-cell",
+        "1000",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path("toml.json")).unwrap(),
+        extracted.json().unwrap()
+    );
+    // The slabs of a stackup as the dielectric, in thin sheets so that the
+    // stratified solve is quick, with a reduction and another design name.
+    let stratified = |more: &[&str], spef: &str| {
+        let mut args = vec![
+            "--layout",
+            "layout.json",
+            "--stackup",
+            "stratified.json",
+            "--spef",
+            spef,
+            "--stratified",
+            "--thin",
+            "--max-edge",
+            "2.5",
+            "--max-cell",
+            "1000",
+        ];
+        args.extend(more);
+        dir.pex(&args)
+    };
+    let (ok, stderr) = stratified(&["--threshold", "1e-16", "--design", "chip"], "slabs.spef");
+    assert!(ok, "{stderr}");
+    let slabs = fs::read_to_string(dir.path("slabs.spef")).unwrap();
+    assert!(slabs.contains("*DESIGN \"chip\""), "{slabs}");
+    assert_ne!(slabs, extracted.spef().unwrap());
+    // An open backside of another permittivity under another half space.
+    let (ok, stderr) = stratified(
+        &[
+            "--backside",
+            "open",
+            "--open-epsilon-r",
+            "2.0",
+            "--top-epsilon-r",
+            "2.0",
+        ],
+        "open.spef",
+    );
+    assert!(ok, "{stderr}");
+    assert_ne!(fs::read_to_string(dir.path("open.spef")).unwrap(), slabs);
+    let (ok, stderr) = stratified(&["--backside", "side"], "side.spef");
+    assert!(
+        !ok && stderr.contains("--backside is open or ground"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("side.spef"));
+    // A wrong command line is refused before anything is read.
+    let (_, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "x",
+        "--epsilon-r",
+        "3.9",
+        "--stratified",
+    ]);
+    assert!(
+        stderr.contains("two dielectrics") && stderr.contains("USAGE"),
+        "{stderr}"
+    );
+    let (ok, stderr) = dir.pex(&["--layout", "layout.json", "--spef", "x"]);
+    assert!(!ok && stderr.contains("--stackup is needed"), "{stderr}");
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.txt",
+        "--spef",
+        "x",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(
+        !ok && stderr.contains("neither a .json nor a .toml"),
+        "{stderr}"
+    );
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "x",
+        "--epsilon-r",
+        "3.9",
+        "--max-edge",
+        "wide",
+    ]);
+    assert!(!ok && stderr.contains("needs a number"), "{stderr}");
+    let (ok, _) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(!ok);
+    assert!(!dir.exists("x"));
+}
+
+fn stratified_stackup() -> String {
+    r#"{ "dielectrics": [
+        { "z_bottom_um": 0.0, "thickness_um": 3.0, "epsilon_r": 3.9 },
+        { "z_bottom_um": 3.0, "thickness_um": 2.0, "epsilon_r": 7.0 }
+      ],
+      "conductors": [
+        { "name": "M1", "gds_layer": 68, "gds_datatype": 20, "z_bottom_um": 0.5,
+          "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1, "etch_bias_um": 0.0 },
+        { "name": "M2", "gds_layer": 69, "gds_datatype": 20, "z_bottom_um": 1.3,
+          "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.05, "etch_bias_um": 0.0 }
+      ],
+      "vias": [ { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 2.0, "cut_width_um": 1.0 } ]
+    }"#
+    .to_string()
+}
+
+#[test]
+fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
+    let dir = Directory::new("dense");
+    fs::write(
+        dir.path("square.json"),
+        r#"{ "dbu_um": 0.001,
+            "shapes": [ { "layer": "M1", "net": "q", "outline": [[0, 0], [10000, 0], [10000, 10000], [0, 10000]] } ],
+            "cuts": [],
+            "pins": [
+              { "name": "a", "kind": "port", "direction": "input", "layer": "M1", "min": [500, 500], "max": [1500, 1500] },
+              { "name": "b", "kind": "port", "direction": "output", "layer": "M1", "min": [8500, 8500], "max": [9500, 9500] }
+            ] }"#,
+    )
+    .unwrap();
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "square.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "out.spef",
+        "--spice",
+        "out.spice",
+        "--json",
+        "out.json",
+        "--epsilon-r",
+        "3.9",
+        "--thin",
+        "--max-edge",
+        "0.1",
+    ]);
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("above the limit of 8192"), "{stderr}");
+    assert!(!dir.exists("out.spef") && !dir.exists("out.spice") && !dir.exists("out.json"));
+    // A refused layout leaves nothing behind either.
+    fs::write(dir.path("short.json"), r#"{ "dbu_um": 0.001,
+            "shapes": [ { "layer": "M1", "net": "a", "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
+                        { "layer": "M1", "net": "b", "outline": [[5000, 0], [15000, 0], [15000, 2000], [5000, 2000]] } ],
+            "cuts": [], "pins": [] }"#).unwrap();
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "short.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "out.spef",
+        "--json",
+        "out.json",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(!ok && stderr.contains("a short"), "{stderr}");
+    assert!(!dir.exists("out.spef") && !dir.exists("out.json"));
+    // A file that cannot be written takes the files before it with it.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "out.spef",
+        "--spice",
+        "no-dir/out.spice",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(!ok && stderr.contains("cannot write"), "{stderr}");
+    assert!(!dir.exists("out.spef"));
+}

@@ -1,0 +1,420 @@
+//! The `pex` command: a [layout model](pex::layout) and a
+//! [stackup](pex::stackup) to a SPEF file, a SPICE subcircuit and a JSON
+//! summary, through [`pex::pipeline`].
+//!
+//! ```text
+//! pex --layout <layout.json> --stackup <stackup.json|toml>
+//!     [--spef <file>] [--spice <file>] [--json <file>]
+//!     (--epsilon-r <f> [--ground-plane <z um>]
+//!      | --stratified [--top-epsilon-r <f>] [--backside open|ground]
+//!                     [--open-epsilon-r <f>])
+//!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
+//!     [--max-cell <units>] [--threshold <s>]
+//!     [--design <name>] [--subckt <name>]
+//! ```
+//!
+//! The layout is the [JSON form](pex::layout::Layout::from_json) of the
+//! model and the stackup is a JSON or TOML stackup document, by its
+//! extension. At least one output is named. The dielectric is one
+//! homogeneous permittivity, with the dielectric open or bounded below by
+//! a ground plane at `z` micrometres, or the slabs of the stackup, under a
+//! half space of `--top-epsilon-r` (1.0, air) and over an open backside of
+//! `--open-epsilon-r` (1.0) or a grounded one.
+//!
+//! The surfaces of a shape are thick by default, a top face, a bottom face
+//! and walls, or thin, one sheet at its mid-height. The panels are cut to
+//! no more than `--max-edge` micrometres, graded towards the edges
+//! `--edge-grading` times, and the sheets to cells no wider than
+//! `--max-cell` coordinate units; both are left unrefined by default. The
+//! network is reduced at a time constant below `--threshold` seconds, not
+//! at all by default. The SPEF file is the design `--design` (`top`) and
+//! the subcircuit is `--subckt` (`extracted_rc`).
+//!
+//! Every file is written once the extraction is over, so a layout that
+//! fails, above the dense panel limit or on any other fault, leaves no
+//! output behind. The exit status is 0, 1 for a layout that is refused or
+//! a file that cannot be written, and 2 for a wrong command line.
+
+use std::env;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use pex::capacitance::{
+    Backside, Boundary, Medium, SolveError, StratifiedMedium, SurfaceConvention,
+};
+use pex::layout::Layout;
+use pex::pipeline::{self, Dielectric, Options};
+use pex::spef;
+use pex::spice;
+use pex::stackup::{Stackup, StackupError};
+
+const USAGE: &str = "\
+pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON summary
+
+USAGE:
+    pex --layout <layout.json> --stackup <stackup.json|toml>
+        [--spef <file>] [--spice <file>] [--json <file>]
+        (--epsilon-r <f> [--ground-plane <z um>] |
+         --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
+        [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
+        [--max-cell <units>] [--threshold <s>]
+        [--design <name>] [--subckt <name>]
+
+OPTIONS:
+    --layout <file>        The layout model in its JSON form
+    --stackup <file>       A stackup document, JSON or TOML by its extension
+    --spef <file>          Write the IEEE 1481 SPEF file
+    --spice <file>         Write the SPICE subcircuit of the reduced network
+    --json <file>          Write the JSON summary
+    --epsilon-r <f>        A homogeneous dielectric of relative permittivity f
+    --ground-plane <z>     ... over a ground plane at z micrometres; open without it
+    --stratified           The dielectric slabs of the stackup instead
+    --top-epsilon-r <f>    ... under a half space of permittivity f (default 1.0)
+    --backside <kind>      ... over an open or a ground backside (default ground)
+    --open-epsilon-r <f>   ... the permittivity of an open backside (default 1.0)
+    --thick                Finite-thickness surfaces, a top face, a bottom face and walls
+    --thin                 One sheet per shape at its mid-height
+    --max-edge <um>        Largest panel extent in micrometres (unrefined by default)
+    --edge-grading <n>     Halvings of the cells next to a conductor edge (default 0)
+    --max-cell <units>     Largest sheet cell in coordinate units (unrefined by default)
+    --threshold <s>        Reduce at a time constant below s seconds (none by default)
+    --design <name>        The design name of the SPEF file (default top)
+    --subckt <name>        The subcircuit name (default extracted_rc)
+    -h, --help             Print this help
+
+EXIT STATUS:
+    0  the files are written
+    1  the layout is refused, the solve fails or a file cannot be written
+    2  the command line is wrong";
+
+fn main() -> ExitCode {
+    match run(env::args_os().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(fault) => {
+            eprintln!("pex: {fault}");
+            if fault.usage() {
+                eprintln!("\n{USAGE}");
+            }
+            ExitCode::from(if fault.usage() { 2 } else { 1 })
+        }
+    }
+}
+
+/// The parsed command line: every option as given, `None` when absent.
+#[derive(Default)]
+struct Args {
+    layout: Option<PathBuf>,
+    stackup: Option<PathBuf>,
+    spef: Option<PathBuf>,
+    spice: Option<PathBuf>,
+    json: Option<PathBuf>,
+    design: Option<String>,
+    subckt: Option<String>,
+    epsilon_r: Option<f64>,
+    ground_plane: Option<f64>,
+    stratified: bool,
+    top_epsilon_r: Option<f64>,
+    backside: Option<String>,
+    open_epsilon_r: Option<f64>,
+    surface: Option<SurfaceConvention>,
+    max_edge: Option<f64>,
+    edge_grading: Option<u32>,
+    max_cell: Option<f64>,
+    threshold: Option<f64>,
+}
+
+/// The command line read one option at a time: `next` is the value of
+/// `flag`, and a number or a path is refused as `Usage`.
+struct Reader {
+    args: Vec<OsString>,
+    position: usize,
+}
+
+impl Reader {
+    fn new(args: Vec<OsString>) -> Self {
+        Self { args, position: 0 }
+    }
+
+    fn next(&mut self) -> Option<OsString> {
+        let arg = self.args.get(self.position).cloned();
+        if arg.is_some() {
+            self.position += 1;
+        }
+        arg
+    }
+
+    fn value(&mut self, flag: &str) -> Result<String, Fault> {
+        let value = self
+            .next()
+            .ok_or_else(|| Fault::Usage(format!("{flag} needs a value")))?;
+        value
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Fault::Usage(format!("{flag} needs a value in UTF-8")))
+    }
+
+    fn number(&mut self, flag: &str) -> Result<f64, Fault> {
+        let text = self.value(flag)?;
+        text.parse()
+            .map_err(|_| Fault::Usage(format!("{flag} needs a number, got {text:?}")))
+    }
+
+    fn path(&mut self, flag: &str) -> Result<PathBuf, Fault> {
+        self.next()
+            .map(PathBuf::from)
+            .ok_or_else(|| Fault::Usage(format!("{flag} needs a file")))
+    }
+}
+
+fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
+    let mut parsed = Args::default();
+    let mut reader = Reader::new(args);
+    while let Some(arg) = reader.next() {
+        let flag = arg
+            .to_str()
+            .ok_or_else(|| Fault::Usage("an option is not UTF-8".to_owned()))?
+            .to_owned();
+        match flag.as_str() {
+            "--layout" => parsed.layout = Some(reader.path(&flag)?),
+            "--stackup" => parsed.stackup = Some(reader.path(&flag)?),
+            "--spef" => parsed.spef = Some(reader.path(&flag)?),
+            "--spice" => parsed.spice = Some(reader.path(&flag)?),
+            "--json" => parsed.json = Some(reader.path(&flag)?),
+            "--design" => parsed.design = Some(reader.value(&flag)?),
+            "--subckt" => parsed.subckt = Some(reader.value(&flag)?),
+            "--epsilon-r" => parsed.epsilon_r = Some(reader.number(&flag)?),
+            "--ground-plane" => parsed.ground_plane = Some(reader.number(&flag)?),
+            "--stratified" => parsed.stratified = true,
+            "--top-epsilon-r" => parsed.top_epsilon_r = Some(reader.number(&flag)?),
+            "--backside" => parsed.backside = Some(reader.value(&flag)?),
+            "--open-epsilon-r" => parsed.open_epsilon_r = Some(reader.number(&flag)?),
+            "--thick" => parsed.surface = Some(SurfaceConvention::FiniteThickness),
+            "--thin" => parsed.surface = Some(SurfaceConvention::ThinSheet),
+            "--max-edge" => parsed.max_edge = Some(reader.number(&flag)?),
+            "--edge-grading" => {
+                let text = reader.value(&flag)?;
+                parsed.edge_grading =
+                    Some(text.parse().map_err(|_| {
+                        Fault::Usage(format!("{flag} needs a count, got {text:?}"))
+                    })?);
+            }
+            "--max-cell" => parsed.max_cell = Some(reader.number(&flag)?),
+            "--threshold" => parsed.threshold = Some(reader.number(&flag)?),
+            _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Why the command did not write its files.
+enum Fault {
+    /// The command line is wrong.
+    Usage(String),
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Stackup(StackupError),
+    Layout(serde_json::Error),
+    Medium(SolveError),
+    Extract(pipeline::Error),
+    Spef(spef::Error),
+    Spice(spice::Error),
+    Json(serde_json::Error),
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl Fault {
+    fn usage(&self) -> bool {
+        matches!(self, Self::Usage(_))
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(message) => write!(f, "{message}"),
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::Stackup(error) => write!(f, "{error}"),
+            Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
+            Self::Medium(error) => write!(f, "the dielectric slabs are not a medium: {error}"),
+            Self::Extract(error) => write!(f, "{error}"),
+            Self::Spef(error) => write!(f, "the SPEF file cannot be written: {error}"),
+            Self::Spice(error) => write!(f, "the SPICE subcircuit cannot be written: {error}"),
+            Self::Json(error) => write!(f, "the JSON summary cannot be written: {error}"),
+            Self::Write { path, source } => {
+                write!(f, "cannot write {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<String, Fault> {
+    fs::read_to_string(path).map_err(|source| Fault::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// The stackup document at `path`: JSON or TOML by its extension.
+fn stackup(path: &Path) -> Result<Stackup, Fault> {
+    let text = read(path)?;
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => Stackup::from_json(&text),
+        Some("toml") => Stackup::from_toml(&text),
+        _ => {
+            return Err(Fault::Usage(format!(
+                "the stackup {} is neither a .json nor a .toml file",
+                path.display()
+            )));
+        }
+    }
+    .map_err(Fault::Stackup)
+}
+
+/// The dielectric of the solve from the command line, resolved against
+/// the stackup when it is stratified.
+fn dielectric(args: &Args, stackup: &Stackup) -> Result<Dielectric, Fault> {
+    match (args.stratified, args.epsilon_r) {
+        (true, Some(_)) => Err(Fault::Usage(
+            "--epsilon-r and --stratified give two dielectrics: one of them".to_owned(),
+        )),
+        (false, None) => Err(Fault::Usage(
+            "the dielectric is needed: --epsilon-r <f> or --stratified".to_owned(),
+        )),
+        (false, Some(epsilon_r)) => {
+            let stray = [
+                ("--top-epsilon-r", args.top_epsilon_r.is_some()),
+                ("--backside", args.backside.is_some()),
+                ("--open-epsilon-r", args.open_epsilon_r.is_some()),
+            ]
+            .into_iter()
+            .find(|(_, given)| *given)
+            .map(|(flag, _)| flag);
+            if let Some(flag) = stray {
+                return Err(Fault::Usage(format!(
+                    "{flag} goes with --stratified, not with --epsilon-r"
+                )));
+            }
+            let boundary = match args.ground_plane {
+                Some(z_um) => Boundary::GroundPlane { z_um },
+                None => Boundary::Open,
+            };
+            Ok(Dielectric::Homogeneous(Medium {
+                epsilon_r,
+                boundary,
+            }))
+        }
+        (true, None) => {
+            if args.ground_plane.is_some() {
+                return Err(Fault::Usage(
+                    "--ground-plane goes with --epsilon-r; with --stratified the backside is \
+                     --backside"
+                        .to_owned(),
+                ));
+            }
+            let backside = match args.backside.as_deref() {
+                None | Some("ground") => Backside::Ground,
+                Some("open") => Backside::Open {
+                    epsilon_r: args.open_epsilon_r.unwrap_or(1.0),
+                },
+                Some(other) => {
+                    return Err(Fault::Usage(format!(
+                        "--backside is open or ground, not {other:?}"
+                    )));
+                }
+            };
+            let medium =
+                StratifiedMedium::new(stackup, args.top_epsilon_r.unwrap_or(1.0), backside)
+                    .map_err(Fault::Medium)?;
+            Ok(Dielectric::Stratified(medium))
+        }
+    }
+}
+
+/// The options of the extraction from the command line over the defaults.
+fn options(args: &Args) -> Options {
+    let mut options = Options::default();
+    if let Some(design) = &args.design {
+        options.design = design.clone();
+    }
+    if let Some(surface) = args.surface {
+        options.surface = surface;
+    }
+    if let Some(max_edge_um) = args.max_edge {
+        options.panels.max_edge_um = max_edge_um;
+    }
+    if let Some(edge_grading) = args.edge_grading {
+        options.panels.edge_grading = edge_grading;
+    }
+    if let Some(max_cell) = args.max_cell {
+        options.sheets.max_cell = max_cell;
+    }
+    if let Some(threshold_s) = args.threshold {
+        options.threshold_s = threshold_s;
+    }
+    options
+}
+
+fn run(args: Vec<OsString>) -> Result<(), Fault> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let args = parse(args)?;
+    let missing = |flag: &str| Fault::Usage(format!("{flag} is needed"));
+    let layout_path = args.layout.clone().ok_or_else(|| missing("--layout"))?;
+    let stackup_path = args.stackup.clone().ok_or_else(|| missing("--stackup"))?;
+    if args.spef.is_none() && args.spice.is_none() && args.json.is_none() {
+        return Err(Fault::Usage(
+            "an output is needed: --spef, --spice or --json".to_owned(),
+        ));
+    }
+    let layout = Layout::from_json(&read(&layout_path)?).map_err(Fault::Layout)?;
+    let stackup = stackup(&stackup_path)?;
+    let dielectric = dielectric(&args, &stackup)?;
+    let extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
+        .map_err(Fault::Extract)?;
+
+    let mut files = Vec::new();
+    if let Some(path) = &args.spef {
+        let text = extraction.spef().map_err(Fault::Spef)?;
+        files.push((path.clone(), text));
+    }
+    if let Some(path) = &args.spice {
+        let text = extraction
+            .spice(args.subckt.as_deref().unwrap_or("extracted_rc"))
+            .map_err(Fault::Spice)?;
+        files.push((path.clone(), text));
+    }
+    if let Some(path) = &args.json {
+        let text = extraction.json().map_err(Fault::Json)?;
+        files.push((path.clone(), text));
+    }
+    write(&files)
+}
+
+/// Writes the `files`, and removes those it wrote when one of them cannot
+/// be, so that no partial output is left behind.
+fn write(files: &[(PathBuf, String)]) -> Result<(), Fault> {
+    let mut written = Vec::new();
+    for (path, text) in files {
+        if let Err(source) = fs::write(path, text) {
+            for path in &written {
+                let _ = fs::remove_file(path);
+            }
+            return Err(Fault::Write {
+                path: path.to_owned(),
+                source,
+            });
+        }
+        written.push(path.clone());
+    }
+    Ok(())
+}
