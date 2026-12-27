@@ -355,6 +355,10 @@ mod gds {
         record(kind, INT4, &body)
     }
 
+    pub fn bits(kind: u8, value: u16) -> Vec<u8> {
+        record(kind, BIT_ARRAY, &value.to_be_bytes())
+    }
+
     /// The points of an XY record, or of several in a row for `records`.
     pub fn xy(points: &[(i32, i32)], records: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -2041,7 +2045,7 @@ fn what_is_left_out_is_listed() {
     // The first boundary opens with ELFLAGS and PLEX records and
     // closes with a property, which name no geometry.
     let mut flagged = open(BOUNDARY);
-    flagged.extend(int2(ELFLAGS, &[0]));
+    flagged.extend(bits(ELFLAGS, 0));
     flagged.extend(int4(PLEX, &[0]));
     flagged.extend(int2(LAYER, &[68]));
     flagged.extend(int2(DATATYPE, &[20]));
@@ -2953,4 +2957,152 @@ fn only_the_tree_of_the_cell_read_is_validated() {
         ..LayerMap::default()
     };
     assert_eq!(outlines(&stream, &map), [corners(0, 0, 10, 10)]);
+}
+
+/// `stream` with the one record `from` replaced by `to`.
+fn replaced(mut stream: Vec<u8>, from: &[u8], to: Vec<u8>) -> Vec<u8> {
+    let at = stream
+        .windows(from.len())
+        .position(|bytes| bytes == from)
+        .unwrap();
+    stream.splice(at..at + from.len(), to);
+    stream
+}
+
+#[test]
+fn a_text_and_a_map_port_of_one_name_name_the_same_metal() {
+    use gds::*;
+    let stream = one(&[
+        boundary(68, 20, &square(0, 0, 10000, 1000)),
+        boundary(68, 20, &square(0, 5000, 10000, 6000)),
+        text(68, 5, "A", (500, 500)),
+        text(68, 5, "B", (500, 5500)),
+    ]);
+    // A port `A` of the map on the patch from `(9000, y)`.
+    let port_at = |y: i64| LayerMap {
+        pins: vec![port("A", "M1", 9000, y)],
+        ..labels_only()
+    };
+    let stackup = stackup();
+    let library = Library::from_bytes(&stream).unwrap();
+    let read = library.read(&stackup, &port_at(0)).unwrap();
+    assert_eq!(read.layout.pins.len(), 2);
+    let error = library.read(&stackup, &port_at(5000)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "element 2 of cell `TOP`, the text `A`, names other metal than the pin `A` of the \
+         map lands on"
+    );
+}
+
+#[test]
+fn a_one_unit_text_patch_lands_on_one_region_alone() {
+    use gds::*;
+    let stream = one(&[
+        boundary(
+            68,
+            20,
+            &[(-10, -5), (10, 5), (10, 0), (-10, -10), (-10, -5)],
+        ),
+        boundary(68, 20, &[(-11, -5), (9, 5), (9, 10), (-11, 0), (-11, -5)]),
+        text(68, 5, "A", (0, 0)),
+    ]);
+    let stream = replaced(
+        stream,
+        &reals(UNITS, &[0.001, 1e-9]),
+        reals(UNITS, &[0.1, 1e-7]),
+    );
+    let stackup = stackup();
+    let map = LayerMap {
+        pin_patch_um: Some(0.1),
+        ..labels_only()
+    };
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap();
+    let nets = read.layout.resolve(&stackup).unwrap();
+    let a = nets.net("A").unwrap();
+    assert_eq!(a.pins().count(), 1);
+}
+
+#[test]
+fn a_short_leg_of_half_the_width_strokes_to_a_rectangle() {
+    use gds::*;
+    for points in [[(0, 0), (100, 0), (100, 50)], [(100, 50), (100, 0), (0, 0)]] {
+        let stream = one(&[path(68, Some(0), Some(200), None, &points)]);
+        assert_eq!(
+            outlines(&stream, &LayerMap::default()),
+            [corners(0, -100, 200, 50)]
+        );
+    }
+}
+
+#[test]
+fn a_record_that_is_read_past_has_the_type_and_length_of_its_kind() {
+    use gds::*;
+    let mut flagged = open(BOUNDARY);
+    flagged.extend(bits(ELFLAGS, 0));
+    flagged.extend(int4(PLEX, &[0]));
+    flagged.extend(int2(LAYER, &[68]));
+    flagged.extend(int2(DATATYPE, &[20]));
+    flagged.extend(xy(&square(0, 0, 10, 10), 1));
+    flagged.extend(open(ENDEL));
+    let good = one(&[flagged]);
+    let read = |stream: &[u8]| Library::from_bytes(stream).map(|_| ());
+    assert_eq!(read(&good), Ok(()));
+    for (record, kind, name) in [
+        (int2(BGNLIB, &[0; 12]), BGNLIB, "BGNLIB"),
+        (int2(BGNSTR, &[0; 12]), BGNSTR, "BGNSTR"),
+        (open(BOUNDARY), BOUNDARY, "BOUNDARY"),
+        (bits(ELFLAGS, 0), ELFLAGS, "ELFLAGS"),
+        (int4(PLEX, &[0]), PLEX, "PLEX"),
+    ] {
+        let bad = replaced(good.clone(), &record, string(kind, b"OK"));
+        assert!(
+            matches!(read(&bad), Err(Error::WrongDataType { record, .. }) if record == name),
+            "{name}: {:?}",
+            read(&bad)
+        );
+    }
+    let short = replaced(good.clone(), &int2(BGNSTR, &[0; 12]), int2(BGNSTR, &[0; 6]));
+    assert!(matches!(
+        read(&short),
+        Err(Error::BadBody {
+            record: "BGNSTR",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_transform_an_f64_rounds_to_a_supported_one_is_refused() {
+    use gds::*;
+    let stream = library(&[
+        (
+            "TOP",
+            &[sref("LEAF", (0, 0), Some((0, Some(1.0), Some(90.0))))],
+        ),
+        ("LEAF", &[boundary(68, 20, &square(0, 0, 10, 10))]),
+    ]);
+    let refusal = |from: f64, to: u64| {
+        let value = reals(if from == 1.0 { MAG } else { ANGLE }, &[from]);
+        let mut next = value.clone();
+        next[4..].copy_from_slice(&to.to_be_bytes());
+        Library::from_bytes(&replaced(stream.clone(), &value, next))
+            .unwrap()
+            .read(&stackup(), &LayerMap::default())
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        refusal(90.0, 0x425a_0000_0000_0001),
+        "element 0 of cell `TOP` is turned by an angle next to 90 degrees: an outline off \
+         the database grid, not read"
+    );
+    assert_eq!(
+        refusal(1.0, 0x40ff_ffff_ffff_ffff),
+        "element 0 of cell `TOP` is magnified by a factor next to 1: an outline off the \
+         database grid, not read"
+    );
 }

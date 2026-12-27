@@ -25,14 +25,16 @@
 //! hold the point of the text. The first text of a name binds a port of
 //! that name there, a square of `pin_patch_um` micrometres about the
 //! point, which adds no metal. A one-DBU patch uses a quadrant that
-//! overlaps the labelled metal in positive area. A later text of the same
+//! lands on the region of the labelled metal and on no other. A later text of the same
 //! name binds nothing more. A text over metal that a text
 //! of another name already named is a short, refused where the text is.
 //! A text over no metal of its layer is a warning and binds nothing.
 //! The pins of the map are added as they stand: a stream has cell names
 //! and no instance names, so a pin of an instance, the second terminal
 //! of a net drawn from one port to an instance, is the caller's to
-//! give. The nets no text names are derived by the model.
+//! give. A text whose name a pin of the map already takes binds no
+//! port, and is refused when that pin lands on another net. The nets no
+//! text names are derived by the model.
 //!
 //! # Hierarchy
 //!
@@ -62,7 +64,8 @@
 //!
 //! A `PATH` becomes one outline from its offset edges, mitred joints and
 //! end extensions. Its segments must be axis-aligned, its width even in
-//! database units, and its outline a simple ring. Paths that double back
+//! database units, and its outline, once the vertices that bound no area
+//! are dropped, a simple ring. Paths that double back
 //! or have round ends are refused. A `BOX` is a closed walk around the
 //! four corners of a rectangle. A `BOUNDARY` is read without its
 //! closing point and without a vertex repeated next to itself, and is
@@ -74,7 +77,8 @@
 //! length below its header or odd, of an unknown type or data type, a
 //! record whose data is not of its type, a record out of place in the
 //! grammar and a stream that ends before its `ENDLIB` are each a named
-//! [`Error`], with the offset of the record. Nothing is dropped
+//! [`Error`], with the offset of the record. A record that is read past
+//! is held to the data type and length of its record type. Nothing is dropped
 //! without a name: what is not read into the model is an error or a
 //! [`Warning`], and the warnings are returned with the layout.
 //!
@@ -122,8 +126,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::layout::landing::Patch;
-use crate::layout::{Cut, Layout, Pin, PinKind, Shape};
-use crate::resistance::{in_range, Point, RegionError, Segment, COORDINATE_LIMIT};
+use crate::layout::{Cut, LayerRegions, Layout, Pin, PinKind, Shape};
+use crate::resistance::{in_range, Point, RegionError, COORDINATE_LIMIT};
 use crate::stackup::Stackup;
 
 mod elements;
@@ -513,6 +517,13 @@ pub enum Error {
         /// The value.
         pin_patch_um: f64,
     },
+    /// A text has the name of a pin of the map that lands on another net.
+    PortConflict {
+        /// Where the text was drawn.
+        place: Place,
+        /// The name of the text and of the pin.
+        text: String,
+    },
     /// The patch of a text port cannot land on its conductor within the grid.
     LabelPatchOffMetal {
         /// Where the text was drawn.
@@ -619,6 +630,25 @@ impl fmt::Display for Error {
                 f,
                 "{place} has an absolute magnification or angle, which places it in the frame \
                  of the top cell: not read"
+            ),
+            Self::PortConflict { place, text } => write!(
+                f,
+                "{place}, the text `{text}`, names other metal than the pin `{text}` of the map \
+                 lands on"
+            ),
+            // A number an `f64` rounds to a supported one.
+            Self::UnsupportedMagnification {
+                place,
+                magnification,
+            } if *magnification == 1.0 => write!(
+                f,
+                "{place} is magnified by a factor next to 1: an outline off the database grid, \
+                 not read"
+            ),
+            Self::UnsupportedAngle { place, angle } if *angle % 90.0 == 0.0 => write!(
+                f,
+                "{place} is turned by an angle next to {angle} degrees: an outline off the \
+                 database grid, not read"
             ),
             Self::UnsupportedMagnification {
                 place,
@@ -813,8 +843,16 @@ struct Label {
 }
 
 impl Label {
-    /// Binds a patch to one of the outlines containing the label point.
-    fn port(self, patch_um: f64, dbu_um: f64, metal: &[&[Point]]) -> Result<Pin, Error> {
+    /// Binds a patch to the metal of the shapes `metal`, those that
+    /// contain the label point; `regions` is what its layer merges to.
+    fn port(
+        self,
+        patch_um: f64,
+        dbu_um: f64,
+        metal: &[usize],
+        shapes: &[Shape],
+        regions: &mut HashMap<String, Option<LayerRegions>>,
+    ) -> Result<Pin, Error> {
         let side = (patch_um / dbu_um).round();
         if !(1.0..=(2 * COORDINATE_LIMIT) as f64).contains(&side) {
             return Err(Error::InvalidPatch {
@@ -830,6 +868,11 @@ impl Label {
         } else {
             &[(-half, -half)]
         };
+        let regions = (side == 1).then(|| {
+            regions
+                .entry(self.layer.clone())
+                .or_insert_with(|| LayerRegions::of(shapes, &self.layer))
+        });
         for &(dx, dy) in offsets {
             let min = Point::new(self.at.x + dx, self.at.y + dy);
             let max = Point::new(min.x + side, min.y + side);
@@ -837,16 +880,12 @@ impl Label {
                 continue;
             }
             let patch = Patch::Rect { min, max };
-            if side > 1
-                || metal.iter().any(|outline| {
-                    let edges: Vec<_> = outline
-                        .iter()
-                        .copied()
-                        .zip(outline.iter().copied().cycle().skip(1))
-                        .map(|(a, b)| Segment { a, b })
-                        .collect();
-                    patch.overlaps(&edges, &[])
-                })
+            // Shapes that do not merge are refused when the layout is
+            // resolved, so any patch serves.
+            if regions
+                .as_ref()
+                .and_then(|regions| regions.as_ref())
+                .is_none_or(|regions| regions.lands_only_on(&patch, metal))
             {
                 return Ok(Pin {
                     name: self.text,
@@ -1108,10 +1147,14 @@ impl Library {
         let mut bound: HashSet<String> = pins.iter().map(Pin::node_name).collect();
         let mut warnings = Vec::new();
         let mut lost = Vec::new();
+        // The texts whose name a pin of the map already takes.
+        let given: HashSet<String> = bound.clone();
+        let mut taken = Vec::new();
+        let mut regions = HashMap::new();
         let patch_um = map.pin_patch_um.unwrap_or(PIN_PATCH_UM);
         for label in texts {
             let mut metal = Vec::new();
-            for shape in &mut shapes {
+            for (index, shape) in shapes.iter_mut().enumerate() {
                 if shape.layer != label.layer || !contains(&shape.outline, label.at) {
                     continue;
                 }
@@ -1126,7 +1169,7 @@ impl Library {
                     Some(_) => {}
                     None => shape.net = Some(label.text.clone()),
                 }
-                metal.push(shape.outline.as_slice());
+                metal.push(index);
             }
             if metal.is_empty() {
                 lost.push(Warning::LabelOffMetal {
@@ -1136,8 +1179,10 @@ impl Library {
                 });
                 continue;
             }
-            if bound.insert(label.text.clone()) {
-                pins.push(label.port(patch_um, self.dbu_um, &metal)?);
+            if given.contains(&label.text) {
+                taken.push((label.place, label.text));
+            } else if bound.insert(label.text.clone()) {
+                pins.push(label.port(patch_um, self.dbu_um, &metal, &shapes, &mut regions)?);
             }
         }
         for ((gds_layer, gds_datatype), (polygons, texts)) in unmapped {
@@ -1152,16 +1197,48 @@ impl Library {
             warnings.push(Warning::Nodes { count: nodes });
         }
         warnings.extend(lost);
-        Ok(Read {
-            layout: Layout {
-                dbu_um: self.dbu_um,
-                shapes,
-                cuts,
-                pins,
-            },
-            warnings,
-        })
+        let layout = Layout {
+            dbu_um: self.dbu_um,
+            shapes,
+            cuts,
+            pins,
+        };
+        check_taken(&layout, stackup, taken)?;
+        Ok(Read { layout, warnings })
     }
+}
+
+/// Checks that each text of `taken` names the net the pin of the map of
+/// its name lands on: the pin stands for the text, so it must not move
+/// the name to other metal. A layout that does not resolve is left to
+/// [`Layout::resolve`] to report.
+fn check_taken(
+    layout: &Layout,
+    stackup: &Stackup,
+    taken: Vec<(Place, String)>,
+) -> Result<(), Error> {
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let Ok(nets) = layout.resolve(stackup) else {
+        return Ok(());
+    };
+    let net_of: HashMap<String, &str> = nets
+        .nets()
+        .iter()
+        .flat_map(|net| {
+            net.regions
+                .iter()
+                .flat_map(|region| region.pins.iter())
+                .map(move |pin| (pin.node_name(), net.name.as_str()))
+        })
+        .collect();
+    for (place, text) in taken {
+        if net_of.get(&text).is_some_and(|&net| net != text) {
+            return Err(Error::PortConflict { place, text });
+        }
+    }
+    Ok(())
 }
 
 /// The extent of a ring, `(x0, y0, x1, y1)`.

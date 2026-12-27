@@ -116,22 +116,22 @@ impl Placement {
             });
         }
         if let Some(magnification) = transform.magnification {
-            if magnification != 1.0 {
+            if magnification.value != 1.0 || !magnification.exact {
                 return Err(Error::UnsupportedMagnification {
                     place: place_of(where_),
-                    magnification,
+                    magnification: magnification.value,
                 });
             }
         }
         if let Some(angle) = transform.angle {
-            let turns = (angle / 90.0).round();
-            if !angle.is_finite() || turns * 90.0 != angle {
+            // The remainder is exact, whatever the size of the angle.
+            if angle.value % 90.0 != 0.0 || !angle.exact {
                 return Err(Error::UnsupportedAngle {
                     place: place_of(where_),
-                    angle,
+                    angle: angle.value,
                 });
             }
-            placement.quarter_turns = (turns as i128).rem_euclid(4) as u8;
+            placement.quarter_turns = (angle.value / 90.0).rem_euclid(4.0) as u8;
         }
         placement.reflection = transform.reflection;
         Ok(placement)
@@ -712,6 +712,27 @@ fn rectangle(
     ])
 }
 
+/// Drops every vertex of the ring that lies on the line through its
+/// neighbours: a repeated point, a point within a straight edge and the
+/// tip of an edge that is retraced. None of them bounds any area.
+fn drop_straight_vertices(ring: &mut Vec<Point>) {
+    let (mut at, mut kept) = (0, 0);
+    while ring.len() >= 3 && kept < ring.len() {
+        let len = ring.len();
+        let (a, b, c) = (ring[(at + len - 1) % len], ring[at], ring[(at + 1) % len]);
+        let cross = i128::from(b.x - a.x) * i128::from(c.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(c.x - a.x);
+        if cross == 0 {
+            ring.remove(at);
+            at = (at + len - 2) % (len - 1);
+            kept = 0;
+        } else {
+            at = (at + 1) % len;
+            kept += 1;
+        }
+    }
+}
+
 /// The mitred outline of a PATH in the frame of the top cell.
 fn path(
     pathtype: i64,
@@ -815,10 +836,9 @@ fn path(
         heading,
     );
     outline.extend(left.into_iter().rev());
-    outline.dedup();
-    if outline.first() == outline.last() {
-        outline.pop();
-    }
+    // A leg no longer than the half width has an offset edge that runs
+    // back along the flush end.
+    drop_straight_vertices(&mut outline);
     validate_region(&outline, &[]).map_err(|source| Error::InvalidPolygon {
         place: place_of(where_),
         source,

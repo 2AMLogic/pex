@@ -304,9 +304,47 @@ impl<'a> Record<'a> {
             .collect())
     }
 
-    /// The only eight-byte real of the record.
-    pub(crate) fn real(self) -> Result<f64, Error> {
-        Ok(real8(self.fixed(DataType::Real8, 8)?))
+    /// The only eight-byte real of the record, and whether the `f64`
+    /// holds it exactly: the mantissa has more bits than an `f64` does.
+    pub(crate) fn real(self) -> Result<Real, Error> {
+        let body = self.fixed(DataType::Real8, 8)?;
+        let mantissa = mantissa(body);
+        Ok(Real {
+            value: real8(body),
+            exact: (mantissa as f64) as u64 == mantissa,
+        })
+    }
+
+    /// Checks the data type and length of a record whose values are
+    /// not used, against those the format gives its record type.
+    pub(crate) fn skip(self) -> Result<(), Error> {
+        use RecordType as R;
+        let (data, unit, count) = match self.kind {
+            R::BgnLib | R::BgnStr => (DataType::Int2, 2, Some(12)),
+            R::Boundary
+            | R::Path
+            | R::Sref
+            | R::Aref
+            | R::Text
+            | R::Node
+            | R::Box
+            | R::EndMasks => return self.empty(),
+            R::Elflags | R::Presentation => (DataType::BitArray, 2, Some(1)),
+            R::Plex | R::Width => (DataType::Int4, 4, Some(1)),
+            R::Pathtype | R::Generations | R::TapeNum | R::Format => (DataType::Int2, 2, Some(1)),
+            R::TapeCode => (DataType::Int2, 2, Some(6)),
+            R::Reflibs | R::Fonts | R::Attrtable | R::Mask => (DataType::Ascii, 1, None),
+            // The other types are decoded where they are read.
+            _ => return Ok(()),
+        };
+        let body = self.typed(data, unit)?;
+        if count.is_some_and(|count| body.len() != count * unit) {
+            return Err(Error::BadBody {
+                offset: self.offset,
+                record: self.kind.name(),
+            });
+        }
+        Ok(())
     }
 
     /// The only four-byte integer of the record.
@@ -361,13 +399,27 @@ impl<'a> Record<'a> {
     }
 }
 
+/// An eight-byte real as read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Real {
+    /// The nearest `f64`.
+    pub value: f64,
+    /// Whether `value` is the number of the record.
+    pub exact: bool,
+}
+
+/// The 56-bit mantissa of an eight-byte real.
+fn mantissa(bytes: &[u8]) -> u64 {
+    let mut mantissa = [0u8; 8];
+    mantissa[1..].copy_from_slice(&bytes[1..8]);
+    u64::from_be_bytes(mantissa)
+}
+
 /// An eight-byte real: the mantissa over 2^56, times 16 to the exponent
 /// in excess of 64, with the sign of the first bit.
 fn real8(bytes: &[u8]) -> f64 {
     let exponent = i32::from(bytes[0] & 0x7f) - 64;
-    let mut mantissa = [0u8; 8];
-    mantissa[1..].copy_from_slice(&bytes[1..8]);
-    let mantissa = u64::from_be_bytes(mantissa);
+    let mantissa = mantissa(bytes);
     if mantissa == 0 {
         return 0.0;
     }
@@ -527,8 +579,11 @@ impl<'a> Stream<'a> {
     /// Takes the ELFLAGS and PLEX records an element may open with,
     /// which name no geometry.
     pub fn metadata(&mut self) -> Result<(), Error> {
-        let _ = self.take(RecordType::Elflags)?;
-        let _ = self.take(RecordType::Plex)?;
+        for kind in [RecordType::Elflags, RecordType::Plex] {
+            if let Some(record) = self.take(kind)? {
+                record.skip()?;
+            }
+        }
         Ok(())
     }
 

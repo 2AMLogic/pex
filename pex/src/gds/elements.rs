@@ -11,7 +11,7 @@
 //! not have there is an unexpected record, and a stream that ends
 //! before ENDEL, ENDSTR or ENDLIB is truncated.
 
-use super::records::{Record, RecordType, Stream};
+use super::records::{Real, Record, RecordType, Stream};
 use super::Error;
 
 /// A structure: a cell with the elements it draws.
@@ -98,9 +98,9 @@ pub(crate) struct Transform {
     /// top cell rather than in the cell that holds the element.
     pub absolute: bool,
     /// The magnification, 1 when the record is left out.
-    pub magnification: Option<f64>,
+    pub magnification: Option<Real>,
     /// The angle in degrees, counter-clockwise, 0 when left out.
-    pub angle: Option<f64>,
+    pub angle: Option<Real>,
 }
 
 /// Reads a stream: the size of a database unit in metres, and the
@@ -116,7 +116,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(f64, Vec<Cell>), Error> {
     stream
         .expect(RecordType::Header, "the library header")?
         .int2()?;
-    stream.expect(RecordType::BgnLib, "the library header")?;
+    stream
+        .expect(RecordType::BgnLib, "the library header")?
+        .skip()?;
     stream
         .expect(RecordType::LibName, "the library header")?
         .string()?;
@@ -132,7 +134,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(f64, Vec<Cell>), Error> {
             | RecordType::TapeCode
             | RecordType::Format
             | RecordType::Mask
-            | RecordType::EndMasks => {}
+            | RecordType::EndMasks => record.skip()?,
             _ => {
                 return Err(Error::UnexpectedRecord {
                     offset: record.offset,
@@ -157,7 +159,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(f64, Vec<Cell>), Error> {
                 record.empty()?;
                 break;
             }
-            RecordType::BgnStr => cells.push(structure(&mut stream)?),
+            RecordType::BgnStr => {
+                record.skip()?;
+                cells.push(structure(&mut stream)?);
+            }
             _ => {
                 return Err(Error::UnexpectedRecord {
                     offset: record.offset,
@@ -177,17 +182,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(f64, Vec<Cell>), Error> {
         }
     }
     Ok((db_in_meters, cells))
-}
-
-/// The body of a record that is read past.
-fn skipped(record: Record<'_>) -> Result<(), Error> {
-    if !record.body.len().is_multiple_of(2) {
-        return Err(Error::BadBody {
-            offset: record.offset,
-            record: record.kind.name(),
-        });
-    }
-    Ok(())
 }
 
 /// The XY records of an element, as points: one record, or several
@@ -225,6 +219,8 @@ fn transform(stream: &mut Stream<'_>) -> Result<Option<Transform>, Error> {
 
 /// The element the record opens, through its ENDEL.
 fn element(stream: &mut Stream<'_>, record: Record<'_>) -> Result<Element, Error> {
+    // A record that opens an element holds no data.
+    record.skip()?;
     stream.metadata()?;
     let layer = |stream: &mut Stream<'_>| {
         Ok(u32::from(
@@ -335,13 +331,13 @@ fn element(stream: &mut Stream<'_>, record: Record<'_>) -> Result<Element, Error
             let layer = layer(stream)?;
             let texttype = u32::from(stream.expect(RecordType::TextType, "TEXT")?.int2()? as u16);
             if let Some(record) = stream.take(RecordType::Presentation)? {
-                skipped(record)?;
+                record.skip()?;
             }
             if let Some(record) = stream.take(RecordType::Pathtype)? {
-                skipped(record)?;
+                record.skip()?;
             }
             if let Some(record) = stream.take(RecordType::Width)? {
-                skipped(record)?;
+                record.skip()?;
             }
             transform(stream)?;
             let points = stream.expect(RecordType::Xy, "TEXT")?.points()?;
