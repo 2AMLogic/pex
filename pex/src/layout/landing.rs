@@ -1,5 +1,4 @@
-//! Whether a via footprint or a pin patch meets a merged region in
-//! positive area. Private to [`pex::layout`](super).
+//! Whether a via footprint or a pin patch meets a region in positive area.
 //!
 //! The region is cut into its vertical slabs and each band of a slab is a
 //! convex trapezoid. The patch and a trapezoid overlap in positive area

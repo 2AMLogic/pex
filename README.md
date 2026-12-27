@@ -37,21 +37,32 @@ connections the caller names. `pex::layout` merges the shapes, via cuts and
 pins of a layout drawn against a stackup into nets with their sheets, and
 `pex::pipeline` takes a layout model and a stackup through all of it to a
 reduced RC network, a SPEF file, a SPICE `.subckt` and a JSON summary; the
-`pex` command runs that pipeline on the layout in its JSON form:
+`pex` command runs that pipeline on the layout in its JSON form or read
+from a binary GDSII stream:
 
 ```sh
 pex --layout layout.json --stackup stackup.json \
     --spef out.spef --spice out.spice --json out.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
+
+pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
+    [--cell TOP] [--window 0,0,50,50] --spef out.spef --json out.json \
+    --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
-`pex --help` lists the options; the JSON form of the layout is documented in
-[`pex::layout`](pex/src/layout.rs). The pipeline solves the capacitance in
-one dense solve up to 8192 panels and, above them, window by window, with a
-halo of 5 µm and in sections of 10 µm by default (`--halo`, `--section`);
-`--windowed` takes the windowed path below the limit too, so that the two
-can be compared, and the JSON summary says which ran and what the windowed
-solve dropped.
+`pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
+the JSON layout format. For a `.gds` file, [`pex::gds`](pex/src/gds.rs)
+reads a binary GDSII stream into the same model. The layer map identifies
+via and label layers. Label text on metal names the net and binds its port.
+The map can also select a cell and a window. The reader reports unmapped
+geometry by layer and datatype. Other layout filenames select JSON input.
+The `--layer-map`, `--cell` and `--window` options apply only to GDSII.
+
+The pipeline solves capacitance in one dense solve up to 8192 panels.
+Above that limit it solves window by window, with a default halo of 5 µm
+(`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
+run the windowed solver below the limit too. The JSON summary records
+which solver ran and what the windowed solve dropped.
 
 ## Why build this
 
@@ -84,10 +95,10 @@ geometry, dielectric stackup descriptions, and
    values.
 2. **Stackup and geometry model (partially implemented).** Validated TOML and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
-   resistance, etch bias and via cuts, and the shared structure file (JSON,
+   resistance, etch bias and via cuts. The shared structure file (JSON,
    format version 1) supplies the dielectric layers while the process table
-   keeps the conductors and vias. GDS/OASIS polygon and connectivity
-   ingestion remains planned.
+   supplies the conductors and vias. `pex::gds` reads binary GDSII into the
+   layout model with a layer map. OASIS and DEF/LEF ingestion remain planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.
@@ -255,6 +266,31 @@ the current is that of the total capacitance to ground. With `openroad` on
 capacitance it reports for each net is the total of the net's block within
 `1e-6` relative; the capture of the run is committed in
 `pex/tests/fixtures/opensta-pipeline-spef.txt`.
+
+`cargo test --test gds` checks the GDSII reader `pex::gds`. The committed
+fixture `pex/tests/fixtures/wires.gds`, written by
+`scripts/gds-fixture.py` and held to it byte for byte by a writer of the
+test, draws two wires that cross on two layers, placed with a turn, a
+box joined through an array of cuts to a run placed by reflection, and
+the texts that name the nets; the pins of the instances at the other
+ends of the wires are in its layer map. The stream reads to the model
+drawn by hand, net for net, and the pipeline gives the same SPEF, SPICE
+and JSON bytes from the stream as from that model, across reads. Its
+`CROSSING` cell is the crossing case of the geode-fem reference: read
+from the stream and taken through the pipeline, every entry of its
+capacitance matrix agrees with the reference within the sum of the
+reference's error and the panel error of a series, and the comparison
+refuses the layers' heights exchanged. With ngspice on `PATH` the
+subcircuit written from the stream is run: the port currents at 1 Hz are
+the direct-current matrix and, every port at one volt, the current is
+the total capacitance to ground. Every fault has a test with its
+message: a stream truncated at each of its bytes, a record of a bad
+length, type or data type, out of place in the grammar, a cell that is
+unknown, duplicated, cyclic or ambiguous as the top, a transform, a
+path, an array or a cut the database grid cannot hold, a layer map that
+names no via or repeats a pair; and what is left out is listed by layer
+and datatype, with the nodes and the texts over no metal. The command
+is checked on the fixture with its maps in JSON and in TOML.
 
 CI runs every check against ngspice: the three above, that of
 `pex/tests/reduce.rs`, `cargo test --test reduce -- ngspice --nocapture`,

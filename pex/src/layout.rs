@@ -257,8 +257,8 @@ use crate::stackup::{ConductorLayer, Stackup};
 
 pub use crate::bias::Region;
 
-mod json;
-mod landing;
+pub(crate) mod json;
+pub(crate) mod landing;
 mod merge;
 
 use landing::Patch;
@@ -681,6 +681,39 @@ fn on_segment(p: Point, s: Segment) -> bool {
         && p.x <= s.a.x.max(s.b.x)
         && p.y >= s.a.y.min(s.b.y)
         && p.y <= s.a.y.max(s.b.y)
+}
+
+/// The regions the shapes of `layer` merge to, for a caller that
+/// places a pin patch before the layout is resolved.
+pub(crate) struct LayerRegions(Vec<MergedRegion>);
+
+impl LayerRegions {
+    /// `None` when the shapes do not merge, which [`Layout::resolve`]
+    /// reports.
+    pub(crate) fn of(shapes: &[Shape], layer: &str) -> Option<Self> {
+        let on: Vec<(usize, &Shape)> = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, shape)| shape.layer == layer)
+            .collect();
+        merge::merge(&on, layer)
+            .ok()?
+            .into_iter()
+            .map(|entry| MergedRegion::new(layer, entry.region, entry.shapes))
+            .collect::<Result<_, _>>()
+            .ok()
+            .map(Self)
+    }
+
+    /// Whether the patch lands on one region alone, and that region
+    /// holds one of the shapes `of`.
+    pub(crate) fn lands_only_on(&self, patch: &Patch, of: &[usize]) -> bool {
+        let mut landed = self.0.iter().filter(|region| region.lands(patch));
+        match (landed.next(), landed.next()) {
+            (Some(region), None) => region.shapes.iter().any(|shape| of.contains(shape)),
+            _ => false,
+        }
+    }
 }
 
 impl Layout {

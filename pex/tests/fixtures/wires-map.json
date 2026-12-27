@@ -1,0 +1,14 @@
+{
+  "vias": [ { "via": 0, "gds_layer": 67, "gds_datatype": 44 } ],
+  "labels": [ { "gds_layer": 68, "gds_datatype": 5 }, { "gds_layer": 69, "gds_datatype": 5 } ],
+  "pins": [
+    { "name": "AX9", "kind": "instance", "path": ["U1"], "direction": "output",
+      "layer": "M1", "min": [9000, 4500], "max": [10000, 5500] },
+    { "name": "AY9", "kind": "instance", "path": ["U1"], "direction": "output",
+      "layer": "M2", "min": [4500, 9000], "max": [5500, 10000] },
+    { "name": "P9", "kind": "instance", "path": ["U2"], "direction": "input",
+      "layer": "M2", "min": [17000, 0], "max": [18000, 1000] },
+    { "name": "Q9", "kind": "instance", "path": ["U2"], "direction": "input",
+      "layer": "M2", "min": [21000, 3000], "max": [22000, 4000] }
+  ]
+}
