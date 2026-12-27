@@ -4124,6 +4124,153 @@ fn lossy_meshed_solid_with_walls_is_passive_and_meets_the_lossless_limit() {
     assert!(g < sigma / (4.0 * EPSILON_0) * reference);
 }
 
+/// The example of the design note with 0.6 µm of nitride over the oxide,
+/// as a structure file: silicon of ε_r 11.9 conducting at 10 S/m, open
+/// below, under 1 µm of oxide and the nitride.
+const STRUCTURE_FILE: &str = r#"{ "format_version": 1, "length_unit_m": 1e-6,
+  "entry_face": "top", "layers": [
+    { "name": "silicon", "eps_r": [11.9, 0.0], "conductivity_s_m": 10.0 },
+    { "name": "oxide", "eps_r": [3.9, 0.0], "thickness": 1.0 },
+    { "name": "nitride", "eps_r": [7.0, 0.0], "thickness": 0.6 } ] }"#;
+
+/// The process table of the three ports of [`three_ports`]: two squares
+/// on the oxide, at 1 µm, and a strip bridging them on the nitride, at
+/// 1.6 µm, with a cut from each square to the strip.
+const STRUCTURE_FILE_PROCESS_TABLE: &str = r#"
+dielectrics = []
+
+[[conductors]]
+name = "left"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 1.0
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "right"
+gds_layer = 68
+gds_datatype = 44
+z_bottom_um = 1.0
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "bridge"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 1.6
+thickness_um = 0.4
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+
+[[vias]]
+lower = "left"
+upper = "bridge"
+resistance_per_cut_ohm = 5.0
+cut_width_um = 0.2
+
+[[vias]]
+lower = "right"
+upper = "bridge"
+resistance_per_cut_ohm = 5.0
+cut_width_um = 0.2
+"#;
+
+/// The stack the reader builds from `STRUCTURE_FILE` cut off at 4 µm, with
+/// the same conductors and vias, as a `pex` document.
+const NATIVE_STACKUP: &str = r#"{ "dielectrics": [
+    { "z_bottom_um": -4.0, "thickness_um": 4.0, "epsilon_r": 11.9,
+      "conductivity_s_per_m": 10.0 },
+    { "z_bottom_um": 0.0, "thickness_um": 1.0, "epsilon_r": 3.9 },
+    { "z_bottom_um": 1.0, "thickness_um": 0.6, "epsilon_r": 7.0 } ],
+  "conductors": [
+    { "name": "left", "gds_layer": 68, "gds_datatype": 20, "z_bottom_um": 1.0,
+      "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1, "etch_bias_um": 0.0 },
+    { "name": "right", "gds_layer": 68, "gds_datatype": 44, "z_bottom_um": 1.0,
+      "thickness_um": 0.3, "sheet_resistance_ohm_per_sq": 0.1, "etch_bias_um": 0.0 },
+    { "name": "bridge", "gds_layer": 69, "gds_datatype": 20, "z_bottom_um": 1.6,
+      "thickness_um": 0.4, "sheet_resistance_ohm_per_sq": 0.05, "etch_bias_um": 0.0 } ],
+  "vias": [
+    { "lower": "left", "upper": "bridge", "resistance_per_cut_ohm": 5.0,
+      "cut_width_um": 0.2 },
+    { "lower": "right", "upper": "bridge", "resistance_per_cut_ohm": 5.0,
+      "cut_width_um": 0.2 } ] }"#;
+
+/// The ports of [`three_ports`] in the frame of the structure file, where
+/// the top of the oxide is at 1 µm and that of the nitride at 1.6 µm.
+fn three_ports_on_the_structure_file() -> PanelMesh {
+    let mut panels = sheet(0, &even(4.0, 4), &even(4.0, 4), (0.0, 0.0), 1.0);
+    panels.extend(sheet(1, &even(4.0, 4), &even(4.0, 4), (5.0, 0.0), 1.0));
+    panels.extend(sheet(2, &even(5.0, 5), &even(2.0, 2), (2.0, 1.0), 1.6));
+    named(&["left", "right", "bridge"], panels)
+}
+
+#[test]
+fn r9_shared_and_native_stackups_solve_to_the_same_matrices() {
+    let process_table = Stackup::from_toml(STRUCTURE_FILE_PROCESS_TABLE).unwrap();
+    let native = Stackup::from_json(NATIVE_STACKUP).unwrap();
+    let shared = Stackup::from_structure_file(STRUCTURE_FILE, &process_table, Some(4.0)).unwrap();
+    assert!(shared.non_conducting_material_layers.is_empty());
+    assert_eq!(shared.stackup, native);
+    assert_eq!(shared.stackup.conductors.len(), 3);
+    assert_eq!(shared.stackup.vias.len(), 2);
+
+    let panels = three_ports_on_the_structure_file();
+    assert_eq!(panels.conductors, ["left", "right", "bridge"]);
+    let control = SolveControl::default();
+    let relaxation = SIGMA_10_OHM_CM / (SILICON * EPSILON_0) / (2.0 * PI);
+    for backside in [Backside::Ground, Backside::Open { epsilon_r: SILICON }] {
+        let shared_medium = StratifiedMedium::new(&shared.stackup, 1.0, backside).unwrap();
+        let native_medium = StratifiedMedium::new(&native, 1.0, backside).unwrap();
+        let what = format!("structure file, {backside:?}");
+        let shared_maxwell = solve_stratified(&panels, &shared_medium, &control).unwrap();
+        let native_maxwell = solve_stratified(&panels, &native_medium, &control).unwrap();
+        check_maxwell(&panels, &shared_maxwell, &what);
+        assert_eq!(shared_maxwell, native_maxwell, "{what}");
+
+        let shared_y = solve_admittance(&panels, &shared_medium, relaxation, &control).unwrap();
+        let native_y = solve_admittance(&panels, &native_medium, relaxation, &control).unwrap();
+        check_admittance(&panels, &shared_y, relaxation, true, &what);
+        assert!(
+            shared_y.conductance.iter().flatten().any(|&g| g > 0.0),
+            "{what}"
+        );
+        assert_eq!(shared_y, native_y, "{what}");
+
+        for medium in [&shared_medium, &native_medium] {
+            let zero = solve_admittance(&panels, medium, 0.0, &control).unwrap();
+            assert!(
+                zero.conductance.iter().flatten().all(|&g| g == 0.0),
+                "{what}"
+            );
+            assert_eq!(zero.capacitance, shared_maxwell.matrix, "{what}");
+        }
+    }
+}
+
+#[test]
+fn r9_a_lossless_structure_file_gives_no_conductance() {
+    let process_table = Stackup::from_toml(STRUCTURE_FILE_PROCESS_TABLE).unwrap();
+    let file = STRUCTURE_FILE.replace(r#", "conductivity_s_m": 10.0"#, "");
+    assert!(!file.contains("conductivity_s_m"));
+    let shared = Stackup::from_structure_file(&file, &process_table, Some(4.0)).unwrap();
+    let mut native = Stackup::from_json(NATIVE_STACKUP).unwrap();
+    native.dielectrics[0].conductivity_s_per_m = 0.0;
+    assert_eq!(shared.stackup, native);
+
+    let panels = three_ports_on_the_structure_file();
+    let control = SolveControl::default();
+    let medium = StratifiedMedium::new(&shared.stackup, 1.0, Backside::Ground).unwrap();
+    let maxwell = solve_stratified(&panels, &medium, &control).unwrap();
+    let y = solve_admittance(&panels, &medium, 1e9, &control).unwrap();
+    check_admittance(&panels, &y, 1e9, false, "lossless structure file");
+    assert!(y.conductance.iter().flatten().all(|&g| g == 0.0));
+    assert_eq!(y.capacitance, maxwell.matrix);
+}
+
 /// Two 1 µm squares on the oxide over the silicon, at `(0, 0)` and
 /// `(2, 0)` µm, one panel each: a two-port fixture whose ports couple
 /// through the lossy substrate. The first port is named as the ground node.

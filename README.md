@@ -13,8 +13,10 @@ either network as a SPICE `.subckt` with a JSON report of the port mapping,
 matrices and diagnostics; the report of a multilayer network also records
 each layer's sheet resistance, the coordinate scale and the resistance of
 every cut. The `pex::stackup` module loads and validates dielectric, conductor
-and via layers from TOML or JSON, and
-`pex::benchmarks` and `pex::verify` provide analytic RC references and physical
+and via layers from TOML or JSON, and reads the dielectric layers of a stack
+from the shared structure file (JSON, format version 1) together with a
+process table of conductors and vias. `pex::benchmarks` and `pex::verify`
+provide analytic RC references and physical
 invariant checks. `pex::bias` moves a shape by the etch bias of its layer,
 which `pex::capacitance` applies to every shape and
 `pex::resistance::extract_biased` to a sheet. `pex::capacitance` computes the Maxwell capacitance matrix
@@ -78,7 +80,9 @@ geometry, dielectric stackup descriptions, and
    values.
 2. **Stackup and geometry model (partially implemented).** Validated TOML and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
-   resistance, etch bias and via cuts. GDS/OASIS polygon and connectivity
+   resistance, etch bias and via cuts, and the shared structure file (JSON,
+   format version 1) supplies the dielectric layers while the process table
+   keeps the conductors and vias. GDS/OASIS polygon and connectivity
    ingestion remains planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
