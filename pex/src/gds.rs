@@ -16,7 +16,8 @@
 //! `gds_layer` and `gds_datatype`, as the stackup already names them.
 //! A via layer has no GDS layer of its own, so the layer map gives each
 //! one a pair, and every polygon drawn there is one cut at the centre
-//! of its extent. A polygon on any other pair is listed in a warning
+//! of its extent. It is to be the square of the `cut_width_um` of the
+//! via layer: any other footprint is refused. A polygon on any other pair is listed in a warning
 //! with its count, by layer and datatype; so is a text.
 //!
 //! A text on a pair the map names a label layer names the net under it:
@@ -58,11 +59,12 @@
 //! nothing. Nothing is cut at the edge of the window, so a net that
 //! crosses it stays one.
 //!
-//! A `PATH` becomes the rectangles of its segments and a square at
-//! every interior point, with a square at each end when it is drawn
-//! extended, or a rectangle of its extension when it is drawn with
-//! them; the pieces overlap and the layout merges them. Its segments
-//! are to be parallel to an axis and its width even in database units,
+//! A `PATH` becomes the rectangles of its segments, the outer quarter
+//! of a mitred joint at every turn, and a rectangle of its extension at
+//! each end that has one; the pieces touch or overlap and the layout
+//! merges them, and a window takes or leaves them together. Its segments
+//! are to be parallel to an axis, none doubling back, and its width even
+//! in database units,
 //! or it is refused; so is a round-ended path, whose ends no polygon of
 //! the grid holds. A `BOX` is the rectangle of its corners, which are
 //! to be those of their extent. A `BOUNDARY` is read without its
@@ -423,6 +425,19 @@ pub enum Error {
         /// Where it was drawn.
         place: Place,
     },
+    /// A path with a segment that doubles back on the one before it.
+    ReversedPath {
+        /// Where it was drawn.
+        place: Place,
+    },
+    /// A polygon on a via layer that is not the square cut of the
+    /// stackup, which is all the cut model holds.
+    CutFootprint {
+        /// Where it was drawn.
+        place: Place,
+        /// The side of the cut of its via layer, in micrometres.
+        cut_width_um: f64,
+    },
     /// A path with a segment that is parallel to no axis.
     ObliquePath {
         /// Where it was drawn.
@@ -659,6 +674,17 @@ impl fmt::Display for Error {
                 f,
                 "{place} is a path with a segment parallel to no axis: its outline leaves the \
                  grid"
+            ),
+            Self::ReversedPath { place } => {
+                write!(f, "{place} is a path that doubles back on itself")
+            }
+            Self::CutFootprint {
+                place,
+                cut_width_um,
+            } => write!(
+                f,
+                "{place} is on a via layer and is not the square cut of {cut_width_um} \
+                 micrometres of the stackup"
             ),
             Self::NegativePathExtension { place } => {
                 write!(f, "{place} is a path drawn with a negative extension")
@@ -963,6 +989,13 @@ impl Library {
                                 place: placed.place,
                             });
                         }
+                        let width_um = stackup.vias[via].cut_width_um;
+                        if !is_square(&outline, width_um, self.dbu_um) {
+                            return Err(Error::CutFootprint {
+                                place: placed.place,
+                                cut_width_um: width_um,
+                            });
+                        }
                         cuts.push(Cut {
                             via,
                             centre: Point::new((x0 + x1) / 2, (y0 + y1) / 2),
@@ -1016,7 +1049,9 @@ impl Library {
             })
             .cloned()
             .collect();
-        let mut bound: HashSet<String> = pins.iter().map(|pin| pin.name.clone()).collect();
+        // By node name: a port and a pin of an instance of one name are
+        // two terminals.
+        let mut bound: HashSet<String> = pins.iter().map(Pin::node_name).collect();
         let mut warnings = Vec::new();
         let mut lost = Vec::new();
         for label in texts {
@@ -1088,6 +1123,27 @@ fn extent(outline: &[Point]) -> (i64, i64, i64, i64) {
         (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
         |(x0, y0, x1, y1), p| (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)),
     )
+}
+
+/// Whether the simple ring `outline` is a square of side `width_um`
+/// micrometres on a database unit of `dbu_um` micrometres, its sides
+/// parallel to the axes: it fills its extent, and the extent is that
+/// square.
+fn is_square(outline: &[Point], width_um: f64, dbu_um: f64) -> bool {
+    let (x0, y0, x1, y1) = extent(outline);
+    let (width, height) = (i128::from(x1 - x0), i128::from(y1 - y0));
+    // Twice the area, by the shoelace from the lowest corner.
+    let doubled: i128 = outline
+        .iter()
+        .zip(outline.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            i128::from(a.x - x0) * i128::from(b.y - y0)
+                - i128::from(b.x - x0) * i128::from(a.y - y0)
+        })
+        .sum();
+    width == height
+        && doubled.abs() == 2 * width * height
+        && (width as f64 * dbu_um - width_um).abs() <= width_um * 1e-9
 }
 
 /// Whether `p` lies in the simple ring `outline`, its boundary included.

@@ -1709,8 +1709,8 @@ fn paths_and_boxes_become_polygons() {
     use gds::*;
     let stackup = stackup();
     let map = LayerMap::default();
-    // A bent path of two segments: two rectangles and the square of
-    // their joint, merged into one L; a flush end adds nothing.
+    // A bent path of two segments: two rectangles and the outer quarter
+    // of their joint, merged into one L; a flush end adds nothing.
     let stream = one(&[path(
         68,
         Some(0),
@@ -1732,7 +1732,7 @@ fn paths_and_boxes_become_polygons() {
         [
             rect(0, 0, 1000, 200),
             rect(900, 100, 1100, 1000),
-            rect(900, 0, 1100, 200),
+            rect(1000, 0, 1100, 100),
         ]
     );
     let nets = read.layout.resolve(&stackup).unwrap();
@@ -1748,8 +1748,8 @@ fn paths_and_boxes_become_polygons() {
             Point::new(0, 200)
         ]
     );
-    // Extended ends add a square at each end; a custom extension adds a
-    // rectangle; a negative width is the width; a single extended point
+    // Extended ends add half the width at each end; a custom extension
+    // adds a rectangle; a negative width is the width; a single extended point
     // is a square.
     let stream = one(&[path(
         68,
@@ -1770,8 +1770,8 @@ fn paths_and_boxes_become_polygons() {
             .collect::<Vec<_>>(),
         [
             rect(100, 0, 1000, 200),
-            rect(0, 0, 200, 200),
-            rect(900, 0, 1100, 200)
+            rect(0, 0, 100, 200),
+            rect(1000, 0, 1100, 200)
         ]
     );
     let stream = one(&[path(
@@ -2452,9 +2452,38 @@ fn the_command_reads_a_stream_with_a_layer_map() {
         "3.9",
     ]);
     assert!(
-        !ok && stderr.contains("neither a .json nor a .gds file"),
+        !ok && stderr.contains("the layout is not in its JSON form"),
         "{stderr}"
     );
+    // A JSON layout is read whatever its name, and takes none of the
+    // options of a stream.
+    fs::write(
+        dir.path("model"),
+        r#"{ "dbu_um": 0.001, "shapes": [
+            { "layer": "M1", "net": "a", "outline": [[0,0],[10,0],[10,10],[0,10]] } ] }"#,
+    )
+    .unwrap();
+    let json_layout = |more: &[&str]| {
+        let mut args = vec!["--layout", "model", "--stackup", "stackup.json"];
+        args.extend_from_slice(more);
+        args.extend_from_slice(COMMON);
+        dir.pex(&args)
+    };
+    let (ok, stderr) = json_layout(&["--json", "model.out"]);
+    assert!(ok, "{stderr}");
+    for (flag, value) in [
+        ("--layer-map", "map.json"),
+        ("--cell", "WIRES"),
+        ("--window", "50,50,60,60"),
+    ] {
+        let (ok, stderr) = json_layout(&["--json", "x.json", flag, value]);
+        assert!(
+            !ok && stderr.contains(&format!("{flag} goes with a .gds layout"))
+                && stderr.contains("USAGE"),
+            "{stderr}"
+        );
+    }
+    assert!(!dir.exists("x.json"));
     // Without a map the vias and the labels are not read: the box of P0
     // and its run are two nets, no net has two pins, each is a warning,
     // and the files hold no net.
@@ -2495,4 +2524,236 @@ fn the_summary_names_the_coupling_of_two_nets_once_in_each() {
     // M1: its resistance is that of the path, finite and positive.
     assert!(p.resistance_ohm[0].ohm.is_finite() && p.resistance_ohm[0].ohm > 0.0);
     assert_eq!(summary.warnings, Vec::new());
+}
+
+/// The outlines of the shapes a stream of `cells` reads to, sorted.
+fn outlines(stream: &[u8], map: &LayerMap) -> Vec<Vec<(i64, i64)>> {
+    let read = Library::from_bytes(stream)
+        .unwrap()
+        .read(&stackup(), map)
+        .unwrap();
+    let mut outlines: Vec<Vec<(i64, i64)>> = read
+        .layout
+        .shapes
+        .iter()
+        .map(|shape| shape.outline.iter().map(|p| (p.x, p.y)).collect())
+        .collect();
+    for outline in &mut outlines {
+        outline.sort_unstable();
+    }
+    outlines.sort_unstable();
+    outlines
+}
+
+/// The corners of the rectangle, sorted as [`outlines`] sorts them.
+fn corners(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<(i64, i64)> {
+    vec![(x0, y0), (x0, y1), (x1, y0), (x1, y1)]
+}
+
+#[test]
+fn an_array_spacing_turns_and_reflects_with_the_parent() {
+    use gds::*;
+    for (strans, second) in [
+        ((0, None, Some(90.0)), corners(-10, 1000, 0, 1010)),
+        ((0x8000, None, None), corners(1000, -10, 1010, 0)),
+        // Reflected, then turned: (x, y) -> (y, x).
+        ((0x8000, None, Some(90.0)), corners(0, 1000, 10, 1010)),
+    ] {
+        let stream = library(&[
+            ("TOP", &[sref("ROW", (0, 0), Some(strans))]),
+            ("ROW", &[aref("LEAF", 2, 1, &[(0, 0), (2000, 0), (0, 10)])]),
+            ("LEAF", &[boundary(68, 20, &square(0, 0, 10, 10))]),
+        ]);
+        let all = outlines(&stream, &LayerMap::default());
+        assert!(all.contains(&second), "{all:?} lacks {second:?}");
+        // A window about the second member keeps it alone.
+        let um = |v: i64| v as f64 * DBU_UM;
+        let window = LayerMap {
+            window_um: Some([
+                um(second[0].0),
+                um(second[0].1),
+                um(second[3].0),
+                um(second[3].1),
+            ]),
+            ..LayerMap::default()
+        };
+        assert_eq!(outlines(&stream, &window), [second]);
+    }
+}
+
+#[test]
+fn an_array_beyond_the_limit_is_refused_before_it_is_built() {
+    use gds::*;
+    // A thousand million members: collected, they would not fit.
+    let stream = library(&[
+        (
+            "TOP",
+            &[aref(
+                "LEAF",
+                i16::MAX,
+                i16::MAX,
+                &[(0, 0), (32767, 0), (0, 32767)],
+            )],
+        ),
+        ("LEAF", &[]),
+    ]);
+    let map = LayerMap {
+        expansion_limit: Some(10),
+        ..LayerMap::default()
+    };
+    refused(
+        &stream,
+        &map,
+        Error::ExpansionLimit { limit: 10 },
+        "more than 10 elements and instances are placed: narrow the window or raise the limit",
+    );
+}
+
+#[test]
+fn a_via_polygon_that_is_not_the_cut_is_refused_by_name() {
+    use gds::*;
+    let map = map("WIRES");
+    let map = LayerMap {
+        cell: None,
+        pins: Vec::new(),
+        ..map
+    };
+    let footprints = [
+        // An L about the centre of its extent.
+        vec![
+            (0, 0),
+            (200, 0),
+            (200, 40),
+            (40, 40),
+            (40, 200),
+            (0, 200),
+            (0, 0),
+        ],
+        // A square and a rectangle of other sides.
+        square(0, 0, 400, 400),
+        square(0, 0, 200, 400),
+    ];
+    for footprint in footprints {
+        refused(
+            &one(&[boundary(67, 44, &footprint)]),
+            &map,
+            Error::CutFootprint {
+                place: pex::gds::Place {
+                    cell: "TOP".to_owned(),
+                    element: 0,
+                },
+                cut_width_um: 0.2,
+            },
+            "element 0 of cell `TOP` is on a via layer and is not the square cut of 0.2 \
+             micrometres of the stackup",
+        );
+    }
+}
+
+#[test]
+fn a_port_and_a_pin_of_an_instance_of_one_name_are_two_terminals() {
+    use gds::*;
+    let stream = one(&[
+        boundary(68, 20, &square(0, 0, 10000, 1000)),
+        text(68, 5, "A", (500, 500)),
+    ]);
+    let map = LayerMap {
+        pins: vec![instance(
+            "A",
+            "U1",
+            Direction::Input,
+            "M1",
+            (9000, 0),
+            (10000, 1000),
+        )],
+        ..map("WIRES")
+    };
+    let map = LayerMap { cell: None, ..map };
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup(), &map)
+        .unwrap();
+    let names: Vec<String> = read.layout.pins.iter().map(Pin::node_name).collect();
+    assert_eq!(names, ["U1:A", "A"]);
+}
+
+#[test]
+fn a_path_keeps_its_footprint_and_is_windowed_whole() {
+    use gds::*;
+    let map = LayerMap::default();
+    // A point on a straight run adds nothing beyond the flush end.
+    let straight = one(&[path(
+        68,
+        Some(0),
+        Some(200),
+        None,
+        &[(0, 0), (50, 0), (1000, 0)],
+    )]);
+    assert_eq!(outlines(&straight, &map), [corners(0, -100, 1000, 100)]);
+    // A window on the horizontal leg of an L alone keeps both legs and
+    // the joint.
+    let bent = one(&[path(
+        68,
+        Some(0),
+        Some(200),
+        None,
+        &[(0, 0), (1000, 0), (1000, 1000)],
+    )]);
+    let window = LayerMap {
+        window_um: Some([0.0, -0.05, 0.1, 0.05]),
+        ..LayerMap::default()
+    };
+    assert_eq!(outlines(&bent, &window), outlines(&bent, &map));
+    assert_eq!(outlines(&bent, &window).len(), 3);
+    // No points, and a segment that doubles back.
+    let place = pex::gds::Place {
+        cell: "TOP".to_owned(),
+        element: 0,
+    };
+    let mut empty = open(PATH);
+    empty.extend(int2(LAYER, &[68]));
+    empty.extend(int2(DATATYPE, &[20]));
+    empty.extend(int4(WIDTH, &[200]));
+    empty.extend(int4(XY, &[]));
+    empty.extend(open(ENDEL));
+    refused(
+        &one(&[empty]),
+        &map,
+        Error::DegeneratePath {
+            place: place.clone(),
+        },
+        "element 0 of cell `TOP` is a path of one point",
+    );
+    refused(
+        &one(&[path(
+            68,
+            Some(0),
+            Some(200),
+            None,
+            &[(0, 0), (1000, 0), (500, 0)],
+        )]),
+        &map,
+        Error::ReversedPath { place },
+        "element 0 of cell `TOP` is a path that doubles back on itself",
+    );
+}
+
+#[test]
+fn only_the_tree_of_the_cell_read_is_validated() {
+    use gds::*;
+    let stream = library(&[
+        ("LEAF", &[boundary(68, 20, &square(0, 0, 10, 10))]),
+        (
+            "PREVIEW",
+            &[
+                sref("LEAF", (0, 0), Some((0, None, Some(45.0)))),
+                sref("NOPE", (0, 0), None),
+            ],
+        ),
+    ]);
+    let map = LayerMap {
+        cell: Some("LEAF".to_owned()),
+        ..LayerMap::default()
+    };
+    assert_eq!(outlines(&stream, &map), [corners(0, 0, 10, 10)]);
 }

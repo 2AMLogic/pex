@@ -12,16 +12,18 @@
 //! which places a cell in the frame of the top cell rather than in
 //! that of its parent.
 //!
-//! A PATH becomes the rectangles of its segments, a square at every
-//! interior point and, by its type, a square at each end: pieces that
-//! overlap, which the layout merges. Its segments are to be parallel
-//! to an axis and its width even, or its outline leaves the grid. A
+//! A PATH becomes the rectangles of its segments, the outer quarter of
+//! a mitred joint at every turn and, by its type, an extension at each
+//! end: pieces that touch or overlap, which the layout merges. Its
+//! segments are to be parallel to an axis, none doubling back, and its
+//! width even, or its outline leaves the grid. A
 //! BOX is a rectangle of its four corners. The hierarchy is walked in
 //! the order of the stream, each reference where it stands; an array
 //! places its members in the order of its columns and rows, and its
 //! spacings, the ends the record gives over the counts, are to be
 //! whole database units. A cell whose extent misses the window is not
-//! entered, and an element is kept whole when its extent meets the
+//! entered, and an element, a PATH with all its pieces, is kept whole
+//! when its extent meets the
 //! window: nothing is cut at the edge of a window, so a net that
 //! crosses it stays one.
 
@@ -351,57 +353,49 @@ pub(crate) fn flatten(
         .enumerate()
         .map(|(i, cell)| (cell.name.as_str(), i))
         .collect();
-    // The references of every cell, by element.
-    let mut references: Vec<Vec<Option<Reference>>> = Vec::with_capacity(cells.len());
-    for drawn in cells.iter() {
-        let mut of_cell: Vec<Option<Reference>> = vec![None; drawn.elements.len()];
-        for (element, element_drawn) in drawn.elements.iter().enumerate() {
-            let Element::Reference {
-                name,
-                transform,
-                at,
-                array,
-            } = element_drawn
-            else {
-                continue;
-            };
-            let where_ = (drawn.name.as_str(), element);
-            let referenced = *index
-                .get(name.as_str())
-                .ok_or_else(|| Error::UnknownCell { name: name.clone() })?;
-            let placement = Placement::of(transform.as_ref(), *at, where_)?;
-            let array = match array {
-                Some(array) => Some(Array::of(array, *at, where_)?),
-                None => None,
-            };
-            of_cell[element] = Some(Reference {
-                cell: referenced,
-                placement,
-                array,
-            });
-        }
-        references.push(of_cell);
-    }
-
     // The cells reachable from the top, leaves first; a cell reached
-    // while it is being reached is a cycle.
+    // while it is being reached is a cycle. A reference is resolved, by
+    // element, as the walk meets it, so nothing outside the tree of the
+    // top cell is validated.
+    let mut references: Vec<Vec<Option<Reference>>> = vec![Vec::new(); cells.len()];
+    references[top] = vec![None; cells[top].elements.len()];
     let mut order: Vec<usize> = Vec::new();
     let mut state = vec![0_u8; cells.len()];
     state[top] = 1;
+    // Each cell with the element the walk reads next.
     let mut stack = vec![(top, 0_usize)];
     while let Some(&mut (cell, ref mut next)) = stack.last_mut() {
-        let reached = references[cell]
-            .iter()
-            .filter_map(|reference| reference.as_ref().map(|r| r.cell))
-            .collect::<Vec<_>>();
-        if *next == reached.len() {
+        let element = *next;
+        let Some(element_drawn) = cells[cell].elements.get(element) else {
             state[cell] = 2;
             order.push(cell);
             stack.pop();
             continue;
-        }
-        let child = reached[*next];
+        };
         *next += 1;
+        let Element::Reference {
+            name,
+            transform,
+            at,
+            array,
+        } = element_drawn
+        else {
+            continue;
+        };
+        let where_ = (cells[cell].name.as_str(), element);
+        let child = *index
+            .get(name.as_str())
+            .ok_or_else(|| Error::UnknownCell { name: name.clone() })?;
+        let placement = Placement::of(transform.as_ref(), *at, where_)?;
+        let array = match array {
+            Some(array) => Some(Array::of(array, *at, where_)?),
+            None => None,
+        };
+        references[cell][element] = Some(Reference {
+            cell: child,
+            placement,
+            array,
+        });
         match state[child] {
             1 => {
                 return Err(Error::CyclicHierarchy {
@@ -410,6 +404,7 @@ pub(crate) fn flatten(
             }
             0 => {
                 state[child] = 1;
+                references[child] = vec![None; cells[child].elements.len()];
                 stack.push((child, 0));
             }
             _ => {}
@@ -558,15 +553,19 @@ pub(crate) fn flatten(
                 let pieces = path(
                     *pathtype, *width, *bgn_extn, *end_extn, points, placement, where_,
                 )?;
+                // The window takes or leaves the whole path.
+                let whole = pieces
+                    .iter()
+                    .filter_map(|outline| Extent::of(outline))
+                    .reduce(Extent::hull);
                 for outline in pieces {
-                    let extent = Extent::of(&outline);
                     keep(
                         PlacedKind::Polygon {
                             layer: *layer,
                             datatype: *datatype,
                             outline,
                         },
-                        extent,
+                        whole,
                     )?;
                 }
             }
@@ -593,12 +592,19 @@ pub(crate) fn flatten(
                 let reference = references[cell][element]
                     .as_ref()
                     .expect("the reference of the element");
-                let members: Vec<Placement> = match &reference.array {
-                    None => vec![placement.after(reference.placement)],
-                    Some(array) => array
-                        .members(placement.after(reference.placement))
-                        .collect(),
-                };
+                // A spacing is in the frame of the referencing cell, so
+                // a member is placed there and then by the parent. One
+                // at a time: the limit bounds what an array allocates.
+                let single = reference.array.is_none().then_some(reference.placement);
+                let members = single
+                    .into_iter()
+                    .chain(
+                        reference
+                            .array
+                            .iter()
+                            .flat_map(|array| array.members(reference.placement)),
+                    )
+                    .map(|member| placement.after(member));
                 let mut entering = Vec::new();
                 for member in members {
                     count += 1;
@@ -769,7 +775,11 @@ fn path(
             }),
         }
     };
-    let (first, last) = (points[0], points[points.len() - 1]);
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return Err(Error::DegeneratePath {
+            place: place_of(where_),
+        });
+    };
     if points.len() == 1 {
         return match pathtype {
             2 => Ok(vec![square(first.0, first.1)]),
@@ -778,6 +788,24 @@ fn path(
             }),
         };
     }
+    // The points at which the path turns, with its two ends: a point
+    // on a straight run is no joint.
+    let mut vertices = vec![first];
+    let mut heading = direction(first, points[1])?;
+    for pair in points[1..].windows(2) {
+        let next = direction(pair[0], pair[1])?;
+        if next == (-heading.0, -heading.1) {
+            return Err(Error::ReversedPath {
+                place: place_of(where_),
+            });
+        }
+        if next != heading {
+            vertices.push(pair[0]);
+            heading = next;
+        }
+    }
+    vertices.push(last);
+    let points = vertices;
     let mut pieces = Vec::new();
     for pair in points.windows(2) {
         let (from, to) = (pair[0], pair[1]);
@@ -794,44 +822,55 @@ fn path(
         };
         pieces.push(rectangle(x0, y0, x1, y1));
     }
-    for point in &points[1..points.len() - 1] {
-        pieces.push(square(point.0, point.1));
+    // A mitred joint adds the quarter outside the turn, which neither
+    // segment covers.
+    for turn in points.windows(3) {
+        let at = turn[1];
+        let (inward, outward) = (direction(turn[0], at)?, direction(at, turn[2])?);
+        let (x, y) = (
+            at.0 + (inward.0 - outward.0) * half,
+            at.1 + (inward.1 - outward.1) * half,
+        );
+        pieces.push(rectangle(
+            at.0.min(x),
+            at.1.min(y),
+            at.0.max(x),
+            at.1.max(y),
+        ));
     }
-    let mut cap =
-        |end: (i64, i64), inner: (i64, i64), by: i64, at_end: bool| -> Result<(), Error> {
-            if by < 0 {
-                return Err(Error::NegativePathExtension {
-                    place: place_of(where_),
-                });
-            }
-            if by == 0 {
-                return Ok(());
-            }
-            let _ = at_end;
-            let (dx, dy) = direction(inner, end)?;
-            let (x0, x1) = if dx == 0 {
-                (end.0 - half, end.0 + half)
-            } else {
-                (end.0.min(end.0 + dx * by), end.0.max(end.0 + dx * by))
-            };
-            let (y0, y1) = if dy == 0 {
-                (end.1 - half, end.1 + half)
-            } else {
-                (end.1.min(end.1 + dy * by), end.1.max(end.1 + dy * by))
-            };
-            pieces.push(rectangle(x0, y0, x1, y1));
-            Ok(())
+    let mut cap = |end: (i64, i64), inner: (i64, i64), by: i64| -> Result<(), Error> {
+        if by < 0 {
+            return Err(Error::NegativePathExtension {
+                place: place_of(where_),
+            });
+        }
+        if by == 0 {
+            return Ok(());
+        }
+        let (dx, dy) = direction(inner, end)?;
+        let (x0, x1) = if dx == 0 {
+            (end.0 - half, end.0 + half)
+        } else {
+            (end.0.min(end.0 + dx * by), end.0.max(end.0 + dx * by))
         };
+        let (y0, y1) = if dy == 0 {
+            (end.1 - half, end.1 + half)
+        } else {
+            (end.1.min(end.1 + dy * by), end.1.max(end.1 + dy * by))
+        };
+        pieces.push(rectangle(x0, y0, x1, y1));
+        Ok(())
+    };
     match pathtype {
         0 => {}
+        // Each extension runs from its end away from the path.
         2 => {
-            pieces.push(square(first.0, first.1));
-            pieces.push(square(last.0, last.1));
+            cap(first, points[1], half)?;
+            cap(last, points[points.len() - 2], half)?;
         }
         4 => {
-            // Each extension runs from its end away from the path.
-            cap(first, points[1], bgn_extn, false)?;
-            cap(last, points[points.len() - 2], end_extn, true)?;
+            cap(first, points[1], bgn_extn)?;
+            cap(last, points[points.len() - 2], end_extn)?;
         }
         1 => {
             return Err(Error::RoundEndPath {

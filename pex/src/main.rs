@@ -15,13 +15,15 @@
 //! ```
 //!
 //! The layout is the [JSON form](pex::layout::Layout::from_json) of the
-//! model, a `.json` file, or a binary GDSII stream, a `.gds` file, read
+//! model, or a binary GDSII stream, a `.gds` file, read
 //! by [`pex::gds`] against the stackup and a
 //! [layer map](pex::gds::LayerMap), a JSON or TOML document by its
 //! extension: the stream's top cell, or the cell `--cell` names, kept
 //! to the window `--window` gives in micrometres. What the stream draws
 //! that the model takes neither is a warning on the standard error, by
-//! layer and datatype. The stackup is a JSON or TOML stackup document,
+//! layer and datatype. A file of any other name is read as the JSON
+//! form, which takes none of `--layer-map`, `--cell` and `--window`.
+//! The stackup is a JSON or TOML stackup document,
 //! by its extension. At least one output is named. The dielectric is one
 //! homogeneous permittivity, with the dielectric open or bounded below by
 //! a ground plane at `z` micrometres, or the slabs of the stackup, under a
@@ -79,7 +81,7 @@ USAGE:
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
-    --layout <file>        The layout model in its JSON form (.json), or a binary GDSII stream (.gds)
+    --layout <file>        The layout model in its JSON form (any name but .gds), or a binary GDSII stream (.gds)
     --stackup <file>       A stackup document, JSON or TOML by its extension
     --layer-map <file>     The layer map of a GDSII stream: via layers, label layers, pins, JSON or TOML
     --cell <name>          The cell of the stream to read; without it, the only cell no other references
@@ -312,8 +314,8 @@ fn stackup(path: &Path) -> Result<Stackup, Fault> {
     .map_err(Fault::Stackup)
 }
 
-/// The layout at `path`: the JSON form of the model for a `.json`
-/// file, or a GDSII stream for a `.gds` file, read against the stackup
+/// The layout at `path`: a GDSII stream for a `.gds` file, or else the
+/// JSON form of the model. A stream is read against the stackup
 /// with the layer map at `map` when one is named, the cell `cell`
 /// names over the one the map names, and the window `window` gives over
 /// the one of the map. The warnings of the stream come back with the
@@ -326,12 +328,6 @@ fn layout(
     window: Option<&str>,
 ) -> Result<(Layout, Vec<gds::Warning>), Fault> {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some("json") => {
-            let text = read(path)?;
-            Layout::from_json(&text)
-                .map(|layout| (layout, Vec::new()))
-                .map_err(Fault::Layout)
-        }
         Some("gds") => {
             let bytes = fs::read(path).map_err(|source| Fault::Read {
                 path: path.to_owned(),
@@ -354,10 +350,25 @@ fn layout(
                 .map_err(Fault::Gds)?;
             Ok((read.layout, read.warnings))
         }
-        _ => Err(Fault::Usage(format!(
-            "the layout {} is neither a .json nor a .gds file",
-            path.display()
-        ))),
+        _ => {
+            let stray = [
+                ("--layer-map", map.is_some()),
+                ("--cell", cell.is_some()),
+                ("--window", window.is_some()),
+            ]
+            .into_iter()
+            .find(|(_, given)| *given);
+            if let Some((flag, _)) = stray {
+                return Err(Fault::Usage(format!(
+                    "{flag} goes with a .gds layout, not with {}",
+                    path.display()
+                )));
+            }
+            let text = read(path)?;
+            Layout::from_json(&text)
+                .map(|layout| (layout, Vec::new()))
+                .map_err(Fault::Layout)
+        }
     }
 }
 

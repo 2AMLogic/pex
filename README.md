@@ -54,7 +54,8 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
 [layer map](pex/src/gds.rs) that gives the via layers their GDS layers,
 the label layers whose texts name nets and bind ports, the cell to read
 and a window; what the stream draws that the model takes neither is a
-warning by layer and datatype. The pipeline solves the capacitance
+warning by layer and datatype. A layout of any other name is read as the
+JSON form, which takes none of `--layer-map`, `--cell` and `--window`. The pipeline solves the capacitance
 densely, so a layout of more than 8192 panels is refused by name.
 
 ## Why build this
