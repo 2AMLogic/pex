@@ -174,8 +174,8 @@ pub enum LayerError {
     ConductivityNotPositive(f64),
     /// The real part of `eps_r` is not positive.
     RealPermittivityNotPositive(f64),
-    /// The imaginary part of `eps_r` is below zero.
-    ImaginaryPermittivityNegative(f64),
+    /// The imaginary part of `eps_r` is not zero, of either sign.
+    ImaginaryPermittivityNotZero(f64),
     /// The layer has neither `material` nor `eps_r`.
     NeitherMaterialNorPermittivity,
     /// The layer has a `material` and no `eps_r`, and `pex` resolves no
@@ -355,10 +355,10 @@ fn dielectrics(
                 LayerError::RealPermittivityNotPositive(re),
             ));
         }
-        if !(im.is_finite() && im >= 0.0) {
+        if im != 0.0 {
             return Err(layer_error(
                 &name,
-                LayerError::ImaginaryPermittivityNegative(im),
+                LayerError::ImaginaryPermittivityNotZero(im),
             ));
         }
         let conductivity_s_per_m = match conductivity_s_m {
@@ -369,12 +369,7 @@ fn dielectrics(
                     LayerError::ConductivityNotPositive(sigma),
                 ));
             }
-            None => {
-                if material.is_some() {
-                    non_conducting_material_layers.push(name.clone());
-                }
-                0.0
-            }
+            None => 0.0,
         };
         let (z_bottom_um, thickness_um) = match thickness {
             None if index == 0 => {
@@ -407,6 +402,9 @@ fn dielectrics(
         height = z_bottom_um + thickness_um;
         if !height.is_finite() {
             return Err(layer_error(&name, LayerError::HeightNotFinite));
+        }
+        if material.is_some() && conductivity_s_m.is_none() {
+            non_conducting_material_layers.push(name.clone());
         }
         dielectrics.push(DielectricLayer {
             z_bottom_um,
@@ -583,7 +581,7 @@ impl fmt::Display for LayerError {
             LayerError::RealPermittivityNotPositive(value) => {
                 write!(f, "`eps_r` must have a real part > 0, got {value}")
             }
-            LayerError::ImaginaryPermittivityNegative(value) => write!(
+            LayerError::ImaginaryPermittivityNotZero(value) => write!(
                 f,
                 "`eps_r` must have an imaginary part of 0, got {value}: pex carries no \
                  dielectric loss"
@@ -1157,6 +1155,23 @@ cut_width_um = 0.2
     }
 
     #[test]
+    fn r5_a_positive_imaginary_part_is_refused_with_or_without_a_conductivity() {
+        // Silicon writes a conductivity and oxide does not.
+        for (index, name) in [(0, "silicon"), (1, "oxide")] {
+            for im in [f64::MIN_POSITIVE, 1e-9, 0.1, 5.0] {
+                let text = edited(FILE, |document| {
+                    document["layers"][index]["eps_r"] = json!([3.9, im])
+                });
+                layer_error(
+                    refused(&text),
+                    name,
+                    LayerError::ImaginaryPermittivityNotZero(im),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn r5_a_negative_imaginary_part_is_refused_with_or_without_a_conductivity() {
         for (index, name) in [(0, "silicon"), (1, "oxide")] {
             let text = edited(FILE, |document| {
@@ -1165,7 +1180,7 @@ cut_width_um = 0.2
             layer_error(
                 refused(&text),
                 name,
-                LayerError::ImaginaryPermittivityNegative(-0.01),
+                LayerError::ImaginaryPermittivityNotZero(-0.01),
             );
         }
         assert_eq!(

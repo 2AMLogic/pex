@@ -173,10 +173,11 @@ may also write zero. A reader never meets `resistivity_ohm_cm`.
 positive, as it must be on a slab `pex` loads (`stackup.rs:543`) and in a
 medium `pex` builds (`stratified.rs:143-149`). The file asks only that `re`
 be finite, so that refusal is `pex`'s own. `im` must be zero, of either
-sign: a layer whose `im` is below zero is refused.
+sign: a layer whose `im` is not zero is refused. One below zero is a loss
+`pex` cannot carry; one above zero the file itself forbids.
 
 So a dielectric loss and a conductivity never meet in a `Stackup` a reader
-builds. A layer with `im` below zero is refused whatever else it writes. A
+builds. A layer with `im` not zero is refused whatever else it writes. A
 layer with `im` of zero and a `conductivity_s_m` solves with conduction
 alone.
 
@@ -243,7 +244,9 @@ A reader refuses every document the file says a reader refuses:
   `eps_r`.
 
 A reader also refuses two layers of `pex`'s own: one whose `im` is below
-zero, and one whose `re` is not positive (R5).
+zero, and one whose `re` is not positive (R5). The file allows the first and
+says nothing against the second. An `im` above zero is refused too, as the
+file requires.
 
 A layer's `name` serves one purpose in `pex`: naming the layer in a refusal.
 `DielectricLayer` has no name.
@@ -302,11 +305,11 @@ stays as proposed: optional, SI, left out when there is no conduction. Only
 `solve_admittance` at a positive frequency does anything with it (R9).
 
 **4. `eps_r` with an imaginary part, next to a conductivity: `agree`.**
-`pex`'s reader rule is R5: a layer whose `im` is below zero is refused, not
+`pex`'s reader rule is R5: a layer whose `im` is not zero is refused, not
 read as `re` with the loss dropped, because a reader does not read past a
 value the file writes; `im` of zero is read as a real permittivity. With
 that rule the two losses never meet in a `pex` stack, so there is no case of
-one winning: a layer with `im` below zero is refused whatever its
+one winning: a layer with `im` not zero is refused whatever its
 `conductivity_s_m`, and a layer with `im` of zero and a conductivity solves
 with conduction alone. Version 1 has no need to forbid both on one layer.
 The rule is a limit of `pex`, to be lifted in `pex` if ever, not a fault in
