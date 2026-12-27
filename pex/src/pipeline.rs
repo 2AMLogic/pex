@@ -41,10 +41,11 @@
 //!
 //! # Names
 //!
-//! A pin is a node, and no two pins share a name, which
-//! [`Layout::resolve`] checks. A pin named like an unknown of a net,
-//! `<net>:<layer>:<k>` with a net of the layout, a conductor layer of the
-//! stackup and a number, would be that node too, so it is
+//! A pin is a node under its
+//! [`node_name`](crate::layout::Pin::node_name), and no two pins share
+//! one, which [`Layout::resolve`] checks. A node named like an unknown of
+//! a net, `<net>:<layer>:<k>` with a net of the layout, a conductor layer
+//! of the stackup and a number, would be that node too, so it is
 //! [`Error::PinNamesACell`] before anything is meshed. The SPICE node
 //! names are the writer's rule of the pin names and are checked there.
 //!
@@ -369,6 +370,14 @@ pub enum Code {
     TooFewPins,
 }
 
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooFewPins => "too_few_pins",
+        })
+    }
+}
+
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.code {
@@ -423,8 +432,8 @@ pub enum Error {
     /// [`Layout::resolve`] refused the layout, or the etch bias could not
     /// be applied to a sheet.
     Layout(layout::Error),
-    /// A pin is named `pin`, `<net>:<layer>:<k>`, the name of an unknown of
-    /// a net.
+    /// The node name of a pin is `pin`, `<net>:<layer>:<k>`, the name of an
+    /// unknown of a net.
     PinNamesACell { pin: String },
     /// The panel mesh could not be cut.
     Mesh(capacitance::Error),
@@ -447,7 +456,8 @@ impl fmt::Display for Error {
             Self::Layout(error) => write!(f, "{error}"),
             Self::PinNamesACell { pin } => write!(
                 f,
-                "pin {pin:?} is named like an unknown of a net, `<net>:<layer>:<k>`: rename it"
+                "the node name of a pin, {pin:?}, is that of an unknown of a net, \
+                 `<net>:<layer>:<k>`: rename it"
             ),
             Self::Mesh(error) => write!(f, "{error}"),
             Self::TooManyPanels { panels, limit } => write!(
@@ -537,8 +547,9 @@ pub fn extract(
     })
 }
 
-/// Refuses a pin named like an unknown of a net, `<net>:<layer>:<k>` with
-/// a net of the layout, a conductor layer of the stackup and a number.
+/// Refuses a pin whose node name is that of an unknown of a net,
+/// `<net>:<layer>:<k>` with a net of the layout, a conductor layer of the
+/// stackup and a number.
 fn check_pin_names(nets: &Nets<'_>, stackup: &Stackup) -> Result<(), Error> {
     let net_names: HashSet<&str> = nets.nets().iter().map(|net| net.name.as_str()).collect();
     let layer_names: HashSet<&str> = stackup
@@ -547,13 +558,12 @@ fn check_pin_names(nets: &Nets<'_>, stackup: &Stackup) -> Result<(), Error> {
         .map(|layer| layer.name.as_str())
         .collect();
     for pin in nets.nets().iter().flat_map(Net::pins) {
-        let mut parts = pin.name.splitn(3, ':');
+        let node = pin.node_name();
+        let mut parts = node.splitn(3, ':');
         if let (Some(net), Some(layer), Some(k)) = (parts.next(), parts.next(), parts.next()) {
             if net_names.contains(net) && layer_names.contains(layer) && k.parse::<usize>().is_ok()
             {
-                return Err(Error::PinNamesACell {
-                    pin: pin.name.clone(),
-                });
+                return Err(Error::PinNamesACell { pin: node });
             }
         }
     }

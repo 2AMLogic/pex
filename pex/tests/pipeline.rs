@@ -798,6 +798,19 @@ fn a_pin_named_like_an_unknown_and_a_bad_threshold_are_refused() {
     netted.pins[0].name = "in:M1:x".into();
     netted.pins[3].name = "in:M3:0".into();
     assert!(pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).is_ok());
+    // The node name is checked, not the pin's own name: the pin `0` of an
+    // instance under a path that spells a net and a layer is refused, and a
+    // pin whose own name spells an unknown is not, as its node lies under
+    // the path of its instance.
+    netted.pins[0] = instance("0", &["in:M1"], Direction::Input, "M1", 0.5, 0.5);
+    assert_eq!(
+        pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).unwrap_err(),
+        Error::PinNamesACell {
+            pin: "in:M1:0".into()
+        }
+    );
+    netted.pins[0] = instance("in:M1:0", &["U1"], Direction::Input, "M1", 0.5, 0.5);
+    assert!(pex::pipeline::extract(&netted, &stackup(0.0), &dielectric(), &options()).is_ok());
     // A short, and a threshold that is not a number.
     let mut nan = options();
     nan.threshold_s = f64::NAN;
@@ -1339,19 +1352,131 @@ fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
     ]);
     assert!(!ok && stderr.contains("a short"), "{stderr}");
     assert!(!dir.exists("out.spef") && !dir.exists("out.json"));
-    // A file that cannot be written takes the files before it with it.
+    // A destination that cannot be written leaves every file as it was:
+    // the file staged before it is not published, an existing file of that
+    // name stays, and no staging file is left behind.
+    fs::write(dir.path("existing.spef"), "old\n").unwrap();
     let (ok, stderr) = dir.pex(&[
         "--layout",
         "layout.json",
         "--stackup",
         "stackup.json",
         "--spef",
-        "out.spef",
+        "existing.spef",
         "--spice",
         "no-dir/out.spice",
         "--epsilon-r",
         "3.9",
     ]);
     assert!(!ok && stderr.contains("cannot write"), "{stderr}");
-    assert!(!dir.exists("out.spef"));
+    assert_eq!(
+        fs::read_to_string(dir.path("existing.spef")).unwrap(),
+        "old\n"
+    );
+    assert!(!dir.exists("no-dir/out.spice"));
+    let leftovers: Vec<String> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Two outputs, or an output and an input, are not one file.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "same",
+        "--json",
+        "./same",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(!ok && stderr.contains("name the same file"), "{stderr}");
+    assert!(!dir.exists("same"));
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "layout.json",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(!ok && stderr.contains("name the same file"), "{stderr}");
+    assert_eq!(fs::read_to_string(dir.path("layout.json")).unwrap(), JSON);
+}
+
+/// The model without the port `out`: the net `out` keeps its one instance
+/// pin, so it has no network.
+const ONE_PIN_JSON: &str = r#"{ "dbu_um": 0.001,
+    "shapes": [
+      { "layer": "M1", "net": "in",  "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
+      { "layer": "M2", "net": "in",  "outline": [[8000, 0], [20000, 0], [20000, 2000], [8000, 2000]] },
+      { "layer": "M2", "net": "out", "outline": [[12000, 4000], [22000, 4000], [22000, 6000], [12000, 6000]] }
+    ],
+    "cuts": [ { "via": 0, "centre": [9000, 1000] } ],
+    "pins": [
+      { "name": "in",  "kind": "port",     "direction": "input",  "layer": "M1",
+        "min": [500, 500],     "max": [1500, 1500] },
+      { "name": "A",   "kind": "instance", "path": ["U1"], "direction": "input",
+        "layer": "M2", "min": [18500, 500], "max": [19500, 1500] },
+      { "name": "Z",   "kind": "instance", "path": ["U1"], "direction": "output",
+        "layer": "M2", "min": [12500, 4500], "max": [13500, 5500] }
+    ]
+  }"#;
+
+#[test]
+fn the_command_names_a_net_it_leaves_out_on_stderr() {
+    let dir = Directory::new("warning");
+    fs::write(dir.path("one_pin.json"), ONE_PIN_JSON).unwrap();
+    // A SPEF file alone: no JSON summary carries the warning, so the
+    // command prints it, and the net is in no block.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "one_pin.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "out.spef",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("pex: warning: too_few_pins: net `out` has 1 pin and no network"),
+        "{stderr}"
+    );
+    let spef = fs::read_to_string(dir.path("out.spef")).unwrap();
+    assert!(
+        spef.contains("*D_NET in ") && !spef.contains("*D_NET out "),
+        "{spef}"
+    );
+    // A SPICE subcircuit alone names it the same way.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "one_pin.json",
+        "--stackup",
+        "stackup.json",
+        "--spice",
+        "out.spice",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("too_few_pins: net `out`"), "{stderr}");
+    // A layout with every net extracted prints no warning.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "layout.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "all.spef",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
 }

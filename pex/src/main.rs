@@ -30,16 +30,21 @@
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
 //!
-//! Every file is written once the extraction is over, so a layout that
-//! fails, above the dense panel limit or on any other fault, leaves no
-//! output behind. The exit status is 0, 1 for a layout that is refused or
-//! a file that cannot be written, and 2 for a wrong command line.
+//! Every file is written once the extraction is over, through a staging
+//! file beside it, so a layout that fails, above the dense panel limit or
+//! on any other fault, leaves no output behind and a file that cannot be
+//! written leaves every existing file as it was. The outputs are to be
+//! distinct files, and none of them an input. A net with no pin or with
+//! one is in no file and is named in a warning on the standard error,
+//! whatever outputs are asked for. The exit status is 0, 1 for a layout
+//! that is refused or a file that cannot be written, and 2 for a wrong
+//! command line.
 
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use pex::capacitance::{
@@ -371,16 +376,38 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     let missing = |flag: &str| Fault::Usage(format!("{flag} is needed"));
     let layout_path = args.layout.clone().ok_or_else(|| missing("--layout"))?;
     let stackup_path = args.stackup.clone().ok_or_else(|| missing("--stackup"))?;
-    if args.spef.is_none() && args.spice.is_none() && args.json.is_none() {
+    let outputs = [
+        ("--spef", &args.spef),
+        ("--spice", &args.spice),
+        ("--json", &args.json),
+    ];
+    if outputs.iter().all(|(_, path)| path.is_none()) {
         return Err(Fault::Usage(
             "an output is needed: --spef, --spice or --json".to_owned(),
         ));
+    }
+    let mut named: Vec<(&str, &Path)> =
+        vec![("--layout", &layout_path), ("--stackup", &stackup_path)];
+    for (flag, path) in outputs
+        .iter()
+        .filter_map(|(flag, path)| path.as_ref().map(|path| (*flag, path)))
+    {
+        if let Some((first, _)) = named.iter().find(|(_, other)| same_file(other, path)) {
+            return Err(Fault::Usage(format!(
+                "{flag} and {first} name the same file, {}: each is to be its own",
+                path.display()
+            )));
+        }
+        named.push((flag, path));
     }
     let layout = Layout::from_json(&read(&layout_path)?).map_err(Fault::Layout)?;
     let stackup = stackup(&stackup_path)?;
     let dielectric = dielectric(&args, &stackup)?;
     let extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
         .map_err(Fault::Extract)?;
+    for warning in &extraction.summary.warnings {
+        eprintln!("pex: warning: {}: {warning}", warning.code);
+    }
 
     let mut files = Vec::new();
     if let Some(path) = &args.spef {
@@ -397,24 +424,48 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         let text = extraction.json().map_err(Fault::Json)?;
         files.push((path.clone(), text));
     }
-    write(&files)
+    publish(&files)
 }
 
-/// Writes the `files`, and removes those it wrote when one of them cannot
-/// be, so that no partial output is left behind.
-fn write(files: &[(PathBuf, String)]) -> Result<(), Fault> {
-    let mut written = Vec::new();
+/// Whether two paths name one file, as far as their components go: a
+/// leading `.` aside, which is not part of the name.
+fn same_file(a: &Path, b: &Path) -> bool {
+    named(a).eq(named(b))
+}
+
+/// The components of `path` that name it.
+fn named(path: &Path) -> impl Iterator<Item = Component<'_>> {
+    path.components().filter(|part| *part != Component::CurDir)
+}
+/// Writes the `files` through a staging file beside each, renamed into
+/// place once every one is staged: a destination that cannot be written
+/// leaves every existing file as it was and no staging file behind.
+fn publish(files: &[(PathBuf, String)]) -> Result<(), Fault> {
+    let mut staged = Vec::with_capacity(files.len());
     for (path, text) in files {
-        if let Err(source) = fs::write(path, text) {
-            for path in &written {
-                let _ = fs::remove_file(path);
+        let temp = path.parent().unwrap_or_else(|| Path::new("")).join(format!(
+            ".pex-{}-{}.tmp",
+            std::process::id(),
+            staged.len()
+        ));
+        match fs::write(&temp, text) {
+            Ok(()) => staged.push((temp, path)),
+            Err(source) => {
+                for (temp, _) in &staged {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(Fault::Write {
+                    path: path.clone(),
+                    source,
+                });
             }
-            return Err(Fault::Write {
-                path: path.to_owned(),
-                source,
-            });
         }
-        written.push(path.clone());
+    }
+    for (temp, path) in &staged {
+        fs::rename(temp, path).map_err(|source| Fault::Write {
+            path: (*path).clone(),
+            source,
+        })?;
     }
     Ok(())
 }
