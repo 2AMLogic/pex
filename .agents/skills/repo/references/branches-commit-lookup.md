@@ -6,11 +6,10 @@ Arm 4 keys on the **branch's own
 name** as the PR head, which misses a review/scratch branch that tracks
 *someone else's* PR head — the motivating case is a local `pr-<N>-review`-style
 branch checked out to review PR #N, where PR #N was itself opened from a
-differently-named branch (e.g. `fix/...`). Once that PR squash-merges, the
-review branch matches none of arms 1–4: `<default>` has moved on so the trees
-differ, `git cherry` reports `+` (a squash never patch-id matches), and no PR
-was ever opened from the review branch's own head name — yet the work is fully
-landed.
+differently-named branch (e.g. `fix/...`). After a squash and subsequent
+edits, the local checks may find no matching tree. Arm 4 can also miss
+because the PR used the contributor's branch name. In that case look up the
+reviewed commit itself.
 
 ## The lookup
 

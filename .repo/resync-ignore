@@ -1,9 +1,13 @@
 # PR #151 patches v0.31.11's branch-pruning transaction. Remove these pins
-# once a Repo Skills release verifies the reviewed default tip at deletion.
+# once a release verifies exact containment and pins the default tip at deletion.
 .claude/commands/repo/branches.md
 .agents/skills/repo-branches/SKILL.md
+.claude/commands/repo/reset.md
+.agents/skills/repo-reset/SKILL.md
 .claude/skills/repo/references/branches-deletion.md
 .agents/skills/repo/references/branches-deletion.md
+.claude/skills/repo/references/branches-commit-lookup.md
+.agents/skills/repo/references/branches-commit-lookup.md
 
 # PR #151 patches v0.31.11's Antigravity SessionStart hook. Remove these pins
 # once the release installed here includes the fix from 2AMLogic/repo#1610.
@@ -14,7 +18,10 @@
 
 # PR #151 patches v0.31.11's update-landing recipe. Remove these pins once a
 # Repo Skills release keeps each run's footprint lists private, verifies the
-# created commit and previews `would sync` overwrites.
+# created commit, preserves concurrent commits and existing branches, and
+# previews `would sync` overwrites.
+.claude/commands/repo/update-tools.md
+.agents/skills/repo-update-tools/SKILL.md
 .claude/skills/repo/references/update-tools-landing.md
 .agents/skills/repo/references/update-tools-landing.md
 .claude/skills/repo/references/update-tools-update.md

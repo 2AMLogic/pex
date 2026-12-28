@@ -67,6 +67,11 @@ class RepoSkillsTest(unittest.TestCase):
         resolver = bash_block(BRANCHES, "**Resolve both refs")
         return self.run_command("bash", input_text=resolver).stdout.split()
 
+    def tree_check(self, path, arm, topic, default):
+        block = bash_block(path, f"**Arm {arm} —")
+        block = block.replace("<branch-sha>", topic).replace("<default-sha>", default)
+        return self.run_command("bash", input_text=block, check=False)
+
     def squash_topic(self):
         self.git("commit", "-qm", "Base", "--allow-empty")
         self.base_sha = self.git("rev-parse", DEFAULT_REF)
@@ -79,9 +84,7 @@ class RepoSkillsTest(unittest.TestCase):
         self.git("commit", "-qm", "Squash topic")
         topic_sha, default_sha = self.reviewed_tips()
         self.assertNotEqual(topic_sha, default_sha)
-        proof = bash_block(BRANCHES, "**Arm 1 — tree containment**")
-        proof = proof.replace("<branch-sha>", topic_sha).replace("<default-sha>", default_sha)
-        self.run_command("bash", input_text=proof)
+        self.tree_check(BRANCHES, 1, topic_sha, default_sha).check_returncode()
         return topic_sha, default_sha
 
     def prune(self, topic_sha, default_sha, *, flag="-D", source="local", setup=""):
@@ -175,9 +178,25 @@ class RepoSkillsTest(unittest.TestCase):
         (block,) = [block for block in blocks if marker in block]
         return textwrap.dedent(block)
 
-    def landing_block(self, snapshot, marker):
+    def landing_block(self, snapshot, marker, setup=""):
         block = self.landing_source(marker).replace("<snapshot-dir>", snapshot)
-        return self.run_command("bash", input_text=block, check=False)
+        block = block.replace("<tool>", "repo").replace("<new>", "0.31.11")
+        return self.run_command("bash", input_text=setup + "\n" + block, check=False)
+
+    def prepare_landing(self, shape, staged=False):
+        land, snapshot = self.landing_run()
+        branch = {"default": "main", "feature": "feature/topic", "tooling": "tooling/update-repo"}[shape]
+        if branch != "main":
+            self.git("-C", str(land), "switch", "-qc", branch)
+        apply = land
+        if staged:
+            apply = land / ".git/staging"
+            self.git("-C", str(land), "worktree", "add", "-q", "--detach", str(apply))
+        (apply / "helper").write_text("Update\n")
+        self.git("-C", str(apply), "add", "helper")
+        Path(snapshot, "changed.txt").write_text("helper\n")
+        self.env.update(APPLY=str(apply), LAND_SHAPE=shape, CUR=branch, BRANCH=branch)
+        return land, apply, snapshot
 
     def test_overlapping_updates_keep_private_footprints(self):
         runs = []
@@ -201,16 +220,13 @@ class RepoSkillsTest(unittest.TestCase):
     def test_landing_refuses_a_commit_that_differs_from_the_footprint(self):
         for shape in ("default", "feature", "tooling"):
             with self.subTest(shape=shape):
-                land, snapshot = self.landing_run()
-                base = self.git("-C", str(land), "rev-parse", "main")
-                (land / "shared-helper").write_text("Update\n")
-                self.git("-C", str(land), "add", "shared-helper")
-                Path(snapshot, "changed.txt").write_text("release-metadata\nshared-helper\n")
-                self.env["LAND_SHAPE"] = shape
+                land, _, snapshot = self.prepare_landing(shape)
+                base = self.git("-C", str(land), "rev-parse", "HEAD")
+                Path(snapshot, "changed.txt").write_text("helper\nrelease-metadata\n")
                 result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("nothing was committed", result.stderr)
-                self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), base)
 
     def test_patch_equivalence_gives_no_verdict_across_a_merge(self):
         def commit(name, content):
@@ -239,11 +255,41 @@ class RepoSkillsTest(unittest.TestCase):
         self.assertTrue(cherry and all(line.startswith("- ") for line in cherry), cherry)
         for path in BRANCHES_COPIES:
             with self.subTest(path=path):
-                block = bash_block(path, "**Arm 3")
-                block = block.replace("<branch-sha>", topic_sha).replace("<default-sha>", default_sha)
-                result = self.run_command("bash", input_text=block, check=False)
+                result = self.tree_check(path, 3, topic_sha, default_sha)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
+
+    def test_whitespace_patch_equivalence_preserves_the_only_topic_ref(self):
+        data = self.repo / "state"
+        data.write_text("idle\n")
+        self.git("add", "state")
+        self.git("commit", "-qm", "Base")
+        self.git("switch", "-qc", "topic")
+        data.write_text("data out\n")
+        self.git("commit", "-qam", "Topic change")
+        self.git("switch", "-q", "main")
+        data.write_text("dataout\n")
+        self.git("commit", "-qam", "Different main change")
+        topic, default = self.reviewed_tips()
+        self.assertEqual(self.git("cherry", default, topic), f"- {topic}")
+        for path in BRANCHES_COPIES:
+            with self.subTest(path=path):
+                for arm in (1, 2, 3):
+                    proof = self.tree_check(path, arm, topic, default)
+                    self.assertNotEqual(proof.returncode, 0, f"arm {arm} authorized deletion")
+                self.assertEqual(self.git("for-each-ref", "--contains", topic, "--format=%(refname)"), TOPIC_REF)
+
+    def test_historical_tree_match_recognizes_a_squash_after_a_later_edit(self):
+        topic, _ = self.squash_topic()
+        (self.repo / "change").write_text("Later edit\n")
+        self.git("commit", "-qam", "Edit after squash")
+        default = self.git("rev-parse", DEFAULT_REF)
+        for path in BRANCHES_COPIES:
+            with self.subTest(path=path):
+                for arm in (1, 2):
+                    self.assertNotEqual(self.tree_check(path, arm, topic, default).returncode, 0)
+                self.tree_check(path, 3, topic, default).check_returncode()
+        self.prune(topic, default).check_returncode()
 
     def test_preview_names_every_overwritten_file(self):
         report = re.search(r"^report\(\) \{.*?^\}", RESYNC.read_text(encoding="utf-8"), re.S | re.M)[0]
@@ -270,29 +316,120 @@ class RepoSkillsTest(unittest.TestCase):
                     [".claude/commands/repo/audit.md", "scripts/tool.sh", "roles/guide.md"],
                 )
 
+    def install_widening_hook(self, land):
+        hook = land / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho record > release-record\ngit add release-record\n")
+        hook.chmod(0o755)
+
     def test_landing_undoes_a_commit_that_a_hook_widened(self):
         for shape, staged in (("default", False), ("feature", False), ("tooling", False), ("tooling", True)):
             with self.subTest(shape=shape, staged=staged):
-                land, snapshot = self.landing_run()
-                base = self.git("-C", str(land), "rev-parse", "main")
-                apply = land
-                if staged:
-                    apply = land / ".git/staging"
-                    self.git("-C", str(land), "worktree", "add", "-q", "--detach", str(apply))
-                hook = land / ".git/hooks/pre-commit"
-                hook.parent.mkdir(exist_ok=True)
-                hook.write_text("#!/bin/sh\necho record > release-record\ngit add release-record\n")
-                hook.chmod(0o755)
-                (apply / "helper").write_text("Update\n")
-                self.git("-C", str(apply), "add", "helper")
-                Path(snapshot, "changed.txt").write_text("helper\n")
-                self.env.update(APPLY=str(apply), LAND_SHAPE=shape, BRANCH="main", CUR="main")
+                land, apply, snapshot = self.prepare_landing(shape, staged)
+                base = self.git("-C", str(land), "rev-parse", "HEAD")
+                self.install_widening_hook(land)
                 result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("was undone", result.stderr)
                 self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
                 self.assertEqual(self.git("-C", str(apply), "rev-parse", "HEAD"), base)
                 self.assertTrue((apply / "helper").exists())
+
+    def test_default_landing_keeps_a_pre_existing_temporary_branch(self):
+        land, _, snapshot = self.prepare_landing("default")
+        temp_branch = "tooling/update-repo-0.31.11"
+        self.git("-C", str(land), "branch", temp_branch)
+        base = self.git("-C", str(land), "rev-parse", "HEAD")
+        result = self.landing_block(snapshot, 'LAND_SHAPE" = "default"')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("-C", str(land), "branch", "--show-current"), "main")
+        for ref in ("main", temp_branch):
+            self.assertEqual(self.git("-C", str(land), "rev-parse", ref), base)
+        self.assertEqual(self.git("-C", str(land), "diff", "--cached", "--name-only"), "helper")
+
+    def test_landing_preserves_a_concurrent_editor_commit(self):
+        for shape in ("feature", "tooling"):
+            for when in ("before", "after", "rollback"):
+                with self.subTest(shape=shape, when=when):
+                    land, _, snapshot = self.prepare_landing(shape)
+                    base = self.git("-C", str(land), "rev-parse", "HEAD")
+                    # Schedule an ordinary editor commit before/after git commit or
+                    # between the recipe's verification and its rollback transaction.
+                    if when == "rollback":
+                        self.install_widening_hook(land)
+                    setup = '''editor_commit() {
+                      echo note > "$LAND/notes"
+                      command git -C "$LAND" add notes &&
+                        env -u GIT_REFLOG_ACTION git -C "$LAND" commit --only -qm "Editor" -- notes &&
+                        command git -C "$LAND" rev-parse HEAD > "$LAND/.git/editor-tip"
+                    }
+                    git() {
+                      if [[ " $* " == *" commit -m "* ]]; then
+                        if [[ $when = before ]]; then editor_commit || return 1; fi
+                        command git "$@" || return 1
+                        if [[ $when = after ]]; then editor_commit || return 1; fi
+                      else
+                        if [[ $when = rollback && " $* " == *" update-ref "* ]]; then editor_commit || return 1; fi
+                        command git "$@"
+                      fi
+                    }'''
+                    self.env["when"] = when
+                    result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"', setup)
+                    editor = (land / ".git/editor-tip").read_text().strip()
+                    self.assertEqual(self.git("-C", str(land), "show", f"{editor}:notes"), "note")
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(self.git("-C", str(land), "rev-parse", self.env["BRANCH"]), editor)
+                    if when == "before":
+                        self.assertIn("was undone", result.stderr)
+                        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD^"), base)
+                        self.assertEqual(self.git("-C", str(land), "diff", "--cached", "--name-only"), "helper")
+                    else:
+                        expected = "Kept the history" if when == "after" else "Could not undo"
+                        self.assertIn(expected, result.stderr)
+                        self.assertEqual(self.git("-C", str(land), "show", "HEAD^:helper"), "Update")
+
+    def test_landing_keeps_an_ambiguous_post_commit_hook_write(self):
+        land, _, snapshot = self.prepare_landing("feature")
+        hook = land / ".git/hooks/post-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            "test -e notes && exit 0\n"
+            "echo record > notes\n"
+            'git add notes && git commit -qm "$MSG"\n'
+        )
+        hook.chmod(0o755)
+        result = self.landing_block(snapshot, 'LAND_SHAPE" = "feature"')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Kept the history", result.stderr)
+        self.assertEqual(self.git("-C", str(land), "show", "HEAD:notes"), "record")
+        self.assertEqual(self.git("-C", str(land), "show", "HEAD^:helper"), "Update")
+
+    def test_failed_default_switch_or_merge_keeps_the_update_branch(self):
+        for operation in ("switch", "merge"):
+            with self.subTest(operation=operation):
+                land, _, snapshot = self.prepare_landing("default")
+                self.env["operation"] = operation
+                base = self.git("-C", str(land), "rev-parse", "main")
+                setup = '''git() {
+                    if [[ "$operation" = switch && " $* " == *" switch --no-guess "* ]] ||
+                       [[ "$operation" = merge && " $* " == *" merge --ff-only "* ]]; then
+                      return 1
+                    fi
+                    command git "$@"
+                }'''
+                result = self.landing_block(snapshot, 'LAND_SHAPE" = "default"', setup)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+                self.assertEqual(self.git("-C", str(land), "show", "tooling/update-repo-0.31.11:helper"), "Update")
+
+    def test_landing_fast_forwards_the_verified_staged_commit(self):
+        land, apply, snapshot = self.prepare_landing("tooling", staged=True)
+        base = self.git("-C", str(land), "rev-parse", "main")
+        self.landing_block(snapshot, 'LAND_SHAPE" = "tooling"').check_returncode()
+        self.assertEqual(self.git("-C", str(land), "show", f"{self.env['BRANCH']}:helper"), "Update")
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+        self.assertFalse(apply.exists())
 
     def session_start(self):
         config = json.loads((ROOT / ".agents/hooks.json").read_text())

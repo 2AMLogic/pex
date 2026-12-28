@@ -159,7 +159,7 @@ SAFE TO DELETE (32 branches):      [tag = which step-5 check cleared it]
     fix/88-null-deref — landed (squash), content-verified (merge-tree)
     ...
   Closed issue branches: 3
-    feature/issue-77 — landed (squash), patch-id equivalent (git cherry)
+    feature/issue-77 — landed, identical tree in default history
   Orphaned automation branches: 14
     wt/agent-3 — no unique commits
 
@@ -185,7 +185,7 @@ fired:
 | `no unique commits` | the branch adds nothing that isn't already reachable elsewhere | 5a (empty) |
 | `landed (squash), content-verified (merge-tree)` | merging it into `<default>` would change nothing | 5b arm 1 |
 | `landed, identical tree` | the branch's tree equals `<default>`'s | 5b arm 2 |
-| `landed (squash), patch-id equivalent (git cherry)` | every commit's patch is already in `<default>` | 5b arm 3 |
+| `landed, identical tree in default history` | the branch's exact tree occurs in the default branch's first-parent history after divergence | 5b arm 3 |
 | `landed (squash), merged PR #N (<date>)` | the forge says a PR from the branch's name merged at the branch's current tip | 5b arm 4 |
 | `landed (squash), merged PR #N via <head-ref> (<date>)` | the branch's tip commit is in a merged PR that arm 4 could not match — one opened from a *different* head, or one whose recorded head is not this tip | 5b arm 4b |
 | `unique work: N commits found nowhere else` | no arm could establish containment | 5b exhausted → KEEP |
@@ -311,32 +311,28 @@ to the exact-match check. Exit 0 (identical trees) is proof of containment.
 git diff --quiet "<default-sha>" "<branch-sha>"
 ```
 
-**Arm 3 — patch-id equivalence** → `landed (squash), patch-id equivalent (git cherry)`
+**Arm 3 — historical tree match** → `landed, identical tree in default history`
 
-The forge-independent squash detector, and the arm that rescues the common case
-arms 1 and 2 cannot: a branch that landed *and* whose files `<default>` has since
-edited, so the trees no longer agree at all.
+A squash may have landed and then been edited on the default branch. Look for
+the candidate's exact tree in the first-parent history unique to the reviewed
+default tip. The tree ID covers file contents, paths and modes together.
 
 ```bash
-# `git cherry` omits merge commits, so it cannot vouch for one (e.g. a unique
-# conflict resolution). Any merge in the range, or a failed count, is no verdict.
-merges=$(git rev-list --merges --count "<default-sha>..<branch-sha>") && [ "$merges" = 0 ] &&
-git cherry "<default-sha>" "<branch-sha>"     # '-' = this patch is already in <default>, '+' = it is not
+set -o pipefail
+tree=$(git rev-parse --verify "<branch-sha>^{tree}") || exit 1
+git rev-list --first-parent --no-commit-header --format=%T "<branch-sha>..<default-sha>" |
+  grep -Fx -- "$tree" >/dev/null
 ```
 
-Containment is proven only when the output is non-empty and **every** line starts
-with `-`. A single `+` means at least one commit's patch is not in `<default>` —
-fall through to arm 4, do not delete. Know the limit: patch-ids are per commit,
-so a branch of *several* commits squashed into one lands as a single patch that
-matches none of them individually and correctly reports `+`. `git cherry` clears
-the single-commit squash (much the commonest case) and stays quiet otherwise; it
-is never a reason to delete on its own.
+A match proves the full snapshot is reachable from the pinned default tip.
+With no match, continue to the forge checks. A `git cherry` match is only a
+hint. Patch IDs ignore whitespace, and `git cherry` omits merge commits.
 
 **Arm 4 — forge merge state** → `landed (squash), merged PR #N (<date>)`
 
 Ask the forge whether a PR opened from the branch's name merged **at the commit
-the branch points to now**. This is the only arm that can clear a branch whose
-content `<default>` has moved past entirely. **One** REST call answers the
+the branch points to now**. The forge can confirm a squash even when unrelated
+files on the default branch prevented an exact tree match. **One** REST call answers the
 containment question and supplies the number and merge date the report tag
 needs — do not put a separate count query in front of it:
 
@@ -388,8 +384,7 @@ output is 5c (`unverifiable: ...`), never SAFE. A tip that did not resolve is
 If no arm establishes containment, the 5a commits would be **permanently
 lost**. Do NOT auto-delete even under `--prune`. Reclassify the branch as
 UNKNOWN, tag it `unique work: N commits found nowhere else`, show the commit
-subjects, and require an explicit per-branch confirmation. No PR and no
-patch-id match is precisely the case the protective default exists for.
+subjects, and require an explicit per-branch confirmation.
 
 **Do NOT "simplify" 5b to `git branch --merged <default>`.** That lists only
 branches whose commits are literal ancestors of `<default>`, which is never true
@@ -481,7 +476,7 @@ To investigate an unknown branch, use its inventory assignment and run: git log 
 ## Notes
 
 - PR/issue lookups need the `gh` CLI and GitHub auth; without them, arms 1–3 of
-  the loss check (`merge-tree`, `diff --quiet`, `git cherry`) still work fully
+  the loss check (`merge-tree`, `diff --quiet`, historical tree comparison) work
   offline — fall back to those, and say so in the report. Do **not** fall back to
   `git branch --merged`: it answers a different question and calls every
   squash-merged branch unsafe

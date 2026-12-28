@@ -299,8 +299,8 @@ that step 4 selected**:
    patch will not re-apply cleanly, stop and report rather than committing the
    loss.
 3. **Commit + land on the checkout step 4 selected — without ever committing
-   straight to the default branch.** Exactly one of three blocks fires, keyed
-   on `$LAND_SHAPE`: `default`, `feature` or `tooling`. **Loom's commit subject
+   straight to the default branch.** The landing block verifies the commit and uses the
+   `$LAND_SHAPE` selected in step 4. **Loom's commit subject
    is not negotiable**: `chore(loom): resync installed Loom to v<new>`; every
    other tool uses `chore(tooling): update <tool> <old>→<new>`.
 
@@ -323,7 +323,7 @@ that step 4 selected**:
    repeal of the rule. Rule 5's prohibition on pushing `$DEFAULT` itself is
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
-4. **Report** the resulting commit (`git -C "$LAND" log --oneline -1`), the
+4. **Report** the verified commit ID printed by the landing block, the
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling`), and — for the two shapes that
    stop at a local commit (`default`, `feature`) — a reminder that it has
@@ -331,7 +331,7 @@ that step 4 selected**:
    shape's PR, once opened, is already shared; report its URL instead of a
    push reminder.
 
-**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the three landing-shape commit blocks.
+**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the commit and landing procedure for all three shapes.
 
 ## Safety Rules
 

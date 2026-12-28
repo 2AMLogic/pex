@@ -68,8 +68,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    Stage **only** those paths — the block's last line — never
    `git add -A`. If `<snapshot-dir>/changed.txt` is empty the installer was
-   a no-op: report "already current" and skip the commit for that tool — the
-   tooling block below does both itself, and on Loom's staged path also drops
+   a no-op. The landing block below reports "already current" and skips the
+   commit. On Loom's staged path it also drops
    the now-idle staging worktree with a plain `worktree remove`, which
    refuses one that is not clean instead of discarding it.
 
@@ -114,14 +114,14 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    leaves them out). Unstage it before the commit (`git -C "$APPLY"
    restore --staged -- <path>`); never let it ride along in the update commit,
    and never widen the staging to `git add -A`. Delete that path's line from
-   `<snapshot-dir>/changed.txt` too: each commit block below refuses a staged
-   set that differs from the list.
+   `<snapshot-dir>/changed.txt` too: the landing block checks the staged paths
+   against that list.
 
 3. **Commit + land on the checkout step 4 selected — without ever committing
    straight to the default branch.**
 
    A confirmed bump is safe to fast-forward-merge into *local* `$DEFAULT` on an
-   unprotected repo (the `default` shape, unchanged below). But when
+   unprotected repo (the `default` shape). But when
    `<this-repo>`'s default branch carries a PR-required ruleset or legacy
    branch protection, that local merge is a dead end: the resulting commit
    cannot be pushed straight to `$DEFAULT`, and the only way out by hand is to
@@ -132,8 +132,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    Loom, in the `--output` staging worktree its resync wrote into, whose
    commit the block below fast-forwards onto the tooling branch — so neither
    local `$DEFAULT` nor the feature branch the run started on is ever written
-   to, and for Loom nor is the primary checkout. Exactly one of the three
-   blocks below fires, keyed on `$LAND_SHAPE`:
+   to, and for Loom nor is the primary checkout. Use the commit subject for the tool being updated.
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -162,108 +161,103 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    because the regex has no sha form. (Companion issue proposing a
    content-based guard: rjwalters/loom#12618.)
 
-   **Shape `default` — unprotected, and on the default branch — the original
-   flow, unchanged:**
+   Run the following in one Bash call with the step 4 checkout variables and
+   the single-line commit subject `$MSG`. The three landing shapes share the
+   same verification of the committed tree and parent.
 
    ```bash
-   if [ "$LAND_SHAPE" = "default" ]; then
-     # On the default branch, and it takes a plain push: commit on a
-     # short-lived branch, then fast-forward merge it in — lands on the
-     # default branch without a straight-to-main commit.
-     git -C "$LAND" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-       || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
-     tmp="tooling/update-<tool>-<new>"
-     git -C "$LAND" checkout -b "$tmp"
-     prev=$(git -C "$LAND" rev-parse HEAD)
-     git -C "$LAND" commit -m "$MSG" \
-       || { echo "ERROR: the commit was refused. The update stays staged on $tmp in $LAND." >&2; exit 1; }
-     # A commit hook can change the index after the check above, so verify what was
-     # actually committed. On mismatch move HEAD back; the changes stay staged.
-     git -C "$LAND" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-       || { git -C "$LAND" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$LAND" rev-parse HEAD)"
-            echo "ERROR: the commit differed from this update's footprint and was undone — '$DEFAULT' was not moved; inspect git -C $LAND status on $tmp." >&2; exit 1; }
-     git -C "$LAND" checkout "$DEFAULT"
-     git -C "$LAND" merge --ff-only "$tmp"
-     git -C "$LAND" branch -d "$tmp"
-   fi
-   ```
+   set -o pipefail
+   fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-   **Shape `feature` — on a feature branch, and no `--branch` was passed:**
+   case "$LAND_SHAPE" in
+     default) land_branch=${DEFAULT:?} ;;
+     feature) land_branch=${CUR:?} ;;
+     tooling) land_branch=${BRANCH:?} ;;
+     uncommitted) exit 0 ;;
+     *) fail "Unknown landing shape '$LAND_SHAPE'." ;;
+   esac
+   land_ref="refs/heads/$land_branch"
+   [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "$land_ref" ] ||
+     fail "The checkout in $LAND moved off '$land_branch'. Inspect it before landing."
 
-   ```bash
-   if [ "$LAND_SHAPE" = "feature" ]; then
-     # Commit here and report where it landed — do NOT switch branches
-     # mid-session and disturb the user's working state.
-     git -C "$LAND" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-       || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
-     prev=$(git -C "$LAND" rev-parse HEAD)
-     git -C "$LAND" commit -m "$MSG" \
-       || { echo "ERROR: the commit was refused. The update stays staged in $LAND." >&2; exit 1; }
-     # A commit hook can change the index after the check above, so verify what was
-     # actually committed. On mismatch move HEAD back; the changes stay staged.
-     git -C "$LAND" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-       || { git -C "$LAND" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$LAND" rev-parse HEAD)"
-            echo "ERROR: the commit differed from this update's footprint and was undone — inspect git -C $LAND status." >&2; exit 1; }
-     echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
-   fi
-   ```
-
-   An explicit `--branch` never reaches this block: step 4 routed it to the
-   `tooling` shape whatever the current branch is (repo#1404).
-
-   **Shape `tooling` — the default branch is protected, or `--branch` forced
-   it from either branch:**
-
-   ```bash
-   if [ "$LAND_SHAPE" = "tooling" ]; then
-     # An empty changed list = the updater was a no-op (repo#1614): land nothing,
-     # and on Loom's staged path drop the idle staging worktree — a PLAIN remove,
-     # which refuses one that still holds changes instead of discarding them.
-     # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
-     # remove's own clean check honours the operator's `no` setting, and would
-     # delete an untracked file it no longer lists (repo#1616).
-     if [ ! -s '<snapshot-dir>/changed.txt' ]; then
-       if [ "$APPLY" != "$LAND" ]; then
-         git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
-           || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
-         rmdir "$(dirname "$APPLY")" 2>/dev/null || true
-       fi
-       echo "already current — the updater changed nothing in $APPLY; nothing to commit."
-     else
-       git -C "$APPLY" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-         || { echo "ERROR: the staged paths in $APPLY are not this update's footprint — nothing was committed or removed; inspect git -C $APPLY status." >&2; exit 1; }
-       # $APPLY, not $LAND: Loom's update was written into its --output staging
-       # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
-       # A refused commit STOPS the run (repo#1614): the update is intact in
-       # $APPLY's index, and nothing below may remove that checkout.
-       prev=$(git -C "$APPLY" rev-parse HEAD)
-       git -C "$APPLY" commit -m "$MSG" \
-         || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
-       # A commit hook can change the index after the check above, so verify what was
-       # actually committed. On mismatch move HEAD back; the changes stay staged.
-       git -C "$APPLY" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
-         || { git -C "$APPLY" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$APPLY" rev-parse HEAD)"
-              echo "ERROR: the commit differed from this update's footprint and was undone — nothing was removed and '$BRANCH' keeps its previous tip; inspect git -C $APPLY status." >&2; exit 1; }
-       # A staged Loom run committed in $APPLY — a detached worktree based on
-       # $LAND's HEAD — so bring that commit onto the tooling branch by a
-       # fast-forward, then drop the staging worktree.
-       # --no-autostash: under merge.autoStash git would stash $LAND's edit,
-       # land the commit and exit 0 with the re-application left as an index
-       # conflict. --no-overwrite-ignore: by default git silently replaces an
-       # ignored local file with the update's (repo#1616).
-       if [ "$APPLY" != "$LAND" ]; then
-         git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$(git -C "$APPLY" rev-parse HEAD)" \
-           || { echo "ERROR: '$BRANCH' refused the fast-forward. Nothing was lost: $LAND keeps its own uncommitted changes — an ignored file too — and the complete update commit is in $APPLY (git -C $APPLY show --stat HEAD). Inspect it (git -C $APPLY status --untracked-files=all), resolve $LAND's edits (commit or stash them, or move an ignored file aside), then retry the merge (keep --no-autostash --no-overwrite-ignore) or cherry-pick that commit by sha. Do not remove $APPLY until the update has landed." >&2; exit 1; }
-         # A PLAIN remove: the worktree is clean once its commit is on the branch.
-         # Never --force here — that is what discarded a refused commit.
-         # -c status.showUntrackedFiles=normal: the remove's clean check must
-         # see a hook's untracked leftover that an operator's `no` setting hides.
-         git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
-           || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
-         rmdir "$(dirname "$APPLY")" 2>/dev/null || true
-       fi
-       echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
+   [ -r '<snapshot-dir>/changed.txt' ] || fail "Cannot read this update's footprint."
+   if [ ! -s '<snapshot-dir>/changed.txt' ]; then
+     if [ "$APPLY" != "$LAND" ]; then
+       git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" ||
+         fail "The staging worktree at $APPLY could not be removed. Inspect git -C $APPLY status --untracked-files=all."
+       rmdir "$(dirname "$APPLY")" 2>/dev/null || true
      fi
+     echo "already current — the updater changed nothing in $APPLY."
+     exit 0
+   fi
+
+   # Pin both sides of the staged diff before running any commit hooks.
+   parent=$(git -C "$APPLY" rev-parse --verify HEAD) || exit 1
+   tree=$(git -C "$APPLY" write-tree) || exit 1
+   git -C "$APPLY" diff --name-only --no-renames "$parent" "$tree" | sort | cmp -s - '<snapshot-dir>/changed.txt' ||
+     fail "The staged paths in $APPLY differ from the footprint and nothing was committed."
+
+   commit_ref="$land_ref"
+   if [ "$LAND_SHAPE" = "default" ]; then
+     tmp="tooling/update-<tool>-<new>"
+     git -C "$LAND" switch --no-track -c "$tmp" ||
+       fail "Could not create and switch to '$tmp'. The update stays staged in $LAND."
+     commit_ref="refs/heads/$tmp"
+   elif [ "$APPLY" != "$LAND" ]; then
+     # Loom's tooling update uses a private, detached staging checkout.
+     commit_ref=HEAD
+   fi
+   [ "$(git -C "$APPLY" rev-parse --symbolic-full-name HEAD)" = "$commit_ref" ] ||
+     fail "The checkout in $APPLY moved. Inspect its staged update."
+
+   # Identify this invocation's own commit even if another writer commits first
+   # or a post-commit hook advances the ref before git commit returns.
+   marker=$(mktemp '<snapshot-dir>/commit.XXXXXXXX') || exit 1
+   action="repo-update $marker"
+   GIT_REFLOG_ACTION="$action" git -C "$APPLY" -c core.logAllRefUpdates=true commit -m "$MSG" ||
+     fail "Commit refused. Inspect the staged update in $APPLY."
+   # Hooks inherit the marker. Two matching writes make ownership ambiguous.
+   entry=$(git -C "$APPLY" reflog show -2 --fixed-strings --grep-reflog="$action: " \
+     --format='%H %gs' "$commit_ref") || exit 1
+   update=${entry%% *}
+   [ "$entry" = "$update $action: $MSG" ] && [ "$(git -C "$APPLY" rev-parse --verify "$commit_ref")" = "$update" ] ||
+     fail "Cannot identify this run's commit at the tip of $commit_ref. Kept the history in $APPLY for inspection."
+
+   actual_parent=$(git -C "$APPLY" show -s --format=%P "$update") || exit 1
+   [[ $actual_parent =~ ^[0-9a-f]+$ ]] || fail "Expected one parent for $update. Inspect $APPLY."
+   actual_tree=$(git -C "$APPLY" rev-parse --verify "$update^{tree}") || exit 1
+   if [ "$actual_parent" != "$parent" ] || [ "$actual_tree" != "$tree" ]; then
+     # Undo only this commit, to its own parent, while it still holds the ref.
+     git -C "$APPLY" update-ref --no-deref -m 'repo: undo unverified update' "$commit_ref" "$actual_parent" "$update" ||
+       fail "Could not undo $update at $commit_ref. Inspect the current tip in $APPLY."
+     fail "The update commit $update was undone because its parent or staged tree changed. Inspect git -C $APPLY status."
+   fi
+
+   if [ "$LAND_SHAPE" = "default" ]; then
+     git -C "$LAND" switch --no-guess -- "$DEFAULT" || fail "Could not return to '$DEFAULT'. Kept '$tmp'."
+     git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$update" ||
+       fail "Fast-forward to $update failed. Kept '$tmp'."
+     [ "$(git -C "$LAND" rev-parse --verify "$commit_ref")" = "$update" ] &&
+       git -C "$LAND" merge-base --is-ancestor "$update" "$land_ref" ||
+       fail "The branches moved during landing. Kept '$tmp'."
+     git -C "$LAND" branch -d -- "$tmp" || fail "Update landed. Could not remove '$tmp'."
+     echo "Landed $update on '$DEFAULT'."
+   elif [ "$LAND_SHAPE" = "feature" ]; then
+     echo "Landed $update on '$CUR'."
+   elif [ "$LAND_SHAPE" = "tooling" ]; then
+     if [ "$APPLY" != "$LAND" ]; then
+       [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "$land_ref" ] ||
+         fail "The tooling checkout moved off '$BRANCH'. Kept $APPLY."
+       git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$update" ||
+         fail "'$BRANCH' refused the fast-forward. The update is in $APPLY at $update. Inspect edits in $LAND before retrying."
+       [ "$(git -C "$APPLY" rev-parse --verify HEAD)" = "$update" ] &&
+         git -C "$LAND" merge-base --is-ancestor "$update" "$land_ref" ||
+         fail "The staging or tooling tip moved during landing. Kept $APPLY."
+       git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" ||
+         fail "The update landed, but $APPLY could not be removed. Inspect git -C $APPLY status --untracked-files=all."
+       rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+     fi
+     echo "Landed $update on '$BRANCH' in $LAND ($PROTECTION_SOURCE)."
    fi
    ```
 
@@ -308,7 +302,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    repeal of the rule. Rule 5's prohibition on pushing `$DEFAULT` itself is
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
-4. **Report** the resulting commit (`git -C "$LAND" log --oneline -1`), the
+4. **Report** the verified commit ID printed by the landing block, the
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling` — on `tooling`, quote
    `$PROTECTION_SOURCE` as the detector set it, e.g. "ruleset rule(s):

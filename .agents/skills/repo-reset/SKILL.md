@@ -322,7 +322,7 @@ Stashes:   1 kept (stash@{0}: "wip: quantizer experiment", 3 days old)
 Branches:  4 deleted, 2 UNKNOWN kept
              fix/123-parser-crash — landed (squash), merged PR #150 (2026-06-28)
              fix/88-null-deref — landed (squash), content-verified (merge-tree)
-             feature/issue-77 — landed (squash), patch-id equivalent (git cherry)
+             feature/issue-77 — landed, identical tree in default history
              wt/agent-3 — no unique commits
              experiment-a — KEPT: unique work: 3 commits found nowhere else
              spike/cache — KEPT: unverifiable: forge lookup failed (rate limited)
