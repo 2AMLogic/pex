@@ -22,11 +22,11 @@
 //! cannot tell them apart and is refused.
 //!
 //! Each quantity is replaced or scaled, never both. A name is one or more of
-//! `A-Z a-z 0-9 _ . -`, and no two corners share one. Every written number
-//! is finite and positive, and so is every value a corner gives a layer. A
-//! key the file does not list, an entry that changes nothing and a layer
-//! written twice in one corner are refused: nothing in a corner file is
-//! silently ignored.
+//! `A-Z a-z 0-9 _ . -`, and no two corners share one. Every numeric override
+//! must be a finite positive number, as must every value a corner gives a
+//! layer. A key the file does not list, an entry that changes nothing and a
+//! layer written twice in one corner are refused: nothing in a corner file
+//! is silently ignored.
 //!
 //! ```
 //! use pex::stackup::corner::Corners;
@@ -93,7 +93,8 @@
 //! bottom face stays, one inside the slab keeps its fraction of the slab,
 //! and one at or above its top face moves by `t' − t`. This moves the bottom
 //! of every slab and of every conductor; a contiguous stack stays
-//! contiguous, and a gap between slabs keeps its height. A slab takes the
+//! contiguous, and a gap between slabs keeps its height. Faces that meet
+//! within rounding precision share one height as they move. A slab takes the
 //! thickness the corner gives it. A conductor keeps its own thickness, even
 //! one inside a slab that is stretched: it changes only when the corner
 //! names the conductor. Slabs that overlap have no such rule, and a corner
@@ -128,7 +129,7 @@
 //! ignored, and its thickness would move conductors against a ground plane
 //! placed on the command line.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::Deserialize;
@@ -188,6 +189,50 @@ struct DielectricChange {
     epsilon_r: Option<Change>,
 }
 
+/// A slab's faces in the nominal and corner stackups, in micrometres.
+struct SlabMove {
+    index: usize,
+    bottom: f64,
+    top: f64,
+    thickness: f64,
+    moved_bottom: f64,
+    moved_top: f64,
+    moved_thickness: f64,
+    shift_above: f64,
+}
+
+fn translate(z: f64, shift: f64) -> f64 {
+    if shift == 0.0 {
+        z
+    } else {
+        z + shift
+    }
+}
+
+impl SlabMove {
+    /// Maps a height at or above this slab's bottom.
+    fn height(&self, z: f64) -> f64 {
+        if z == self.bottom {
+            return self.moved_bottom;
+        }
+        if z == self.top {
+            return self.moved_top;
+        }
+        if z > self.top {
+            return translate(z, self.shift_above);
+        }
+        let depth = z - self.bottom;
+        if self.thickness == self.moved_thickness {
+            if self.bottom == self.moved_bottom {
+                return z;
+            }
+            self.moved_bottom + depth
+        } else {
+            self.moved_bottom + (depth / self.thickness).clamp(0.0, 1.0) * self.moved_thickness
+        }
+    }
+}
+
 /// Why a corner file, or a corner applied to a stackup, was refused. A
 /// `layer` is written as `conductor layer `M1``, `via layer `M1-M2`` or
 /// `dielectrics[0]`.
@@ -210,6 +255,15 @@ pub enum CornerError {
         name: String,
         /// The names of the file, in document order.
         known: Vec<String>,
+    },
+    /// An override is present but its value is not a number.
+    NonNumeric {
+        /// The corner.
+        corner: String,
+        /// The layer.
+        layer: String,
+        /// The key written.
+        field: &'static str,
     },
     /// A written number, or the value a corner gives a layer, is not finite
     /// and positive.
@@ -294,6 +348,11 @@ impl fmt::Display for CornerError {
                 "no corner is named {name:?}; the file has: {}",
                 known.join(", ")
             ),
+            Self::NonNumeric {
+                corner,
+                layer,
+                field,
+            } => write!(f, "corner `{corner}`, {layer}: `{field}` must be a number"),
             Self::Value {
                 corner,
                 layer,
@@ -363,14 +422,29 @@ struct RawCorner {
     dielectrics: Vec<Table<RawDielectricChange>>,
 }
 
+/// Keeps a present nonnumeric value until the corner and layer are known.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum RawNumber {
+    #[default]
+    #[serde(skip_deserializing)]
+    Missing,
+    Number(f64),
+    Invalid(serde::de::IgnoredAny),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConductorChange {
     layer: String,
-    thickness_um: Option<f64>,
-    thickness_scale: Option<f64>,
-    sheet_resistance_ohm_per_sq: Option<f64>,
-    sheet_resistance_scale: Option<f64>,
+    #[serde(default)]
+    thickness_um: RawNumber,
+    #[serde(default)]
+    thickness_scale: RawNumber,
+    #[serde(default)]
+    sheet_resistance_ohm_per_sq: RawNumber,
+    #[serde(default)]
+    sheet_resistance_scale: RawNumber,
 }
 
 #[derive(Deserialize)]
@@ -378,18 +452,24 @@ struct RawConductorChange {
 struct RawViaChange {
     lower: String,
     upper: String,
-    resistance_per_cut_ohm: Option<f64>,
-    resistance_per_cut_scale: Option<f64>,
+    #[serde(default)]
+    resistance_per_cut_ohm: RawNumber,
+    #[serde(default)]
+    resistance_per_cut_scale: RawNumber,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDielectricChange {
     index: usize,
-    thickness_um: Option<f64>,
-    thickness_scale: Option<f64>,
-    epsilon_r: Option<f64>,
-    epsilon_r_scale: Option<f64>,
+    #[serde(default)]
+    thickness_um: RawNumber,
+    #[serde(default)]
+    thickness_scale: RawNumber,
+    #[serde(default)]
+    epsilon_r: RawNumber,
+    #[serde(default)]
+    epsilon_r_scale: RawNumber,
 }
 
 impl Corners {
@@ -463,10 +543,19 @@ impl Entry<'_> {
     /// The change of a quantity, written under `replace` or `scale`.
     fn change(
         &self,
-        (replace, new): (&'static str, Option<f64>),
-        (scale, factor): (&'static str, Option<f64>),
+        (replace, new): (&'static str, RawNumber),
+        (scale, factor): (&'static str, RawNumber),
     ) -> Result<Option<Change>, CornerError> {
-        match (new, factor) {
+        let number = |field, raw| match raw {
+            RawNumber::Missing => Ok(None),
+            RawNumber::Number(value) => Ok(Some(value)),
+            RawNumber::Invalid(_) => Err(CornerError::NonNumeric {
+                corner: self.corner.to_owned(),
+                layer: self.layer.clone(),
+                field,
+            }),
+        };
+        match (number(replace, new)?, number(scale, factor)?) {
             (None, None) => Ok(None),
             (Some(new), None) => self
                 .positive(replace, new)
@@ -678,8 +767,7 @@ impl Corner {
             )?;
         }
 
-        // The slabs whose thickness changes, by position: (bottom, old, new).
-        let mut stretched = BTreeMap::new();
+        let mut thickness_changed = false;
         for change in &self.dielectrics {
             let name = dielectric_name(change.index);
             let slab = at
@@ -692,63 +780,83 @@ impl Corner {
             let old = slab.thickness_um;
             slab.thickness_um =
                 entry.positive("thickness_um", Change::of(change.thickness, old))?;
-            if slab.thickness_um != old {
-                stretched.insert(change.index, (slab.z_bottom_um, old, slab.thickness_um));
-            }
+            thickness_changed |= slab.thickness_um != old;
         }
-        if stretched.is_empty() {
-            return Ok(at);
-        }
-
-        self.refuse_overlaps(stackup)?;
-        let moved = |z: f64, layer: String| {
-            let z = stretched.values().fold(z, |moved, &(bottom, old, new)| {
-                moved + (new - old) * ((z - bottom) / old).clamp(0.0, 1.0)
-            });
-            if z.is_finite() {
-                Ok(z)
-            } else {
-                Err(CornerError::Height {
-                    corner: corner(),
-                    layer,
-                })
-            }
-        };
-        for (index, slab) in at.dielectrics.iter_mut().enumerate() {
-            slab.z_bottom_um = moved(
-                stackup.dielectrics[index].z_bottom_um,
-                dielectric_name(index),
-            )?;
-            if !(slab.z_bottom_um + slab.thickness_um).is_finite() {
-                return Err(CornerError::Height {
-                    corner: corner(),
-                    layer: dielectric_name(index),
-                });
-            }
-        }
-        for layer in &mut at.conductors {
-            layer.z_bottom_um = moved(layer.z_bottom_um, conductor_name(&layer.name))?;
+        if thickness_changed {
+            self.move_heights(stackup, &mut at)?;
         }
         Ok(at)
     }
 
-    /// Refuses slabs of `stackup` that overlap by more than rounding, as
-    /// [`StratifiedMedium`](crate::capacitance::StratifiedMedium) measures
-    /// it.
-    fn refuse_overlaps(&self, stackup: &Stackup) -> Result<(), CornerError> {
+    fn move_heights(&self, stackup: &Stackup, at: &mut Stackup) -> Result<(), CornerError> {
+        const MICROMETRE: f64 = 1e-6;
+        let bad_height = |layer| CornerError::Height {
+            corner: self.name.clone(),
+            layer,
+        };
         let mut slabs: Vec<_> = stackup.dielectrics.iter().enumerate().collect();
         slabs.sort_by(|a, b| a.1.z_bottom_um.total_cmp(&b.1.z_bottom_um));
-        for pair in slabs.windows(2) {
-            let [(lower, below), (upper, above)] = [pair[0], pair[1]];
-            let top = below.z_bottom_um + below.thickness_um;
-            let rounding = 16.0 * f64::EPSILON * top.abs().max(above.z_bottom_um.abs()).max(1.0);
-            if top - above.z_bottom_um > rounding {
-                return Err(CornerError::OverlappingSlabs {
-                    corner: self.name.clone(),
-                    lower,
-                    upper,
-                });
+        let mut moves: Vec<SlabMove> = Vec::with_capacity(slabs.len());
+        let mut shift = 0.0;
+        for (index, nominal) in slabs {
+            let bottom = nominal.z_bottom_um;
+            let top = bottom + nominal.thickness_um;
+            let mut moved_bottom = translate(bottom, shift);
+            if let Some(below) = moves.last() {
+                // Compare in metres with the stratified solver's tolerance.
+                let bottom_m = bottom * MICROMETRE;
+                let below_top_m = below.top * MICROMETRE;
+                let gap = bottom_m - below_top_m;
+                let rounding =
+                    16.0 * f64::EPSILON * bottom_m.abs().max(below_top_m.abs()).max(MICROMETRE);
+                if gap < -rounding {
+                    return Err(CornerError::OverlappingSlabs {
+                        corner: self.name.clone(),
+                        lower: below.index,
+                        upper: index,
+                    });
+                }
+                if gap.abs() <= rounding && (shift != 0.0 || below.moved_top != below.top) {
+                    // Build a contiguous stack from local thicknesses so an origin
+                    // shift cannot turn roundoff at a shared face into a gap.
+                    moved_bottom = below.moved_top;
+                }
             }
+            let slab = &mut at.dielectrics[index];
+            let moved_top = moved_bottom + slab.thickness_um;
+            if !moved_top.is_finite() {
+                return Err(bad_height(dielectric_name(index)));
+            }
+            slab.z_bottom_um = moved_bottom;
+            shift += slab.thickness_um - nominal.thickness_um;
+            moves.push(SlabMove {
+                index,
+                bottom,
+                top,
+                thickness: nominal.thickness_um,
+                moved_bottom,
+                moved_top,
+                moved_thickness: slab.thickness_um,
+                shift_above: shift,
+            });
+        }
+
+        for layer in &mut at.conductors {
+            let z = layer.z_bottom_um;
+            let end = moves.partition_point(|slab| slab.bottom <= z);
+            let Some((slab, lower)) = moves[..end].split_last() else {
+                continue;
+            };
+            // A conductor may use the lower slab's rounded top to name the
+            // same face even when it lies just above the upper slab's bottom.
+            let height = match lower.last() {
+                Some(below) if z > slab.bottom && z < slab.top && z == below.top => below.moved_top,
+                _ => slab.height(z),
+            };
+            if !height.is_finite() {
+                return Err(bad_height(conductor_name(&layer.name)));
+            }
+            layer.z_bottom_um = height;
         }
         Ok(())
     }

@@ -243,6 +243,111 @@ fn a_thickness_moves_what_is_above_it_and_the_stack_stays_contiguous() {
 }
 
 #[test]
+fn the_command_preserves_shared_slab_faces_when_a_corner_moves_them_near_zero() {
+    // The upper two slabs are listed out of height order. Moving them down
+    // by 70 µm exposes the rounding difference between 70.15 - 70 and 0.15.
+    let nominal = r#"
+vias = []
+
+[[dielectrics]]
+z_bottom_um = -630.0
+thickness_um = 700.0
+epsilon_r = 4.0
+
+[[dielectrics]]
+z_bottom_um = 70.15
+thickness_um = 1.0
+epsilon_r = 3.5
+
+[[dielectrics]]
+z_bottom_um = 70.0
+thickness_um = 0.15
+epsilon_r = 3.0
+
+[[conductors]]
+name = "M1"
+gds_layer = 2
+gds_datatype = 0
+z_bottom_um = 70.0
+thickness_um = 0.02
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "M2"
+gds_layer = 4
+gds_datatype = 0
+z_bottom_um = 70.15
+thickness_um = 0.03
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+"#;
+    let corners = r#"
+[[corners]]
+name = "shifted"
+[[corners.dielectrics]]
+index = 0
+thickness_scale = 0.9
+"#;
+    let by_hand = nominal
+        .replace("thickness_um = 700.0", "thickness_um = 630.0")
+        .replace("z_bottom_um = 70.15", "z_bottom_um = 0.15")
+        .replace("z_bottom_um = 70.0", "z_bottom_um = 0.0");
+    let directory = Directory::new("shared-faces");
+    directory.write("shift-stackup.toml", nominal);
+    directory.write("corners.toml", corners);
+    directory.write("by-hand.toml", &by_hand);
+    let mut layout: Value = serde_json::from_str(LINES).unwrap();
+    layout["shapes"][1]["layer"] = "M2".into();
+    for i in [2, 3] {
+        layout["pins"][i]["layer"] = "M2".into();
+    }
+    directory.write("lines.json", &layout.to_string());
+    let written = directory.summary("lines.json", "by-hand.toml", &["--stratified"]);
+    let mut args = vec!["--stratified"];
+    args.extend(corner("shifted"));
+    let moved = directory.summary("lines.json", "shift-stackup.toml", &args);
+    assert_eq!(moved["corner"], "shifted");
+    assert_eq!(moved["nets"], written["nets"]);
+
+    let stackup = Stackup::from_toml(nominal).unwrap();
+    let expected = Stackup::from_toml(&by_hand).unwrap();
+    let corners = Corners::from_toml(corners).unwrap();
+    let moved = corners.get("shifted").unwrap().apply(&stackup).unwrap();
+    assert_eq!(moved, expected);
+}
+
+#[test]
+fn a_move_keeps_a_gap_and_either_representation_of_a_shared_face() {
+    let mut nominal = stackup();
+    for (slab, (bottom, thickness)) in
+        nominal
+            .dielectrics
+            .iter_mut()
+            .zip([(-1.0, 1.0), (0.1, 0.2), (0.3, 1.0)])
+    {
+        slab.z_bottom_um = bottom;
+        slab.thickness_um = thickness;
+    }
+    // The first two slabs have a real 0.1 µm gap. The next pair shares a
+    // face, written as the lower slab's top or the upper slab's bottom.
+    nominal.conductors[1].z_bottom_um = 0.05;
+    nominal.conductors[2].z_bottom_um = 0.1 + 0.2;
+    nominal.conductors[3].z_bottom_um = 0.3;
+    let corners = Corners::from_toml(
+        "[[corners]]\nname = \"moved\"\n[[corners.dielectrics]]\nindex = 0\nthickness_um = 2.0\n",
+    )
+    .unwrap();
+    let moved = corners.get("moved").unwrap().apply(&nominal).unwrap();
+    assert_eq!(moved.dielectrics[1].z_bottom_um, 1.1);
+    let shared = moved.dielectrics[1].z_bottom_um + moved.dielectrics[1].thickness_um;
+    assert_eq!(moved.dielectrics[2].z_bottom_um, shared);
+    assert_eq!(moved.conductors[1].z_bottom_um, 1.05);
+    assert_eq!(moved.conductors[2].z_bottom_um, shared);
+    assert_eq!(moved.conductors[3].z_bottom_um, shared);
+}
+
+#[test]
 fn a_conductor_thickness_moves_nothing_and_an_empty_corner_changes_nothing() {
     assert_eq!(at(CORNERS, "typical").unwrap(), stackup());
     let thick = r#"
@@ -309,6 +414,12 @@ fn bad_corners_are_errors_that_name_the_corner_and_the_layer() {
             r#"layer = "M1""#,
             "thickness_scale = -1.0",
             "`thickness_scale` must be",
+        ),
+        (
+            "conductors",
+            r#"layer = "M1""#,
+            r#"thickness_scale = "1.2""#,
+            "conductor layer `M1`: `thickness_scale` must be a number",
         ),
         (
             "conductors",
@@ -395,6 +506,64 @@ fn bad_corner_files_are_errors() {
     }
     let unknown = at(CORNERS, "cbest").unwrap_err().to_string();
     assert!(unknown.contains("typical, cworst, rbest"), "{unknown}");
+}
+
+#[test]
+fn a_present_json_override_requires_a_number() {
+    let cases = [
+        (
+            "conductors",
+            serde_json::json!({"layer": "M1", "thickness_scale": 1.2}),
+            "conductor layer `M1`",
+            &[
+                "sheet_resistance_ohm_per_sq",
+                "sheet_resistance_scale",
+                "thickness_um",
+                "thickness_scale",
+            ][..],
+        ),
+        (
+            "vias",
+            serde_json::json!({"lower": "M1", "upper": "M2"}),
+            "via layer `M1-M2`",
+            &["resistance_per_cut_ohm", "resistance_per_cut_scale"],
+        ),
+        (
+            "dielectrics",
+            serde_json::json!({"index": 1, "thickness_um": 1.0}),
+            "dielectrics[1]",
+            &[
+                "epsilon_r",
+                "epsilon_r_scale",
+                "thickness_um",
+                "thickness_scale",
+            ],
+        ),
+    ];
+    for (kind, layer, label, fields) in cases {
+        for &field in fields {
+            for value in [
+                Value::Null,
+                "1.0".into(),
+                true.into(),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let mut entry = layer.clone();
+                entry[field] = value;
+                let input = serde_json::json!({"corners": [{"name": "bad", kind: [entry]}]});
+                let error = Corners::from_json(&input.to_string())
+                    .expect_err(&input.to_string())
+                    .to_string();
+                assert!(error.contains("corner `bad`"), "{error}");
+                assert!(error.contains(label), "{error}");
+                assert!(
+                    error.contains(&format!("`{field}` must be a number")),
+                    "{error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -590,6 +759,31 @@ fn the_files_name_the_corner_and_without_one_are_unchanged() {
     assert_eq!(at_spef.replace("// corner typical\n", ""), spef);
     assert_eq!(at_spice, spice);
     assert_eq!(at_json.replace("  \"corner\": \"typical\",\n", ""), json);
+}
+
+#[test]
+fn help_flags_are_corner_names_when_used_as_option_values() {
+    let directory = Directory::new("help-names");
+    directory.write(
+        "corners.toml",
+        "[[corners]]\nname = \"-h\"\n[[corners]]\nname = \"--help\"\n",
+    );
+    for name in ["-h", "--help"] {
+        let mut args = vec!["--stratified", "--spef", "out.spef"];
+        args.extend(corner(name));
+        let summary = directory.summary("lines.json", "stackup.toml", &args);
+        assert_eq!(summary["corner"], name);
+        assert!(directory
+            .read("out.spef")
+            .contains(&format!("// corner {name}\n")));
+
+        let help = Command::new(env!("CARGO_BIN_EXE_pex"))
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("USAGE:"));
+    }
 }
 
 #[test]

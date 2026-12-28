@@ -270,7 +270,8 @@ impl Reader {
     }
 }
 
-fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
+/// Parses the options. `None` is a request for help.
+fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
     let mut parsed = Args::default();
     let mut reader = Reader::new(args);
     while let Some(arg) = reader.next() {
@@ -279,6 +280,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             .ok_or_else(|| Fault::Usage("an option is not UTF-8".to_owned()))?
             .to_owned();
         match flag.as_str() {
+            "-h" | "--help" => return Ok(None),
             "--layout" => parsed.layout = Some(reader.path(&flag)?),
             "--stackup" => parsed.stackup = Some(reader.path(&flag)?),
             "--corners" => parsed.corners = Some(reader.path(&flag)?),
@@ -318,7 +320,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
         }
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Why the command did not write its files.
@@ -646,11 +648,10 @@ fn options(args: &Args) -> Options {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Fault> {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let Some(args) = parse(args)? else {
         println!("{USAGE}");
         return Ok(());
-    }
-    let args = parse(args)?;
+    };
     let missing = |flag: &str| Fault::Usage(format!("{flag} is needed"));
     let layout_path = args.layout.clone().ok_or_else(|| missing("--layout"))?;
     let stackup_path = args.stackup.clone().ok_or_else(|| missing("--stackup"))?;
