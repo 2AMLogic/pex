@@ -331,6 +331,88 @@ fn compact_trapezoids_reject_explicit_dimensions_their_type_implies() {
 }
 
 #[test]
+fn strict_tables_point_to_the_first_record_or_its_compressed_block() {
+    let mut fixture = include_bytes!("fixtures/wires.oas").to_vec();
+    let declaration = fixture.len() - 256 + 2; // END, strict flag, CELLNAME offset
+    assert_eq!(&fixture[declaration..declaration + 2], uint(320));
+    assert_eq!(fixture[320], 34);
+    Library::from_bytes(&fixture).unwrap();
+    fixture[declaration] += 1;
+    assert!(matches!(
+        Library::from_bytes(&fixture),
+        Err(Error::Invalid { offset, .. }) if offset == declaration
+    ));
+
+    let mut bytes = start(false);
+    let directory = bytes.len() - 12;
+    let pad = bytes.len() as u8;
+    bytes.extend([0, 3, 1, b'A', 3, 1, b'B', 13, 0]);
+    bytes.extend(end(false));
+    bytes[directory] = 1;
+    for declared in [0, pad, pad + 4] {
+        // missing, PAD, second CELLNAME
+        bytes[directory + 1] = declared;
+        assert!(matches!(
+            Library::from_bytes(&bytes),
+            Err(Error::Invalid { offset, .. }) if offset == directory + 1
+        ));
+    }
+    bytes[directory + 1] = pad + 1;
+    Library::from_bytes(&bytes).unwrap();
+    bytes[directory + 2] = 1; // strict, absent TEXTSTRING table
+    bytes[directory + 3] = pad + 1;
+    assert!(matches!(
+        Library::from_bytes(&bytes),
+        Err(Error::Invalid { offset, .. }) if offset == directory + 3
+    ));
+}
+
+#[test]
+fn property_reuse_requires_a_definition_in_the_current_scope() {
+    let rect = [20, 0x63, 68, 20, 8, 6];
+    let property = [28, 0x14, 1, b'P', 8, 42];
+    let prefix = cell(&rect);
+    for reuse in [&[29][..], &[28, 0], &[28, 0x0c, 1, b'P']] {
+        let records = [prefix.as_slice(), reuse].concat();
+        assert!(matches!(
+            Library::from_bytes(&stream(&records)),
+            Err(Error::Invalid { offset, .. }) if offset == start(false).len() + prefix.len()
+        ));
+    }
+    let mut records = prefix;
+    records.extend(block(&property));
+    records.extend([29, 28, 0, 28, 0x0c, 1, b'Q']);
+    records.extend(rect);
+    records.push(29);
+    Library::from_bytes(&stream(&records)).unwrap();
+    for boundary in [&[14, 1, b'B'][..], &[3, 1, b'A'], &[11, 1, b'L', 0, 0]] {
+        let bytes = [records.as_slice(), boundary, &[29]].concat();
+        assert!(matches!(
+            Library::from_bytes(&stream(&bytes)),
+            Err(Error::Invalid { offset, .. }) if offset == start(false).len() + bytes.len() - 1
+        ));
+    }
+}
+
+#[test]
+fn repeated_property_references_report_the_first_missing_use() {
+    let mut records = vec![28, 0x16, 7, 13, 7];
+    records.extend(block(&records));
+    records.extend([8, 1, b'P', 7]); // only the name is defined
+    assert_eq!(
+        Library::from_bytes(&stream(&records)).unwrap_err(),
+        Error::UnknownName {
+            offset: start(false).len(),
+            table: "PROPSTRING",
+            id: 7,
+        }
+    );
+    records.extend([10, 1, b'V', 7]);
+    records.extend(cell(&[]));
+    Library::from_bytes(&stream(&records)).unwrap();
+}
+
+#[test]
 fn metadata_uses_numbered_tables_and_variable_length_values() {
     let mut b = vec![28, 0x36, 91, 8]; // PROPERTY: explicit name ref and three values
     b.extend(uint(123456));

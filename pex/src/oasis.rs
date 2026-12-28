@@ -15,7 +15,8 @@
 //! inflated bytes. A CBLOCK (raw RFC 1951 DEFLATE) is limited to 256 MiB
 //! and 1024 times its packed size; CBLOCKs cannot nest. Materialization
 //! permits 2^20 elements after repetitions, 2^24 points and 1 GiB of name
-//! bytes. The layer map separately limits hierarchy expansion (2^20 by
+//! bytes. At most 2^20 distinct forward property references are tracked.
+//! The layer map separately limits hierarchy expansion (2^20 by
 //! default). Hierarchy traversal uses an explicit stack. Coordinates are
 //! limited to ±2^40 database units. Errors within compressed data identify
 //! the file offset of its CBLOCK.
@@ -47,6 +48,7 @@ pub const CBLOCK_LIMIT: usize = 1 << 28;
 pub const CBLOCK_RATIO: usize = 1024;
 const POINT_LIMIT: usize = 1 << 24;
 const REPETITION_LIMIT: usize = 1 << 20;
+const PROPERTY_REF_LIMIT: usize = 1 << 20;
 // SEMI P39 element record IDs. The same info-byte positions have different
 // meanings for placements, text, and shapes.
 const PLACEMENT: u64 = 17;
@@ -207,6 +209,9 @@ impl<T> Table<T> {
 
 #[derive(Default)]
 struct Modal {
+    // Metadata is discarded, so only definedness matters. A complete PROPERTY
+    // defines the name, value list (possibly empty), and standard flag together.
+    property_defined: bool,
     relative: bool,
     geometry_xy: Point,
     placement_xy: Point,
@@ -307,7 +312,10 @@ struct Decoder {
     texts: Table<Box<str>>,
     properties: Table<()>,
     property_strings: Table<()>,
-    property_refs: Vec<(bool, u64, usize)>,
+    // (is PROPSTRING, reference number) -> first use before definition.
+    property_refs: HashMap<(bool, u64), usize>,
+    strict_offsets: [Option<(usize, usize)>; 6],
+    first_offsets: [usize; 6],
     cells: Vec<RawCell>,
     modal: Modal,
     inflated: usize,
@@ -527,31 +535,68 @@ impl Decoder {
         Ok(())
     }
 
-    /// A sequential reader consumes all six (strict, offset) pairs in place.
-    /// Cell and text references need no seeks even when the tables follow the cells.
-    fn offsets(&self, c: &mut Cursor) -> Result<()> {
-        for _ in 0..6 {
-            let offset = c.offset();
-            if c.uint()? > 1 || c.size()? >= self.file_size {
+    /// Retain strict declarations until END, when all table starts are known.
+    fn offsets(&mut self, c: &mut Cursor) -> Result<()> {
+        for slot in &mut self.strict_offsets {
+            let flag = c.offset();
+            let strict = c.uint()?;
+            if strict > 1 {
                 return Err(Error::Invalid {
-                    offset,
-                    what: "invalid name table offset or strict flag",
+                    offset: flag,
+                    what: "invalid name table strict flag",
                 });
             }
+            let offset = c.offset();
+            let declared = c.size()?;
+            if declared >= self.file_size {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "name table offset outside file",
+                });
+            }
+            if strict == 1 {
+                *slot = Some((offset, declared));
+            }
+        }
+        Ok(())
+    }
+
+    fn property_ref(&mut self, string: bool, id: u64, offset: usize) -> Result<()> {
+        let table = if string {
+            &self.property_strings
+        } else {
+            &self.properties
+        };
+        if !table.values.contains_key(&id) {
+            self.property_refs.entry((string, id)).or_insert(offset);
+            check(
+                self.property_refs.len(),
+                PROPERTY_REF_LIMIT,
+                "distinct forward property references",
+                offset,
+            )?;
         }
         Ok(())
     }
 
     fn property(&mut self, c: &mut Cursor, offset: usize) -> Result<()> {
         let info = c.byte()?;
-        if info & 4 != 0 {
+        let has_name = info & 4 != 0;
+        let reuse_values = info & 8 != 0;
+        if !self.modal.property_defined && (!has_name || reuse_values) {
+            return Err(Error::Invalid {
+                offset,
+                what: "undefined property name or value list",
+            });
+        }
+        if has_name {
             if info & 2 != 0 {
-                self.property_refs.push((false, c.uint()?, offset));
+                self.property_ref(false, c.uint()?, offset)?;
             } else {
                 c.string()?;
             }
         }
-        if info & 8 != 0 {
+        if reuse_values {
             return Ok(());
         }
         let mut n = u64::from(info >> 4);
@@ -570,7 +615,7 @@ impl Decoder {
                     c.bytes()?;
                 }
                 13..=15 => {
-                    self.property_refs.push((true, c.uint()?, offset));
+                    self.property_ref(true, c.uint()?, offset)?;
                 }
                 _ => {
                     return Err(Error::Invalid {
@@ -580,6 +625,7 @@ impl Decoder {
                 }
             }
         }
+        self.modal.property_defined = true;
         Ok(())
     }
 
@@ -636,7 +682,7 @@ impl Decoder {
         self.segment(&mut Cursor::compressed(&bytes, offset))
     }
 
-    fn end(&self, c: &mut Cursor, offset: usize) -> Result<()> {
+    fn end(&mut self, c: &mut Cursor, offset: usize) -> Result<()> {
         if c.block.is_some() || self.file_size - offset != 256 {
             return Err(Error::Invalid {
                 offset,
@@ -645,6 +691,16 @@ impl Decoder {
         }
         if self.offsets_in_end {
             self.offsets(c)?;
+        }
+        for (declaration, first) in self.strict_offsets.iter().zip(self.first_offsets) {
+            if let Some((offset, declared)) = *declaration {
+                if declared != first {
+                    return Err(Error::Invalid {
+                        offset,
+                        what: "strict name table offset disagrees with first record",
+                    });
+                }
+            }
         }
         c.bytes()?;
         let scheme = c.uint()?;
@@ -692,12 +748,21 @@ impl Decoder {
         while c.remaining() != 0 {
             let offset = c.offset();
             let id = c.uint()?;
+            if (3..=12).contains(&id) {
+                // CELLNAME, TEXTSTRING, PROPNAME, PROPSTRING, LAYERNAME.
+                // XNAME is unsupported. Zero denotes an absent table.
+                let first = &mut self.first_offsets[((id - 3) / 2) as usize];
+                if *first == 0 {
+                    *first = offset; // Cursor::offset reports the enclosing CBLOCK.
+                }
+                self.in_cell = false;
+                self.modal = Modal::default();
+            }
             match id {
-                0 | 29 => {} // PAD or PROPERTY_REPEAT (metadata)
+                0 => {} // PAD
                 2 => return self.end(c, offset),
                 3..=10 => {
                     // Name table pairs: implicit ID, then explicit ID.
-                    self.in_cell = false;
                     let explicit = id.is_multiple_of(2);
                     match id {
                         3 | 4 => {
@@ -720,7 +785,6 @@ impl Decoder {
                 }
                 11 | 12 => {
                     // LAYERNAME carries a name and two intervals, without a reference number.
-                    self.in_cell = false;
                     c.string()?;
                     for _ in 0..2 {
                         match c.uint()? {
@@ -760,6 +824,13 @@ impl Decoder {
                 }
                 PLACEMENT..=CTRAPEZOID => self.element(c, id, offset)?,
                 28 => self.property(c, offset)?,
+                29 if self.modal.property_defined => {}
+                29 => {
+                    return Err(Error::Invalid {
+                        offset,
+                        what: "PROPERTY_REPEAT before PROPERTY",
+                    })
+                }
                 34 => self.compressed_block(c, offset)?,
                 _ => {
                     let name = match id {
@@ -786,19 +857,19 @@ impl Decoder {
     }
 
     fn finish(self, dbu_um: f64) -> Result<Library> {
-        for (string, id, offset) in self.property_refs {
-            let (table, label) = if string {
-                (&self.property_strings, "PROPSTRING")
-            } else {
-                (&self.properties, "PROPNAME")
-            };
-            if !table.values.contains_key(&id) {
-                return Err(Error::UnknownName {
-                    offset,
-                    table: label,
-                    id,
-                });
-            }
+        let missing = self
+            .property_refs
+            .into_iter()
+            .filter_map(|((string, id), offset)| {
+                let (table, label) = if string {
+                    (&self.property_strings, "PROPSTRING")
+                } else {
+                    (&self.properties, "PROPNAME")
+                };
+                (!table.values.contains_key(&id)).then_some((offset, label, id))
+            });
+        if let Some((offset, table, id)) = missing.min() {
+            return Err(Error::UnknownName { offset, table, id });
         }
         let mut cells = Vec::with_capacity(self.cells.len());
         let mut seen = HashSet::new();
@@ -969,6 +1040,24 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_property_budget_counts_distinct_table_and_id_pairs() {
+        let mut decoder = Decoder::default();
+        for id in 0..PROPERTY_REF_LIMIT as u64 {
+            decoder.property_ref(false, id, 10).unwrap();
+        }
+        decoder.property_ref(false, 0, 20).unwrap();
+        assert_eq!(decoder.property_refs[&(false, 0)], 10);
+        assert_eq!(
+            decoder.property_ref(true, 0, 30),
+            Err(Error::Limit {
+                offset: 30,
+                what: "distinct forward property references",
+                limit: PROPERTY_REF_LIMIT as u64,
+            })
+        );
+    }
 
     #[test]
     fn inflated_byte_limit_counts_previous_blocks() {

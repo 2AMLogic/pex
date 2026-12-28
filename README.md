@@ -65,7 +65,8 @@ named error. A file and its cumulative inflated data are each limited to
 1 GiB. One compressed block may expand to at most 256 MiB and 1024 times
 its compressed size. Compressed blocks cannot nest. The parser limits the
 decoded library to 2^20 elements after repetitions, 2^24 points and 1 GiB
-of materialized names. The layer map's `expansion_limit` separately bounds
+of materialized names. It tracks up to 2^20 distinct forward references to
+property names and strings. The layer map's `expansion_limit` separately bounds
 placed elements and instances in the selected cell (default 2^20). The
 shared hierarchy walk uses an explicit stack and detects cycles.
 
