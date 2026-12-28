@@ -25,8 +25,11 @@
 //! is the per-edge biasing [`pex::bias`](crate::bias) states with its
 //! sources, and which [`capacitance::mesh`](crate::capacitance::mesh) and
 //! [`resistance::extract_biased`](crate::resistance::extract_biased)
-//! apply; loading only keeps the number. Keys beyond the ones listed on
-//! each layer are ignored.
+//! apply; loading only keeps the number. `tc1`, `tc2` and
+//! `reference_temperature_c` are signed and optional as well, and are kept
+//! as written for [`Stackup::at_temperature`] to apply: see
+//! [Temperature](#temperature). Keys beyond the ones listed on each layer
+//! are ignored.
 //!
 //! # Conductive slabs
 //!
@@ -74,6 +77,81 @@
 //! All lengths are in micrometres. `z_bottom_um` is the height of a layer's
 //! bottom face above the stackup origin and may be negative; its top face is at
 //! `z_bottom_um + thickness_um`.
+//!
+//! # Temperature
+//!
+//! A sheet resistance and a resistance per cut hold at one temperature, the
+//! reference temperature of the stackup, `reference_temperature_c` in degrees
+//! Celsius, and change with it. A conductor or a via layer may carry a linear
+//! temperature coefficient `tc1`, per kelvin, and a quadratic one `tc2`, per
+//! kelvin squared; each is optional, and a layer that writes neither keeps
+//! its resistance at every temperature. A coefficient and a reference
+//! temperature are any finite number, negative or zero; loading refuses a
+//! number that is not ([`StackupError::NonFinite`],
+//! [`StackupError::NonFiniteReferenceTemperature`]) and scales nothing: a
+//! document loads to the stackup it always did, and the coefficients are
+//! kept as written.
+//!
+//! [`Stackup::at_temperature`] scales the sheet resistance of every
+//! conductor and the resistance per cut of every via layer that carries a
+//! coefficient to a temperature `T`, in degrees Celsius, and hands back the
+//! stackup at `T`:
+//!
+//! ```text
+//! R(T) = R_ref · (1 + tc1 · (T − T_ref) + tc2 · (T − T_ref)²)
+//! ```
+//!
+//! Nothing else changes, so the capacitance, which reads heights,
+//! thicknesses and etch biases, is the same at every temperature. A layer
+//! that carries a coefficient needs the reference temperature to apply it
+//! from: a stackup without one is refused, never given an assumed value, and
+//! so is a factor that is not finite and positive, naming the layer. The
+//! layers that carry no coefficient are left as written, and
+//! [`pex::pipeline`](crate::pipeline#temperature) warns of each.
+//!
+//! ```
+//! use pex::stackup::Stackup;
+//!
+//! let stackup = Stackup::from_toml(r#"
+//! reference_temperature_c = 25.0
+//! dielectrics = []
+//!
+//! [[conductors]]
+//! name = "M1"
+//! gds_layer = 68
+//! gds_datatype = 20
+//! z_bottom_um = 0.5
+//! thickness_um = 0.3
+//! sheet_resistance_ohm_per_sq = 0.1
+//! etch_bias_um = 0.0
+//! tc1 = 0.0033
+//! tc2 = 0.000001
+//!
+//! [[conductors]]
+//! name = "M2"
+//! gds_layer = 69
+//! gds_datatype = 20
+//! z_bottom_um = 1.1
+//! thickness_um = 0.4
+//! sheet_resistance_ohm_per_sq = 0.05
+//! etch_bias_um = 0.0
+//!
+//! [[vias]]
+//! lower = "M1"
+//! upper = "M2"
+//! resistance_per_cut_ohm = 5.0
+//! cut_width_um = 0.2
+//! tc1 = 0.0005
+//! "#).unwrap();
+//! let hot = stackup.at_temperature(125.0).unwrap();
+//! // M1 at 125 °C: 0.1 · (1 + 0.0033 · 100 + 0.000001 · 100²) = 0.134.
+//! assert!((hot.conductors[0].sheet_resistance_ohm_per_sq - 0.134).abs() < 1e-15);
+//! // The via: 5 · (1 + 0.0005 · 100) = 5.25. M2 carries no coefficient.
+//! assert_eq!(hot.vias[0].resistance_per_cut_ohm, 5.25);
+//! assert_eq!(hot.conductors[1].sheet_resistance_ohm_per_sq, 0.05);
+//! // The stackup given is not touched.
+//! assert_eq!(stackup.conductors[0].sheet_resistance_ohm_per_sq, 0.1);
+//! ```
 //!
 //! # The shared structure file
 //!
@@ -201,6 +279,18 @@ impl fmt::Display for LayerKind {
     }
 }
 
+impl LayerKind {
+    /// One layer of the kind, as a message names it: `conductor layer`,
+    /// `via layer` or `dielectric layer`.
+    pub fn layer(self) -> &'static str {
+        match self {
+            LayerKind::Dielectric => "dielectric layer",
+            LayerKind::Conductor => "conductor layer",
+            LayerKind::Via => "via layer",
+        }
+    }
+}
+
 /// A dielectric slab: an insulator, or a substrate that also conducts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DielectricLayer {
@@ -236,6 +326,14 @@ pub struct ConductorLayer {
     /// shape drawn on the layer, positive outwards. Kept exactly as
     /// written; [`pex::bias`](crate::bias) applies it.
     pub etch_bias_um: f64,
+    /// Linear temperature coefficient of the sheet resistance, in per
+    /// kelvin, as written: `None` when the layer writes no `tc1`. Applied
+    /// by [`Stackup::at_temperature`].
+    pub tc1_per_k: Option<f64>,
+    /// Quadratic temperature coefficient of the sheet resistance, in per
+    /// kelvin squared, as written: `None` when the layer writes no `tc2`.
+    /// Applied by [`Stackup::at_temperature`].
+    pub tc2_per_k2: Option<f64>,
 }
 
 /// A cut layer that connects two conductor layers.
@@ -249,6 +347,22 @@ pub struct ViaLayer {
     pub resistance_per_cut_ohm: f64,
     /// Width of one cut in micrometres. Positive on a loaded stackup.
     pub cut_width_um: f64,
+    /// Linear temperature coefficient of the resistance per cut, in per
+    /// kelvin, as written: `None` when the layer writes no `tc1`. Applied
+    /// by [`Stackup::at_temperature`].
+    pub tc1_per_k: Option<f64>,
+    /// Quadratic temperature coefficient of the resistance per cut, in per
+    /// kelvin squared, as written: `None` when the layer writes no `tc2`.
+    /// Applied by [`Stackup::at_temperature`].
+    pub tc2_per_k2: Option<f64>,
+}
+
+impl ViaLayer {
+    /// The via layer as a message names it, `lower-upper`: a via has no
+    /// name of its own.
+    pub fn name(&self) -> String {
+        format!("{}-{}", self.lower, self.upper)
+    }
 }
 
 /// A planar process stackup, in document order.
@@ -264,6 +378,10 @@ pub struct Stackup {
     pub conductors: Vec<ConductorLayer>,
     /// Cut layers between conductor layers.
     pub vias: Vec<ViaLayer>,
+    /// The temperature in degrees Celsius the resistances are quoted at
+    /// and the temperature coefficients apply from: `None` when the
+    /// document gives no `reference_temperature_c`.
+    pub reference_temperature_c: Option<f64>,
 }
 
 impl Stackup {
@@ -290,6 +408,173 @@ impl Stackup {
             .map_err(|error| StackupError::parse(StackupFormat::Json, &error))?;
         raw.validate()
     }
+
+    /// The stackup at `temperature_c` degrees Celsius: a copy whose sheet
+    /// resistances and resistances per cut are those of [the temperature
+    /// coefficients](#temperature) at `temperature_c`, scaled from
+    /// [`reference_temperature_c`](Self::reference_temperature_c), and
+    /// nothing else changed. A layer that carries no coefficient keeps its
+    /// resistance; so does the whole stackup at its reference temperature.
+    ///
+    /// # Errors
+    ///
+    /// A [`TemperatureError`] when `temperature_c` is not finite, when a
+    /// layer carries a coefficient and the stackup has no reference
+    /// temperature, or when the factor of a layer is not finite and
+    /// positive; the last two name the layer.
+    pub fn at_temperature(&self, temperature_c: f64) -> Result<Self, TemperatureError> {
+        if !temperature_c.is_finite() {
+            return Err(TemperatureError::NonFinite(temperature_c));
+        }
+        let Some(reference_c) = self.reference_temperature_c else {
+            // Nothing to apply a coefficient from: well, so long as no
+            // layer carries one. No assumed value stands in.
+            if let Some((kind, layer)) = self.temperature_layers(true).next() {
+                return Err(TemperatureError::NoReferenceTemperature { kind, layer });
+            }
+            return Ok(self.clone());
+        };
+        let mut scaled = self.clone();
+        let dt = temperature_c - reference_c;
+        for layer in &mut scaled.conductors {
+            layer.sheet_resistance_ohm_per_sq = scaled_resistance(
+                layer.sheet_resistance_ohm_per_sq,
+                layer.tc1_per_k,
+                layer.tc2_per_k2,
+                dt,
+            )
+            .map_err(|factor| TemperatureError::Factor {
+                kind: LayerKind::Conductor,
+                layer: layer.name.clone(),
+                temperature_c,
+                factor,
+            })?;
+        }
+        for via in &mut scaled.vias {
+            via.resistance_per_cut_ohm = scaled_resistance(
+                via.resistance_per_cut_ohm,
+                via.tc1_per_k,
+                via.tc2_per_k2,
+                dt,
+            )
+            .map_err(|factor| TemperatureError::Factor {
+                kind: LayerKind::Via,
+                layer: via.name(),
+                temperature_c,
+                factor,
+            })?;
+        }
+        Ok(scaled)
+    }
+
+    /// The conductor and via layers that carry a temperature coefficient,
+    /// or those that carry none, in stackup order, each with the name a
+    /// message gives it: a conductor by its name, a via layer as
+    /// [`ViaLayer::name`].
+    fn temperature_layers(
+        &self,
+        with_coefficient: bool,
+    ) -> impl Iterator<Item = (LayerKind, String)> + '_ {
+        self.conductors
+            .iter()
+            .filter(move |layer| {
+                has_coefficient(layer.tc1_per_k, layer.tc2_per_k2) == with_coefficient
+            })
+            .map(|layer| (LayerKind::Conductor, layer.name.clone()))
+            .chain(
+                self.vias
+                    .iter()
+                    .filter(move |via| {
+                        has_coefficient(via.tc1_per_k, via.tc2_per_k2) == with_coefficient
+                    })
+                    .map(|via| (LayerKind::Via, via.name())),
+            )
+    }
+
+    /// The conductor and via layers that carry no temperature coefficient,
+    /// in stackup order, each with the name a message gives it: a
+    /// conductor by its name, a via layer as [`ViaLayer::name`]. Their
+    /// resistance is as written at every temperature.
+    pub fn layers_without_coefficients(&self) -> impl Iterator<Item = (LayerKind, String)> + '_ {
+        self.temperature_layers(false)
+    }
+}
+
+/// Why a stackup cannot be brought to a temperature.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemperatureError {
+    /// The temperature is NaN or infinite.
+    NonFinite(f64),
+    /// The layer carries a temperature coefficient and the stackup gives
+    /// no reference temperature to apply it from.
+    NoReferenceTemperature {
+        /// The kind of the layer.
+        kind: LayerKind,
+        /// The layer's name.
+        layer: String,
+    },
+    /// The factor of the resistance of the layer at `temperature_c` is
+    /// `factor`, which is not finite and positive.
+    Factor {
+        /// The kind of the layer.
+        kind: LayerKind,
+        /// The layer's name.
+        layer: String,
+        /// The temperature asked for, in degrees Celsius.
+        temperature_c: f64,
+        /// The factor `1 + tc1 · (T − T_ref) + tc2 · (T − T_ref)²`.
+        factor: f64,
+    },
+}
+
+impl fmt::Display for TemperatureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TemperatureError::NonFinite(value) => {
+                write!(f, "the temperature must be finite, got {value}")
+            }
+            TemperatureError::NoReferenceTemperature { kind, layer } => write!(
+                f,
+                "{} `{layer}` carries a temperature coefficient and the stackup gives no \
+                 `reference_temperature_c` to apply it from",
+                kind.layer()
+            ),
+            TemperatureError::Factor {
+                kind,
+                layer,
+                temperature_c,
+                factor,
+            } => write!(
+                f,
+                "{} `{layer}`: the factor of its resistance at {temperature_c} C is {factor}, \
+                 which must be finite and > 0",
+                kind.layer()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TemperatureError {}
+
+/// `r` at `dt` kelvin from its reference, by the coefficients `tc1` and
+/// `tc2` of its layer; the error is the factor when it is not finite and
+/// positive. A layer without a coefficient keeps `r`.
+fn scaled_resistance(r: f64, tc1: Option<f64>, tc2: Option<f64>, dt: f64) -> Result<f64, f64> {
+    if !has_coefficient(tc1, tc2) {
+        return Ok(r);
+    }
+    let factor = 1.0 + tc1.unwrap_or(0.0) * dt + tc2.unwrap_or(0.0) * dt * dt;
+    if factor.is_finite() && factor > 0.0 {
+        Ok(r * factor)
+    } else {
+        Err(factor)
+    }
+}
+
+/// Whether a layer that writes `tc1` and `tc2` carries a temperature
+/// coefficient.
+fn has_coefficient(tc1: Option<f64>, tc2: Option<f64>) -> bool {
+    tc1.is_some() || tc2.is_some()
 }
 
 /// Why a stackup document was refused.
@@ -313,6 +598,8 @@ pub enum StackupError {
         /// The offending value.
         value: f64,
     },
+    /// `reference_temperature_c` is NaN or infinite.
+    NonFiniteReferenceTemperature(f64),
     /// A number that must be positive is zero or negative.
     NonPositive {
         /// Array the layer comes from.
@@ -404,6 +691,9 @@ impl fmt::Display for StackupError {
                 field,
                 value,
             } => write!(f, "{kind}[{index}]: `{field}` must be finite, got {value}"),
+            StackupError::NonFiniteReferenceTemperature(value) => {
+                write!(f, "`reference_temperature_c` must be finite, got {value}")
+            }
             StackupError::NonPositive {
                 kind,
                 index,
@@ -463,6 +753,8 @@ struct RawStackup {
     dielectrics: Vec<Table<RawDielectric>>,
     conductors: Vec<Table<RawConductor>>,
     vias: Vec<Table<RawVia>>,
+    #[serde(default)]
+    reference_temperature_c: Option<f64>,
 }
 
 /// A value that must be written as an object or table, never as a sequence.
@@ -512,6 +804,10 @@ struct RawConductor {
     thickness_um: f64,
     sheet_resistance_ohm_per_sq: f64,
     etch_bias_um: f64,
+    #[serde(default)]
+    tc1: Option<f64>,
+    #[serde(default)]
+    tc2: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -520,6 +816,10 @@ struct RawVia {
     upper: String,
     resistance_per_cut_ohm: f64,
     cut_width_um: f64,
+    #[serde(default)]
+    tc1: Option<f64>,
+    #[serde(default)]
+    tc2: Option<f64>,
 }
 
 impl RawStackup {
@@ -529,6 +829,7 @@ impl RawStackup {
             dielectrics,
             conductors,
             vias,
+            reference_temperature_c: raw,
         } = self;
 
         let dielectrics = check_all(dielectrics, |index, Table(raw)| {
@@ -541,11 +842,19 @@ impl RawStackup {
         let vias = check_all(vias, |index, Table(raw)| {
             checked_via(&first_by_name, index, raw)
         })?;
+        let reference_temperature_c = match raw {
+            None => None,
+            Some(value) if value.is_finite() => Some(value),
+            Some(value) => {
+                return Err(StackupError::NonFiniteReferenceTemperature(value));
+            }
+        };
 
         Ok(Stackup {
             dielectrics,
             conductors,
             vias,
+            reference_temperature_c,
         })
     }
 }
@@ -609,6 +918,8 @@ fn checked_conductor(index: usize, raw: RawConductor) -> Result<ConductorLayer, 
             raw.sheet_resistance_ohm_per_sq,
         )?,
         etch_bias_um: finite(kind, index, "etch_bias_um", raw.etch_bias_um)?,
+        tc1_per_k: optional_finite(kind, index, "tc1", raw.tc1)?,
+        tc2_per_k2: optional_finite(kind, index, "tc2", raw.tc2)?,
         name: raw.name,
         gds_layer: raw.gds_layer,
         gds_datatype: raw.gds_datatype,
@@ -634,6 +945,8 @@ fn checked_via(
         return Err(StackupError::SelfConnectedVia { index, name: lower });
     }
     Ok(ViaLayer {
+        tc1_per_k: optional_finite(kind, index, "tc1", raw.tc1)?,
+        tc2_per_k2: optional_finite(kind, index, "tc2", raw.tc2)?,
         lower,
         upper,
         resistance_per_cut_ohm,
@@ -699,6 +1012,18 @@ fn finite(
             value,
         })
     }
+}
+
+/// Passes an optional number through, which must be finite when written.
+fn optional_finite(
+    kind: LayerKind,
+    index: usize,
+    field: &'static str,
+    value: Option<f64>,
+) -> Result<Option<f64>, StackupError> {
+    value
+        .map(|value| finite(kind, index, field, value))
+        .transpose()
 }
 
 /// Passes a finite number that is not negative through, a negative zero as
@@ -922,6 +1247,8 @@ cut_width_um = 0.2
                     thickness_um: 0.3,
                     sheet_resistance_ohm_per_sq: 0.1,
                     etch_bias_um: -0.01,
+                    tc1_per_k: None,
+                    tc2_per_k2: None,
                 },
                 ConductorLayer {
                     name: "M2".to_owned(),
@@ -931,6 +1258,8 @@ cut_width_um = 0.2
                     thickness_um: 1.0,
                     sheet_resistance_ohm_per_sq: 0.05,
                     etch_bias_um: 0.0,
+                    tc1_per_k: None,
+                    tc2_per_k2: None,
                 },
             ]
         );
@@ -941,6 +1270,8 @@ cut_width_um = 0.2
                 upper: "M2".to_owned(),
                 resistance_per_cut_ohm: 5.0,
                 cut_width_um: 0.2,
+                tc1_per_k: None,
+                tc2_per_k2: None,
             }]
         );
     }
@@ -1167,6 +1498,7 @@ cut_width_um = 0.2
                     dielectrics: vec![],
                     conductors: vec![],
                     vias: vec![],
+                    reference_temperature_c: None,
                 }
             );
         }
@@ -1530,6 +1862,355 @@ cut_width_um = 0.2
         assert_eq!(
             error.to_string(),
             "conductors `M1` and `M2` share GDS layer/datatype 68/20"
+        );
+    }
+
+    /// The last field of a layer of the base document, in each format:
+    /// `tc1` and `tc2` are written after it.
+    const M1_END: (&str, &str) = ("etch_bias_um = -0.01\n", "\"etch_bias_um\": -0.01");
+    const M2_END: (&str, &str) = ("etch_bias_um = 0.0\n", "\"etch_bias_um\": 0.0");
+    const VIA_END: (&str, &str) = ("cut_width_um = 0.2\n", "\"cut_width_um\": 0.2");
+
+    /// `text` with `keys` written after the last field `end` of a layer,
+    /// each a key and the number to write for it.
+    fn with_keys(
+        text: &str,
+        format: StackupFormat,
+        end: (&str, &str),
+        keys: &[(&str, &str)],
+    ) -> String {
+        let end = match format {
+            StackupFormat::Toml => end.0,
+            StackupFormat::Json => end.1,
+        };
+        let added: String = match format {
+            StackupFormat::Toml => keys
+                .iter()
+                .map(|(key, value)| format!("{key} = {value}\n"))
+                .collect(),
+            StackupFormat::Json => keys
+                .iter()
+                .map(|(key, value)| format!(", \"{key}\": {value}"))
+                .collect(),
+        };
+        edited(text, end, &format!("{end}{added}"))
+    }
+
+    /// The base document of `format` with `value` as its reference
+    /// temperature.
+    fn with_reference(format: StackupFormat, value: &str) -> String {
+        match format {
+            // The keys of the root table come before any `[[table]]` of it.
+            StackupFormat::Toml => {
+                format!("reference_temperature_c = {value}\n{}", base(format))
+            }
+            StackupFormat::Json => edited(
+                base(format),
+                "{\n",
+                &format!("{{\n  \"reference_temperature_c\": {value},\n"),
+            ),
+        }
+    }
+
+    /// The base stackup with a reference temperature of 25 °C, `tc1` and
+    /// `tc2` on M1, `tc2` alone on M2 and `tc1` alone on the via.
+    fn coefficient_stackup() -> Stackup {
+        let text = with_reference(StackupFormat::Toml, "25.0");
+        let text = with_keys(
+            &text,
+            StackupFormat::Toml,
+            M1_END,
+            &[("tc1", "0.0033"), ("tc2", "0.000001")],
+        );
+        let text = with_keys(&text, StackupFormat::Toml, M2_END, &[("tc2", "-0.000002")]);
+        let text = with_keys(&text, StackupFormat::Toml, VIA_END, &[("tc1", "0.0005")]);
+        ok(StackupFormat::Toml, &text)
+    }
+
+    #[test]
+    fn temperature_coefficients_and_the_reference_load_in_both_formats() {
+        let mut loaded = Vec::new();
+        for format in FORMATS {
+            let implicit = ok(format, base(format));
+            assert_eq!(implicit.reference_temperature_c, None);
+            for layer in &implicit.conductors {
+                assert_eq!((layer.tc1_per_k, layer.tc2_per_k2), (None, None));
+            }
+            assert_eq!(
+                (implicit.vias[0].tc1_per_k, implicit.vias[0].tc2_per_k2),
+                (None, None)
+            );
+
+            let text = with_reference(format, "25.0");
+            let text = with_keys(&text, format, M1_END, &[("tc1", "0.0033"), ("tc2", "1e-6")]);
+            let text = with_keys(&text, format, VIA_END, &[("tc1", "0.0005")]);
+            // A coefficient of zero is written, and is a coefficient.
+            let text = with_keys(&text, format, M2_END, &[("tc2", "-2e-6"), ("tc1", "0")]);
+            let stackup = ok(format, &text);
+            assert_eq!(stackup.reference_temperature_c, Some(25.0));
+            let (m1, m2) = (&stackup.conductors[0], &stackup.conductors[1]);
+            assert_eq!((m1.tc1_per_k, m1.tc2_per_k2), (Some(0.0033), Some(1e-6)));
+            assert_eq!((m2.tc1_per_k, m2.tc2_per_k2), (Some(0.0), Some(-2e-6)));
+            assert_eq!(
+                (stackup.vias[0].tc1_per_k, stackup.vias[0].tc2_per_k2),
+                (Some(0.0005), None)
+            );
+            // Nothing else of the stackup moved.
+            let mut expected = implicit.clone();
+            expected.reference_temperature_c = Some(25.0);
+            expected.conductors[0].tc1_per_k = Some(0.0033);
+            expected.conductors[0].tc2_per_k2 = Some(1e-6);
+            expected.conductors[1].tc1_per_k = Some(0.0);
+            expected.conductors[1].tc2_per_k2 = Some(-2e-6);
+            expected.vias[0].tc1_per_k = Some(0.0005);
+            assert_eq!(stackup, expected, "{format}");
+            loaded.push(stackup);
+        }
+        assert_eq!(loaded[0], loaded[1]);
+    }
+
+    #[test]
+    fn non_finite_temperature_values_are_refused() {
+        let cases = [
+            (M1_END, LayerKind::Conductor, 0, "tc1"),
+            (M2_END, LayerKind::Conductor, 1, "tc2"),
+            (VIA_END, LayerKind::Via, 0, "tc1"),
+            (VIA_END, LayerKind::Via, 0, "tc2"),
+        ];
+        for (end, kind, index, field) in cases {
+            for (text, value) in [
+                ("nan", f64::NAN),
+                ("inf", f64::INFINITY),
+                ("-inf", f64::NEG_INFINITY),
+            ] {
+                let document = with_keys(TOML, StackupFormat::Toml, end, &[(field, text)]);
+                let StackupError::NonFinite {
+                    kind: got_kind,
+                    index: got_index,
+                    field: got_field,
+                    value: got_value,
+                } = refused(StackupFormat::Toml, &document)
+                else {
+                    panic!("{field} = {text}: expected NonFinite")
+                };
+                assert_eq!(
+                    (got_kind, got_index, got_field, got_value.to_bits()),
+                    (kind, index, field, value.to_bits()),
+                    "{field} = {text}"
+                );
+            }
+        }
+        assert!(matches!(
+            refused(
+                StackupFormat::Toml,
+                &with_reference(StackupFormat::Toml, "nan")
+            ),
+            StackupError::NonFiniteReferenceTemperature(value) if value.is_nan()
+        ));
+        for (text, value) in [("inf", f64::INFINITY), ("-inf", f64::NEG_INFINITY)] {
+            assert_eq!(
+                refused(
+                    StackupFormat::Toml,
+                    &with_reference(StackupFormat::Toml, text)
+                ),
+                StackupError::NonFiniteReferenceTemperature(value),
+                "{text}"
+            );
+        }
+        // JSON writes none of them: a bare `NaN` is not a number to it,
+        // and a number beyond f64 is a parse error in either format.
+        assert!(matches!(
+            refused(
+                StackupFormat::Json,
+                &with_reference(StackupFormat::Json, "NaN")
+            ),
+            StackupError::Parse { .. }
+        ));
+        for format in FORMATS {
+            for document in [
+                with_reference(format, "1e999"),
+                with_keys(base(format), format, VIA_END, &[("tc2", "-1e999")]),
+            ] {
+                assert!(
+                    matches!(&refused(format, &document), StackupError::Parse { format: got, .. } if *got == format),
+                    "{format}: expected a parse error for {document:?}"
+                );
+            }
+        }
+        assert_eq!(
+            StackupError::NonFiniteReferenceTemperature(f64::NAN).to_string(),
+            "`reference_temperature_c` must be finite, got NaN"
+        );
+    }
+
+    #[test]
+    fn at_temperature_scales_every_resistance_of_a_layer_with_a_coefficient() {
+        let stackup = coefficient_stackup();
+        let factor = |tc1: f64, tc2: f64, dt: f64| 1.0 + tc1 * dt + tc2 * dt * dt;
+        for temperature_c in [125.0, -40.0, 25.0, 0.0, 26.85] {
+            let dt = temperature_c - 25.0;
+            let mut expected = stackup.clone();
+            expected.conductors[0].sheet_resistance_ohm_per_sq *= factor(0.0033, 1e-6, dt);
+            expected.conductors[1].sheet_resistance_ohm_per_sq *= factor(0.0, -2e-6, dt);
+            expected.vias[0].resistance_per_cut_ohm *= factor(0.0005, 0.0, dt);
+            assert_eq!(
+                stackup.at_temperature(temperature_c).unwrap(),
+                expected,
+                "{temperature_c} C"
+            );
+        }
+        // Hand values at 125 °C, 100 K from the reference: M1 by 1.34, M2
+        // by 0.98 and the via by 1.05.
+        let hot = stackup.at_temperature(125.0).unwrap();
+        assert!((hot.conductors[0].sheet_resistance_ohm_per_sq - 0.134).abs() < 1e-15);
+        assert!((hot.conductors[1].sheet_resistance_ohm_per_sq - 0.049).abs() < 1e-15);
+        assert_eq!(hot.vias[0].resistance_per_cut_ohm, 5.25);
+        assert_eq!(
+            (hot.conductors[0].tc1_per_k, hot.vias[0].tc1_per_k),
+            (Some(0.0033), Some(0.0005)),
+            "the coefficients are kept"
+        );
+        // At the reference, the same stackup to the bit; the one given is
+        // not touched.
+        assert_eq!(stackup.at_temperature(25.0).unwrap(), stackup);
+        assert_eq!(stackup.conductors[0].sheet_resistance_ohm_per_sq, 0.1);
+        assert_eq!(stackup.vias[0].resistance_per_cut_ohm, 5.0);
+    }
+
+    #[test]
+    fn a_temperature_refuses_what_cannot_be_scaled() {
+        // A coefficient with no reference temperature to apply it from is
+        // refused, the first such layer named: a conductor first, a via
+        // when only a via carries one.
+        let m1_only = with_keys(TOML, StackupFormat::Toml, M1_END, &[("tc2", "1e-6")]);
+        assert_eq!(
+            ok(StackupFormat::Toml, &m1_only).at_temperature(125.0),
+            Err(TemperatureError::NoReferenceTemperature {
+                kind: LayerKind::Conductor,
+                layer: "M1".to_owned(),
+            })
+        );
+        let via_only = with_keys(TOML, StackupFormat::Toml, VIA_END, &[("tc1", "0.0005")]);
+        assert_eq!(
+            ok(StackupFormat::Toml, &via_only).at_temperature(125.0),
+            Err(TemperatureError::NoReferenceTemperature {
+                kind: LayerKind::Via,
+                layer: "M1-M2".to_owned(),
+            })
+        );
+        // With no coefficient, no reference is needed: the same stackup.
+        let plain = ok(StackupFormat::Toml, TOML);
+        assert_eq!(plain.at_temperature(125.0).unwrap(), plain);
+
+        // A factor that is zero, negative or not finite names the layer:
+        // at 153 °C the M2 coefficient of -1/128, -2/128 and f64::MAX per
+        // kelvin gives 0, -1 and infinity.
+        let mut stackup = coefficient_stackup();
+        for (tc1, factor) in [
+            (-0.0078125, 0.0),
+            (-0.015625, -1.0),
+            (f64::MAX, f64::INFINITY),
+        ] {
+            stackup.conductors[1].tc1_per_k = Some(tc1);
+            stackup.conductors[1].tc2_per_k2 = None;
+            assert_eq!(
+                stackup.at_temperature(153.0),
+                Err(TemperatureError::Factor {
+                    kind: LayerKind::Conductor,
+                    layer: "M2".to_owned(),
+                    temperature_c: 153.0,
+                    factor,
+                }),
+                "tc1 = {tc1}"
+            );
+        }
+        // The quadratic term alone, and a via layer.
+        stackup.conductors[1].tc1_per_k = None;
+        stackup.conductors[1].tc2_per_k2 = Some(-1.0 / (128.0 * 128.0));
+        assert_eq!(
+            stackup.at_temperature(153.0),
+            Err(TemperatureError::Factor {
+                kind: LayerKind::Conductor,
+                layer: "M2".to_owned(),
+                temperature_c: 153.0,
+                factor: 0.0,
+            })
+        );
+        stackup.conductors[1].tc2_per_k2 = None;
+        stackup.vias[0].tc1_per_k = Some(-0.015625);
+        assert_eq!(
+            stackup.at_temperature(153.0),
+            Err(TemperatureError::Factor {
+                kind: LayerKind::Via,
+                layer: "M1-M2".to_owned(),
+                temperature_c: 153.0,
+                factor: -1.0,
+            })
+        );
+        // A temperature that is not finite.
+        assert!(matches!(
+            plain.at_temperature(f64::NAN),
+            Err(TemperatureError::NonFinite(value)) if value.is_nan()
+        ));
+        for temperature_c in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                plain.at_temperature(temperature_c),
+                Err(TemperatureError::NonFinite(temperature_c))
+            );
+        }
+        assert_eq!(
+            TemperatureError::NoReferenceTemperature {
+                kind: LayerKind::Conductor,
+                layer: "M1".to_owned(),
+            }
+            .to_string(),
+            "conductor layer `M1` carries a temperature coefficient and the stackup gives no \
+             `reference_temperature_c` to apply it from"
+        );
+        assert_eq!(
+            TemperatureError::Factor {
+                kind: LayerKind::Via,
+                layer: "M1-M2".to_owned(),
+                temperature_c: 153.0,
+                factor: 0.0,
+            }
+            .to_string(),
+            "via layer `M1-M2`: the factor of its resistance at 153 C is 0, which must be \
+             finite and > 0"
+        );
+        assert_eq!(
+            TemperatureError::NonFinite(f64::NAN).to_string(),
+            "the temperature must be finite, got NaN"
+        );
+    }
+
+    #[test]
+    fn the_layers_without_a_coefficient_are_named() {
+        assert_eq!(
+            coefficient_stackup()
+                .layers_without_coefficients()
+                .collect::<Vec<_>>(),
+            Vec::<(LayerKind, String)>::new()
+        );
+        let plain = ok(StackupFormat::Toml, TOML);
+        assert_eq!(
+            plain.layers_without_coefficients().collect::<Vec<_>>(),
+            [
+                (LayerKind::Conductor, "M1".to_owned()),
+                (LayerKind::Conductor, "M2".to_owned()),
+                (LayerKind::Via, "M1-M2".to_owned()),
+            ]
+        );
+        // Only the layers without one, each once, whatever the others.
+        let m2_only = with_keys(TOML, StackupFormat::Toml, M2_END, &[("tc1", "0.002")]);
+        assert_eq!(
+            ok(StackupFormat::Toml, &m2_only)
+                .layers_without_coefficients()
+                .collect::<Vec<_>>(),
+            [
+                (LayerKind::Conductor, "M1".to_owned()),
+                (LayerKind::Via, "M1-M2".to_owned()),
+            ]
         );
     }
 }

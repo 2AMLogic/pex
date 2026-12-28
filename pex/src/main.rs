@@ -10,7 +10,7 @@
 //!      | --stratified [--top-epsilon-r <f>] [--backside open|ground]
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
-//!     [--max-cell <units>] [--threshold <s>]
+//!     [--max-cell <units>] [--threshold <s>] [--temperature <C>]
 //!     [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
 //!     [--design <name>] [--subckt <name>]
 //! ```
@@ -47,6 +47,19 @@
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
+//!
+//! A stackup may give its conductor and via layers temperature
+//! coefficients `tc1` and `tc2` and a reference temperature
+//! `reference_temperature_c`, in degrees Celsius, and
+//! [`pex::stackup`](pex::stackup#temperature) states how they apply. With
+//! `--temperature <C>` every sheet and cut resistance of a layer that
+//! carries a coefficient is scaled to C degrees Celsius before anything is
+//! meshed; the capacitance does not change. A layer that carries none
+//! keeps its resistance and is named in a warning on the standard error,
+//! and a coefficient with no reference temperature is refused. The JSON
+//! summary records the temperature and the reference under `temperature`,
+//! and the SPEF file carries them as a comment, only when a temperature
+//! is given: without one the files are as before, byte for byte.
 //!
 //! A shape marked floating in the layout, or drawn on a pair the layer
 //! map names a fill layer of a stream, is dummy metal: it carries no net
@@ -93,7 +106,7 @@ USAGE:
         (--epsilon-r <f> [--ground-plane <z um>] |
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
-        [--max-cell <units>] [--threshold <s>]
+        [--max-cell <units>] [--threshold <s>] [--temperature <C>]
         [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
         [--design <name>] [--subckt <name>]
 
@@ -118,6 +131,8 @@ OPTIONS:
     --edge-grading <n>     Halvings of the cells next to a conductor edge (default 0)
     --max-cell <units>     Largest sheet cell in coordinate units (unrefined by default)
     --threshold <s>        Reduce at a time constant below s seconds (none by default)
+    --temperature <C>      Scale every sheet and cut resistance of a layer with a temperature
+                           coefficient to C degrees Celsius (as written by default)
     --windowed             Solve the capacitance window by window below 8192 panels too;
                            above them it is windowed whatever is given
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
@@ -172,6 +187,7 @@ struct Args {
     edge_grading: Option<u32>,
     max_cell: Option<f64>,
     threshold: Option<f64>,
+    temperature_c: Option<f64>,
     windowed: bool,
     halo: Option<f64>,
     section: Option<f64>,
@@ -258,6 +274,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             }
             "--max-cell" => parsed.max_cell = Some(reader.number(&flag)?),
             "--threshold" => parsed.threshold = Some(reader.number(&flag)?),
+            "--temperature" => parsed.temperature_c = Some(reader.number(&flag)?),
             "--windowed" => parsed.windowed = true,
             "--halo" => parsed.halo = Some(reader.number(&flag)?),
             "--section" => parsed.section = Some(reader.number(&flag)?),
@@ -517,6 +534,7 @@ fn options(args: &Args) -> Options {
     if let Some(threshold_s) = args.threshold {
         options.threshold_s = threshold_s;
     }
+    options.temperature_c = args.temperature_c;
     options.windowed = args.windowed;
     if let Some(halo_um) = args.halo {
         options.windows.halo_um = halo_um;
@@ -580,7 +598,7 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         eprintln!("pex: warning: {warning}");
     }
     for warning in &extraction.summary.warnings {
-        eprintln!("pex: warning: {}: {warning}", warning.code);
+        eprintln!("pex: warning: {}: {warning}", warning.code());
     }
     let floating = &extraction.summary.floating;
     if !floating.cut.is_empty() {

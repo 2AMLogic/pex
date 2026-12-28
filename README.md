@@ -74,6 +74,17 @@ bounds float as well. Without either, such metal is held at zero volts as
 before. A layout without floating shapes produces the same SPEF, SPICE and
 JSON files byte for byte.
 
+A stackup may give a reference temperature (`reference_temperature_c`, in
+degrees Celsius) and, on each conductor and via layer, a linear `tc1` and
+a quadratic `tc2` temperature coefficient. `--temperature <C>` scales
+every sheet and cut resistance of a layer that carries a coefficient to
+C degrees Celsius as `R_ref · (1 + tc1 · ΔT + tc2 · ΔT²)`, before anything
+is meshed; the capacitance does not change. A layer without a coefficient
+keeps its resistance and is named in a warning, and a coefficient with no
+reference temperature is refused. The JSON summary records the
+temperature under `temperature` and the SPEF file carries it as a
+comment. Without `--temperature` the files are byte for byte as before.
+
 ## Why build this
 
 Post-layout sign-off on analog, mixed-signal, and standard-cell designs lives or
@@ -105,7 +116,8 @@ geometry, dielectric stackup descriptions, and
    values.
 2. **Stackup and geometry model (partially implemented).** Validated TOML and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
-   resistance, etch bias and via cuts. The shared structure file (JSON,
+   resistance, etch bias, via cuts and their temperature coefficients. The
+   shared structure file (JSON,
    format version 1) supplies the dielectric layers while the process table
    supplies the conductors and vias. `pex::gds` reads binary GDSII into the
    layout model with a layer map. OASIS and DEF/LEF ingestion remain planned.

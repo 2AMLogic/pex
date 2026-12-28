@@ -3188,6 +3188,7 @@ fn dielectric_stack(spec: &[(f64, f64, f64)]) -> Stackup {
             .collect(),
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     }
 }
 
@@ -3530,6 +3531,7 @@ fn conductive_stack(spec: &[(f64, f64, f64, f64)]) -> Stackup {
             .collect(),
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     }
 }
 

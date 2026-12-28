@@ -1075,6 +1075,7 @@ mod tests {
                 .collect(),
             conductors: vec![],
             vias: vec![],
+            reference_temperature_c: None,
         };
         // Bulk and epi silicon under an oxide, written out of order.
         let epi_on_bulk = stack(&[(3., 2., 11.9, 10.), (5., 1., 3.9, 0.), (0., 3., 11.9, 1e4)]);

@@ -1727,6 +1727,7 @@ mod multilayer {
         };
         let design = Design {
             name: "pair".into(),
+            comments: Vec::new(),
             nets: vec![net("a", "a:"), net("v", "v:")],
         };
         let text = spef::write(&reduced, &design).unwrap();
