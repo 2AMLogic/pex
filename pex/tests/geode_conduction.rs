@@ -186,6 +186,8 @@ fn via_layer(resistance_per_cut_ohm: f64, cut_width_um: f64) -> ViaLayer {
         upper: "M2".to_owned(),
         resistance_per_cut_ohm,
         cut_width_um,
+        tc1_per_k: None,
+        tc2_per_k2: None,
     }
 }
 
