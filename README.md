@@ -347,8 +347,13 @@ SPEF, SPICE and the JSON summary: the network passes
 `pex::verify` before and after a reduction, the direct-current conductance
 among the pins, a Schur complement of the network solved by the test's own
 code, is the same before and after and is the resistance the summary
-reports; a net with no pin or with one is a warning by name and in no
-file; a mesh above the dense panel limit takes the windowed path, whose
+reports; a net with one pin is in all three files as a distributed
+network from its pin, with its capacitance to ground and its coupling to
+the other nets (which is then no longer in those nets' capacitance to
+ground), and for a layout with one, on the dense and the windowed path,
+each net's ground and couplings are those of the solved matrix within
+`1e-9` of its largest diagonal entry; a net with no pin is a warning by
+name and in no file; a mesh above the dense panel limit takes the windowed path, whose
 summary names the path, the controls, the windows, the dropped couplings
 and the asymmetry, and a window itself above the limit is `WindowTooLarge`
 and the command exits non-zero having written no file; `--threads` writes

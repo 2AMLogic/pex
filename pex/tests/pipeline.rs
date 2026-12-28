@@ -655,18 +655,16 @@ fn the_network_holds_the_invariants_and_its_dc_behaviour_before_and_after_reduct
 }
 
 #[test]
-fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
+fn a_net_with_no_pin_is_a_warning_not_a_loss() {
     let input = layout(
         vec![
             shape("M1", Some("in"), rect(0.0, 0.0, 10.0, 2.0)),
-            shape("M1", Some("stub"), rect(0.0, 4.0, 6.0, 6.0)),
             shape("M2", Some("plane"), rect(-10.0, -10.0, 30.0, 20.0)),
         ],
         vec![],
         vec![
             port("in", Direction::Input, "M1", 0.5, 0.5),
             port("out", Direction::Output, "M1", 8.5, 0.5),
-            port("tip", Direction::InOut, "M1", 4.5, 4.5),
         ],
     );
     let extracted = run(&input, &options());
@@ -675,39 +673,27 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
     assert_eq!(summary.nets[0].name, "in");
     assert_eq!(
         summary.warnings,
-        vec![
-            pex::pipeline::Warning::TooFewPins {
-                net: "plane".into(),
-                pins: 0
-            },
-            pex::pipeline::Warning::TooFewPins {
-                net: "stub".into(),
-                pins: 1
-            },
-        ]
+        vec![Warning::TooFewPins {
+            net: "plane".into(),
+            pins: 0
+        }]
     );
     assert_eq!(summary.warnings[0].code(), Code::TooFewPins);
     assert!(summary.warnings[0]
         .to_string()
         .contains("net `plane` has 0 pins"));
-    assert!(summary.warnings[1]
-        .to_string()
-        .contains("net `stub` has 1 pin"));
     let spef = extracted.spef().unwrap();
     let file = blocks(&spef);
     assert_eq!(file.keys().map(String::as_str).collect::<Vec<_>>(), ["in"]);
     assert_eq!(ports(&extracted.spice("dut").unwrap()), ["in", "out"]);
     let json = extracted.json().unwrap();
     assert!(json.contains(r#""code": "too_few_pins""#), "{json}");
-    assert!(
-        json.contains(r#""net": "plane""#) && json.contains(r#""net": "stub""#),
-        "{json}"
-    );
+    assert!(json.contains(r#""net": "plane""#), "{json}");
     // A layout of such nets alone gives files with no net and no port.
     let alone = layout(
-        vec![shape("M1", Some("stub"), rect(0.0, 0.0, 6.0, 2.0))],
+        vec![shape("M1", Some("plane"), rect(0.0, 0.0, 6.0, 2.0))],
         vec![],
-        vec![port("tip", Direction::InOut, "M1", 1.5, 0.5)],
+        vec![],
     );
     let extracted = run(&alone, &options());
     assert_eq!(extracted.network.nodes().len(), 0);
@@ -721,6 +707,176 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
         .spice("dut")
         .unwrap()
         .contains(".subckt dut\n.ends dut\n"));
+}
+
+/// The model of [`two_nets`] with `tip`, a stub on `M2` of one port beside
+/// `out`, and `plane`, metal on `M1` under them with no pin. With
+/// `pinned` false `tip` has no pin either.
+fn stubbed(pinned: bool) -> Layout {
+    let mut input = two_nets();
+    input.shapes.extend([
+        shape("M2", Some("tip"), rect(12.0, 8.0, 20.0, 10.0)),
+        shape("M1", Some("plane"), rect(12.0, 3.0, 22.0, 9.0)),
+    ]);
+    if pinned {
+        input
+            .pins
+            .push(port("tip", Direction::InOut, "M2", 12.5, 8.5));
+    }
+    input
+}
+
+#[test]
+fn a_net_with_one_pin_is_extracted_into_every_file() {
+    let extracted = run(&stubbed(true), &options());
+    let summary = &extracted.summary;
+    assert_eq!(summary.net_count, 3);
+    assert_eq!(
+        summary.warnings,
+        vec![Warning::TooFewPins {
+            net: "plane".into(),
+            pins: 0
+        }]
+    );
+    check(&extracted.network);
+    let tip = net(summary, "tip");
+    assert_eq!(tip.pins, ["tip"]);
+    assert!(tip.resistance_ohm.is_empty());
+    assert!(tip.nodes > 1, "a distributed network: {}", tip.nodes);
+    assert!(tip.ground_capacitance_f > 0.0);
+    // Each coupling is alike in the maps of both nets.
+    for other in ["in", "out"] {
+        let there = tip.coupling_capacitance_f[other];
+        assert!(there > 0.0);
+        assert_eq!(there, net(summary, other).coupling_capacitance_f["tip"]);
+    }
+    let spef = extracted.spef().unwrap();
+    let (total_ff, connections, capacitors, resistors) = blocks(&spef)["tip"];
+    assert!(close(total_ff, total(tip) * 1e15, 1e-6), "{total_ff}");
+    assert_eq!(connections, 1);
+    assert!(capacitors > 0 && resistors > 0, "{spef}");
+    assert!(ports(&extracted.spice("dut").unwrap()).contains(&"tip".to_string()));
+    let json = extracted.json().unwrap();
+    assert!(json.contains(r#""name": "tip""#), "{json}");
+
+    // Without its pin, what the neighbours had to `tip` is to ground.
+    let without = run(&stubbed(false), &options());
+    assert_eq!(without.summary.net_count, 2);
+    for other in ["in", "out"] {
+        let (now, then) = (net(summary, other), net(&without.summary, other));
+        assert!(close(
+            then.ground_capacitance_f,
+            now.ground_capacitance_f + now.coupling_capacitance_f["tip"],
+            1e-9
+        ));
+        assert!(close(total(now), total(then), 1e-9));
+    }
+
+    // The pin stays under a reduction, and so does the capacitance.
+    let mut reduced = options();
+    reduced.threshold_s = 1.0;
+    let reduced = run(&stubbed(true), &reduced);
+    check(&reduced.network);
+    let short = net(&reduced.summary, "tip");
+    assert_eq!((short.nodes, short.pins.len()), (1, 1));
+    assert!(close(total(short), total(tip), 1e-9));
+    reduced.spef().unwrap();
+    reduced.spice("dut").unwrap();
+}
+
+#[test]
+fn the_capacitances_of_a_one_pin_layout_are_the_solved_matrix_on_both_paths() {
+    let input = stubbed(true);
+    let stackup = stackup(0.0);
+    let nets = input.resolve(&stackup).unwrap();
+    let medium = Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    };
+    for windowed in [false, true] {
+        let mut options = options();
+        options.windowed = windowed;
+        options.windows.halo_um = 2.0;
+        options.windows.section_um = 4.0;
+        let extracted = run(&input, &options);
+        let panels = cut_panels(&nets.geometry(options.surface), &options.panels).unwrap();
+        let (conductors, matrix) = if windowed {
+            let solve = solve_windowed(&panels, &medium, &options.windows, &options.solve).unwrap();
+            (solve.conductors, solve.matrix)
+        } else {
+            let solve = pex::capacitance::solve(&panels, &medium, &options.solve).unwrap();
+            (solve.conductors, solve.matrix)
+        };
+        let at = |name: &str| conductors.iter().position(|c| c == name).unwrap();
+        let largest = (0..matrix.len()).map(|k| matrix[k][k]).fold(0.0, f64::max);
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * largest;
+        let names = ["in", "out", "tip"];
+        for name in names {
+            let found = net(&extracted.summary, name);
+            // `plane`, held quiet, counts as ground.
+            let ground: f64 = names.iter().map(|other| matrix[at(name)][at(other)]).sum();
+            assert!(
+                near(found.ground_capacitance_f, ground),
+                "{name}: {windowed}"
+            );
+            for other in names.into_iter().filter(|&other| other != name) {
+                let coupling = found
+                    .coupling_capacitance_f
+                    .get(other)
+                    .copied()
+                    .unwrap_or(0.0);
+                assert!(
+                    near(coupling, -matrix[at(name)][at(other)]),
+                    "{name} to {other}: {windowed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layout_whose_only_net_has_one_pin_gives_that_net_and_port() {
+    // A wire with a pin at one end, and metal that is all under its pin.
+    for (length, resistive) in [(6.0, true), (1.0, false)] {
+        let alone = layout(
+            vec![shape("M1", Some("stub"), rect(0.0, 0.0, length, 1.0))],
+            vec![],
+            vec![port("tip", Direction::InOut, "M1", 0.0, 0.0)],
+        );
+        let extracted = run(&alone, &options());
+        check(&extracted.network);
+        assert_eq!(
+            (extracted.summary.net_count, extracted.summary.port_count),
+            (1, 1)
+        );
+        assert!(extracted.summary.warnings.is_empty());
+        let (total_ff, connections, capacitors, resistors) =
+            blocks(&extracted.spef().unwrap())["stub"];
+        assert!(total_ff > 0.0 && capacitors > 0);
+        assert_eq!(connections, 1);
+        assert_eq!(resistors > 0, resistive);
+        assert_eq!(ports(&extracted.spice("dut").unwrap()), ["tip"]);
+        extracted.json().unwrap();
+    }
+}
+
+#[test]
+fn a_one_pin_net_in_two_pieces_is_refused_as_any_net_is() {
+    let apart = layout(
+        vec![
+            shape("M1", Some("stub"), rect(0.0, 0.0, 6.0, 2.0)),
+            shape("M1", Some("stub"), rect(0.0, 4.0, 6.0, 6.0)),
+        ],
+        vec![],
+        vec![port("tip", Direction::InOut, "M1", 0.5, 0.5)],
+    );
+    let found = pex::pipeline::extract(&apart, &stackup(0.0), &dielectric(), &options());
+    assert!(matches!(
+        found,
+        Err(Error::Resistance(
+            pex::resistance::Error::UnjoinedLayer { .. }
+        ))
+    ));
 }
 
 /// The square of 10 by 10 µm on `M1`, the net `q`, with the ports `a` and
@@ -1979,6 +2135,40 @@ fn opensta_annotates_every_net_of_the_spef_file() {
     }
 }
 
+#[test]
+fn opensta_reads_one_pin_nets_without_a_warning() {
+    let Some(version) = openroad_version() else {
+        eprintln!("skipped: openroad is not on PATH");
+        return;
+    };
+    // `g` ends at a gate input, `tip` at a port, one pin each.
+    let mut input = two_nets();
+    input.shapes.extend([
+        shape("M2", Some("g"), rect(12.0, 8.0, 20.0, 10.0)),
+        shape("M2", Some("tip"), rect(12.0, 12.0, 20.0, 14.0)),
+    ]);
+    input.pins.extend([
+        instance("A", &["U2"], Direction::Input, "M2", 12.5, 8.5),
+        port("tip", Direction::Input, "M2", 12.5, 12.5),
+    ]);
+    let extracted = run(&input, &options());
+    assert_eq!(extracted.summary.net_count, 4);
+    let spef = extracted.spef().unwrap();
+    let verilog = "module top (in, out, tip);\n  input in;\n  input tip;\n  output out;\n  \
+                   wire g;\n  BUF U1 (.A(in), .Z(out));\n  BUF U2 (.A(g), .Z());\nendmodule\n";
+    let tcl = format!("{TCL}report_net -digits 6 g\nreport_net -digits 6 tip\n");
+    let output = openroad_output(
+        &[
+            ("tech.lef", LEF),
+            ("buf.lib", &liberty()),
+            ("top.v", verilog),
+            ("top.spef", &spef),
+        ],
+        &tcl,
+    );
+    check_capture(&format!("{version}\n{output}"), &extracted.summary);
+}
+
 // The command.
 
 impl Directory {
@@ -2716,7 +2906,7 @@ fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
 }
 
 /// The model without the port `out`: the net `out` keeps its one instance
-/// pin, so it has no network.
+/// pin.
 const ONE_PIN_JSON: &str = r#"{ "dbu_um": 0.001,
     "shapes": [
       { "layer": "M1", "net": "in",  "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
@@ -2737,12 +2927,21 @@ const ONE_PIN_JSON: &str = r#"{ "dbu_um": 0.001,
 #[test]
 fn the_command_names_a_net_it_leaves_out_on_stderr() {
     let dir = Directory::new("warning");
+    // The net `out` with no pin at all.
+    let no_pin = ONE_PIN_JSON.replace(
+        r#",
+      { "name": "Z",   "kind": "instance", "path": ["U1"], "direction": "output",
+        "layer": "M2", "min": [12500, 4500], "max": [13500, 5500] }"#,
+        "",
+    );
+    assert_ne!(no_pin, ONE_PIN_JSON);
+    fs::write(dir.path("no_pin.json"), no_pin).unwrap();
     fs::write(dir.path("one_pin.json"), ONE_PIN_JSON).unwrap();
     // A SPEF file alone: no JSON summary carries the warning, so the
     // command prints it, and the net is in no block.
     let (ok, stderr) = dir.pex(&[
         "--layout",
-        "one_pin.json",
+        "no_pin.json",
         "--stackup",
         "stackup.json",
         "--spef",
@@ -2752,7 +2951,7 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     ]);
     assert!(ok, "{stderr}");
     assert!(
-        stderr.contains("pex: warning: too_few_pins: net `out` has 1 pin and no network"),
+        stderr.contains("pex: warning: too_few_pins: net `out` has 0 pins and no network"),
         "{stderr}"
     );
     let spef = fs::read_to_string(dir.path("out.spef")).unwrap();
@@ -2763,7 +2962,7 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     // A SPICE subcircuit alone names it the same way.
     let (ok, stderr) = dir.pex(&[
         "--layout",
-        "one_pin.json",
+        "no_pin.json",
         "--stackup",
         "stackup.json",
         "--spice",
@@ -2773,6 +2972,20 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     ]);
     assert!(ok, "{stderr}");
     assert!(stderr.contains("too_few_pins: net `out`"), "{stderr}");
+    // A net with one pin is in the file, with no warning.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "one_pin.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "one.spef",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    let spef = fs::read_to_string(dir.path("one.spef")).unwrap();
+    assert!(spef.contains("*D_NET out "), "{spef}");
     // A layout with every net extracted prints no warning.
     let (ok, stderr) = dir.pex(&[
         "--layout",

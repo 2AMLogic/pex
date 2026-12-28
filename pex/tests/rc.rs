@@ -1346,6 +1346,36 @@ mod multilayer {
         extract_multilayer_mesh(&layers, &cuts, DBU_UM, &mesh, &Solver::default())
     }
 
+    #[test]
+    fn the_mesh_takes_one_terminal_and_the_terminal_network_does_not() {
+        let wire = super::wire_fixtures::multilayer::run(0, 0.0, 10.0, 0.0).left("a");
+        let mut conductor = wire.conductor();
+        let name = wire.name();
+        let layers = [(name.as_str(), &conductor)];
+        let mesh = MeshControl {
+            max_cell: dbu(1.0) as f64,
+            regions: Vec::new(),
+        };
+        let kept =
+            extract_multilayer_mesh(&layers, &[], DBU_UM, &mesh, &Solver::default()).unwrap();
+        assert_eq!(kept.network.terminal_count(), 1);
+        assert_eq!(kept.network.conductance, [0.0]);
+        assert_eq!(kept.network.effective_resistance, [0.0]);
+        assert!(kept.network.edges.is_empty());
+        assert!(kept.network.diagnostics.unknowns > 0);
+        assert!(kept.network.diagnostics.iterations.is_empty());
+        assert_eq!(
+            terminal_network(&layers, &[], DBU_UM, &mesh, &Solver::default()).unwrap_err(),
+            SheetError::TooFewTerminals(1)
+        );
+        conductor.terminals.clear();
+        let layers = [(name.as_str(), &conductor)];
+        assert_eq!(
+            extract_multilayer_mesh(&layers, &[], DBU_UM, &mesh, &Solver::default()).unwrap_err(),
+            SheetError::TooFewTerminals(0)
+        );
+    }
+
     fn solved_runs(nets: &[(&str, &[Run])], edge: f64) -> (PanelMesh, Maxwell) {
         let geometry = Geometry {
             stackup: process(),

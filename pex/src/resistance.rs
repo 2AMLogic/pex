@@ -333,7 +333,8 @@ pub struct Conductor {
     /// Simple polygons strictly inside the outline, cut out of it, with
     /// edges of any slope as for the outline.
     pub holes: Vec<Vec<Point>>,
-    /// In result order. At least two terminals are required across the extraction.
+    /// In result order. At least two terminals are required across the
+    /// extraction, or one for [`extract_multilayer_mesh`].
     pub terminals: Vec<Terminal>,
 }
 
@@ -572,6 +573,7 @@ impl fmt::Display for Error {
             Self::DuplicateTerminal { index } => {
                 write!(f, "terminal {index} repeats an earlier name")
             }
+            Self::TooFewTerminals(0) => write!(f, "no terminal"),
             Self::TooFewTerminals(n) => write!(f, "{n} terminals, at least two are needed"),
             Self::InvalidCoordinateScale(scale) => {
                 write!(f, "invalid micrometres per coordinate unit: {scale}")
@@ -1464,9 +1466,14 @@ fn divisions(span: i64, max_cell: f64) -> usize {
     ((ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize).min(MAX_CELLS)
 }
 
-fn check_terminals<'a>(terminals: impl Iterator<Item = &'a Terminal> + Clone) -> Result<(), Error> {
+/// Refuses fewer than `minimum` terminals and any terminal that is blank,
+/// repeated or out of range.
+fn check_terminals<'a>(
+    terminals: impl Iterator<Item = &'a Terminal> + Clone,
+    minimum: usize,
+) -> Result<(), Error> {
     let count = terminals.clone().count();
-    if count < 2 {
+    if count < minimum {
         return Err(Error::TooFewTerminals(count));
     }
     let mut names = std::collections::HashSet::new();
@@ -1688,7 +1695,7 @@ pub fn extract(
     solver: &Solver,
 ) -> Result<Extraction, Error> {
     check_mesh_control(mesh)?;
-    check_terminals(conductor.terminals.iter())?;
+    check_terminals(conductor.terminals.iter(), 2)?;
     let mesh = layer_mesh(conductor, mesh, &mut [])?;
     let names = conductor.terminals.iter().map(|t| t.name.clone()).collect();
     let network = reduce(&mesh, names, mesh.cells, conductor.sheet_resistance, solver)?;
