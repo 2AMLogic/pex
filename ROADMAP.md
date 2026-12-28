@@ -45,10 +45,14 @@ Not yet on `main`, although the README names them:
 - GDS/OASIS and DEF/LEF ingestion (plan item 2, #118 and #120) is not
   started. The `pex` command reads the layout model in its JSON form until
   the readers land.
-- Validation against Magic reference runs
+- Validation against field solutions beyond the cases below
   ([README §Correctness](README.md#correctness)). The only external
   programs the tests call today are ngspice, for the written subcircuits,
-  and OpenSTA, for the written SPEF file. The field solutions of
+  and OpenSTA, for the written SPEF file. One layout on a SKY130 stackup is
+  held to a committed run beside Magic (#175, `pex/tests/magic.rs`), with
+  thin sheets in the slabs; thick walls there do not converge (#178), two
+  couplings' differences are unexplained (#179) and the mcon value is in
+  question (#180). The field solutions of
   `geode-fem` for thick wires, a pair over a ground plane in one and in
   two dielectrics and a pair crossing on two layers, are a committed
   reference the capacitance solve is held to (#91,
@@ -105,8 +109,8 @@ from a file.
   fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
   electrostatic solves (conductive substrates, the stackups of a real
-  process, and a finer reference mesh than the about 4 % of #91), Magic /
-  ngspice reference runs, plus passivity, conservation, reciprocity and
+  process, and a finer reference mesh than the about 4 % of #91), further
+  Magic / ngspice reference runs, plus passivity, conservation, reciprocity and
   mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
 - **Remaining resistance work.** Plan item 3 is still marked partially
