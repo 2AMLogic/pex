@@ -287,6 +287,22 @@ fn abutting_overlapping_and_contained_shapes_merge_into_outlines_with_holes() {
 }
 
 #[test]
+fn holes_are_ordered_by_the_x_then_y_of_their_lowest_vertices() {
+    // The lower hole lies to the right of the higher one.
+    let mut drawn = shape("M1", None, rect(0, 0, 1000, 1000));
+    drawn.holes = vec![rect(600, 100, 700, 200), rect(200, 500, 300, 600)];
+    let stack = stackup(0.0);
+    let nets = layout(vec![drawn], vec![], vec![]).resolve(&stack).unwrap();
+    assert_eq!(
+        nets.nets()[0].regions[0].region.holes,
+        vec![
+            points(&[(200, 500), (200, 600), (300, 600), (300, 500)]),
+            points(&[(600, 100), (600, 200), (700, 200), (700, 100)]),
+        ]
+    );
+}
+
+#[test]
 fn holes_of_shapes_merge_and_orientation_does_not_matter() {
     let stack = stackup(0.0);
     // A square with a hole and a rectangle filling the lower half of the
