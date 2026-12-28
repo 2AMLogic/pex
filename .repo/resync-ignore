@@ -13,6 +13,9 @@
 .agents/skills/repo/references/handoff-runtimes.md
 
 # PR #151 patches v0.31.11's update-landing recipe. Remove these pins once a
-# Repo Skills release keeps each run's footprint lists private.
+# Repo Skills release keeps each run's footprint lists private, verifies the
+# created commit and previews `would sync` overwrites.
 .claude/skills/repo/references/update-tools-landing.md
 .agents/skills/repo/references/update-tools-landing.md
+.claude/skills/repo/references/update-tools-update.md
+.agents/skills/repo/references/update-tools-update.md

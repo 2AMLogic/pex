@@ -311,6 +311,9 @@ arms 1 and 2 cannot: a branch that landed *and* whose files `<default>` has sinc
 edited, so the trees no longer agree at all.
 
 ```bash
+# `git cherry` omits merge commits, so it cannot vouch for one (e.g. a unique
+# conflict resolution). Any merge in the range, or a failed count, is no verdict.
+merges=$(git rev-list --merges --count "<default-sha>..<branch-sha>") && [ "$merges" = 0 ] &&
 git cherry "<default-sha>" "<branch-sha>"     # '-' = this patch is already in <default>, '+' = it is not
 ```
 

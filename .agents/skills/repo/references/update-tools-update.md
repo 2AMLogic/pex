@@ -492,7 +492,7 @@ across the board:**
 
 #### Between the dry-run and the apply: flag repo-local modifications
 
-**A `would update` path that upstream never touched is a repo-local
+**A `would update` / `would sync` path that upstream never touched is a repo-local
 modification about to be destroyed — diff the dry-run against upstream before
 applying.** A resync rewrites managed files wholesale, so any repo-local patch
 to one of them is silently reverted. That has already eaten the same
@@ -501,10 +501,11 @@ only thing that caught it was a session memory note — nothing in this flow
 (repo#405). The signal was in the dry-run output every time, and reading it
 costs one `git diff --name-only` per candidate file:
 
-1. **Capture the dry-run's `would update` set.** Exit `2` means drift was
-   found; the preview lines have the shape `  would update <rel>` (alongside
-   `would create` and `would remove`). Only `would update` can destroy local
-   content — a `would create` has nothing to overwrite yet. Run the same
+1. **Capture the dry-run's overwrite set.** Exit `2` means drift was
+   found. The overwrite verb depends on the updater: Loom prints
+   `  would update <rel>`, Repo Skills prints `  would sync <rel>` (sometimes
+   followed by a parenthesized detail). Match both — a `would add` / `would
+   create` has nothing to overwrite yet. Run the same
    `$RESYNC` the preview ran — on the `tooling` shape that is Loom's staged
    form, without which its dry-run refuses — and read the dry-run's own exit
    status before filtering: in a pipeline it is `sed`'s `0` that survives, so
@@ -523,7 +524,7 @@ costs one `git diff --name-only` per candidate file:
        sed 's/^/  /' /tmp/update-tools-dryrun.txt >&2
        exit 1 ;;
    esac
-   sed -n 's/^[[:space:]]*would update[[:space:]]*//p' /tmp/update-tools-dryrun.txt \
+   sed -E -n '/^[[:space:]]*would (update|sync)[[:space:]]+/{s///;s/  \(.*\)$//;p;}' /tmp/update-tools-dryrun.txt \
      > /tmp/update-tools-would-update.txt
    ```
 
@@ -556,7 +557,7 @@ costs one `git diff --name-only` per candidate file:
    file since the installed commit, yet the resync still wants to rewrite it —
    the only way both can be true is that the *installed* copy diverged
    locally. **Non-empty output is an ordinary upstream update**: leave it in
-   the normal `would update` list and do not flag it. This is the distinction
+   the normal overwrite list and do not flag it. This is the distinction
    the whole check turns on; a genuine upstream change must never be reported
    as a local modification, or the flag becomes noise the operator learns to
    click through.

@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DELETION = ROOT / ".claude/skills/repo/references/branches-deletion.md"
 BRANCHES = ROOT / ".claude/commands/repo/branches.md"
 LANDING = ROOT / ".claude/skills/repo/references/update-tools-landing.md"
+RESYNC = ROOT / ".claude/skills/repo/scripts/resync-installed.sh"
+BRANCHES_COPIES = (BRANCHES, ROOT / ".agents/skills/repo-branches/SKILL.md")
+REFERENCE_COPIES = (ROOT / ".claude/skills/repo/references", ROOT / ".agents/skills/repo/references")
 DEFAULT_REF = "refs/heads/main"
 TOPIC_REF = "refs/heads/topic"
 
@@ -208,6 +211,88 @@ class RepoSkillsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("nothing was committed", result.stderr)
                 self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+
+    def test_patch_equivalence_gives_no_verdict_across_a_merge(self):
+        def commit(name, content):
+            (self.repo / name).write_text(content)
+            self.git("add", name)
+            self.git("commit", "-qm", f"{name} {content.strip()}")
+
+        def resolve(branch, content):
+            self.git("switch", "-q", branch)
+            self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+            commit("shared", content)
+
+        commit("shared", "base\n")
+        self.git("switch", "-qc", "side")
+        commit("shared", "side\n")
+        self.git("switch", "-q", "main")
+        self.git("switch", "-qc", "topic")
+        commit("feature", "ordinary\n")
+        self.git("switch", "-q", "main")
+        commit("other", "main only\n")
+        self.git("cherry-pick", "topic")
+        resolve("topic", "topic resolution\n")
+        resolve("main", "main resolution\n")
+        topic_sha, default_sha = self.reviewed_tips()
+        cherry = self.git("cherry", default_sha, topic_sha).splitlines()
+        self.assertTrue(cherry and all(line.startswith("- ") for line in cherry), cherry)
+        for path in BRANCHES_COPIES:
+            with self.subTest(path=path):
+                block = bash_block(path, "**Arm 3")
+                block = block.replace("<branch-sha>", topic_sha).replace("<default-sha>", default_sha)
+                result = self.run_command("bash", input_text=block, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
+    def test_preview_names_every_overwritten_file(self):
+        report = re.search(r"^report\(\) \{.*?^\}", RESYNC.read_text(encoding="utf-8"), re.S | re.M)[0]
+        preview = f'''say() {{ printf '%s\\n' "$*"; }}; GREEN= NC=
+        {report}
+        report "would sync" "" .claude/commands/repo/audit.md
+        report "would sync" "" scripts/tool.sh "execute bit missing"
+        report "would update" "" roles/guide.md
+        report "would add" "" new.md
+        exit 2'''
+        script = self.repo / "preview.sh"
+        script.write_text(preview)
+        self.env["LAND"] = str(self.repo)
+        for references in REFERENCE_COPIES:
+            with self.subTest(references=references):
+                text = (references / "update-tools-update.md").read_text(encoding="utf-8")
+                blocks = re.findall(r"```bash\n(.*?)\n *```", text, re.S)
+                (block,) = [block for block in blocks if "--dry-run )" in block]
+                block = textwrap.dedent(block).replace("/tmp/", f"{self.repo}/")
+                setup = f'RESYNC=(bash "{script}")\n'
+                self.run_command("bash", input_text=setup + block)
+                self.assertEqual(
+                    (self.repo / "update-tools-would-update.txt").read_text().splitlines(),
+                    [".claude/commands/repo/audit.md", "scripts/tool.sh", "roles/guide.md"],
+                )
+
+    def test_landing_undoes_a_commit_that_a_hook_widened(self):
+        for shape, staged in (("default", False), ("feature", False), ("tooling", False), ("tooling", True)):
+            with self.subTest(shape=shape, staged=staged):
+                land, snapshot = self.landing_run()
+                base = self.git("-C", str(land), "rev-parse", "main")
+                apply = land
+                if staged:
+                    apply = land / ".git/staging"
+                    self.git("-C", str(land), "worktree", "add", "-q", "--detach", str(apply))
+                hook = land / ".git/hooks/pre-commit"
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text("#!/bin/sh\necho record > release-record\ngit add release-record\n")
+                hook.chmod(0o755)
+                (apply / "helper").write_text("Update\n")
+                self.git("-C", str(apply), "add", "helper")
+                Path(snapshot, "changed.txt").write_text("helper\n")
+                self.env.update(APPLY=str(apply), LAND_SHAPE=shape, BRANCH="main", CUR="main")
+                result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("was undone", result.stderr)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+                self.assertEqual(self.git("-C", str(apply), "rev-parse", "HEAD"), base)
+                self.assertTrue((apply / "helper").exists())
 
     def session_start(self):
         config = json.loads((ROOT / ".agents/hooks.json").read_text())

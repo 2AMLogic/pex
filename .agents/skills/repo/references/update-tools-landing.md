@@ -174,7 +174,14 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
      tmp="tooling/update-<tool>-<new>"
      git -C "$LAND" checkout -b "$tmp"
-     git -C "$LAND" commit -m "$MSG"
+     prev=$(git -C "$LAND" rev-parse HEAD)
+     git -C "$LAND" commit -m "$MSG" \
+       || { echo "ERROR: the commit was refused. The update stays staged on $tmp in $LAND." >&2; exit 1; }
+     # A commit hook can change the index after the check above, so verify what was
+     # actually committed. On mismatch move HEAD back; the changes stay staged.
+     git -C "$LAND" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+       || { git -C "$LAND" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$LAND" rev-parse HEAD)"
+            echo "ERROR: the commit differed from this update's footprint and was undone — '$DEFAULT' was not moved; inspect git -C $LAND status on $tmp." >&2; exit 1; }
      git -C "$LAND" checkout "$DEFAULT"
      git -C "$LAND" merge --ff-only "$tmp"
      git -C "$LAND" branch -d "$tmp"
@@ -189,7 +196,14 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      # mid-session and disturb the user's working state.
      git -C "$LAND" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
        || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
-     git -C "$LAND" commit -m "$MSG"
+     prev=$(git -C "$LAND" rev-parse HEAD)
+     git -C "$LAND" commit -m "$MSG" \
+       || { echo "ERROR: the commit was refused. The update stays staged in $LAND." >&2; exit 1; }
+     # A commit hook can change the index after the check above, so verify what was
+     # actually committed. On mismatch move HEAD back; the changes stay staged.
+     git -C "$LAND" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+       || { git -C "$LAND" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$LAND" rev-parse HEAD)"
+            echo "ERROR: the commit differed from this update's footprint and was undone — inspect git -C $LAND status." >&2; exit 1; }
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
    ```
@@ -222,8 +236,14 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
        # A refused commit STOPS the run (repo#1614): the update is intact in
        # $APPLY's index, and nothing below may remove that checkout.
+       prev=$(git -C "$APPLY" rev-parse HEAD)
        git -C "$APPLY" commit -m "$MSG" \
          || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
+       # A commit hook can change the index after the check above, so verify what was
+       # actually committed. On mismatch move HEAD back; the changes stay staged.
+       git -C "$APPLY" diff --name-only --no-renames "$prev" HEAD | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+         || { git -C "$APPLY" update-ref -m 'repo: undo unverified update' HEAD "$prev" "$(git -C "$APPLY" rev-parse HEAD)"
+              echo "ERROR: the commit differed from this update's footprint and was undone — nothing was removed and '$BRANCH' keeps its previous tip; inspect git -C $APPLY status." >&2; exit 1; }
        # A staged Loom run committed in $APPLY — a detached worktree based on
        # $LAND's HEAD — so bring that commit onto the tooling branch by a
        # fast-forward, then drop the staging worktree.
