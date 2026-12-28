@@ -11,7 +11,7 @@
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
 //!     [--max-cell <units>] [--threshold <s>] [--temperature <C>]
-//!     [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
+//!     [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
 //!     [--design <name>] [--subckt <name>]
 //! ```
 //!
@@ -42,8 +42,11 @@
 //! it. `--windowed` takes the windowed path below the limit too, so that
 //! the two can be compared; `--halo` and `--section` set its controls
 //! (5 and 10 by default; `inf` takes every panel, and leaves each net
-//! whole). The JSON summary says which path ran and, for the windowed
-//! one, its controls, its windows and the couplings the halo dropped. The
+//! whole). `--threads` is how many threads solve the windows: one by
+//! default, which starts no thread; the files are the same bytes at any
+//! count, and no more threads are started than there are windows. The
+//! JSON summary says which path ran and, for the windowed one, its
+//! controls, its windows and the couplings the halo dropped. The
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
@@ -76,7 +79,8 @@
 //! no pin or with one is in no file and is named in a warning on the
 //! standard error, whatever outputs are asked for. The exit status is 0,
 //! 1 for a layout that is refused or a file that cannot be written, and 2
-//! for a wrong command line.
+//! for a wrong command line, a `--threads` that is not a whole number of
+//! one or more among them.
 
 use std::env;
 use std::ffi::OsString;
@@ -107,7 +111,7 @@ USAGE:
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
         [--max-cell <units>] [--threshold <s>] [--temperature <C>]
-        [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
+        [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
@@ -138,6 +142,8 @@ OPTIONS:
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
     --section <um>         Side of the tiles that divide a net into sections (default 10;
                            inf leaves each net whole)
+    --threads <n>          Threads to solve the windows on (default 1, which starts no thread;
+                           no more than windows; the files are the same at any count)
     --float-unnamed        Let every conductor that no net names and no pin bounds float in the
                            capacitance solve, as marked fill does; held at zero volts without it
     --design <name>        The design name of the SPEF file (default top)
@@ -191,6 +197,7 @@ struct Args {
     windowed: bool,
     halo: Option<f64>,
     section: Option<f64>,
+    threads: Option<usize>,
     float_unnamed: bool,
 }
 
@@ -228,6 +235,15 @@ impl Reader {
         let text = self.value(flag)?;
         text.parse()
             .map_err(|_| Fault::Usage(format!("{flag} needs a number, got {text:?}")))
+    }
+
+    fn count(&mut self, flag: &str) -> Result<usize, Fault> {
+        let text = self.value(flag)?;
+        text.parse().ok().filter(|&count| count > 0).ok_or_else(|| {
+            Fault::Usage(format!(
+                "{flag} needs a whole number of 1 or more, got {text:?}"
+            ))
+        })
     }
 
     fn path(&mut self, flag: &str) -> Result<PathBuf, Fault> {
@@ -278,6 +294,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             "--windowed" => parsed.windowed = true,
             "--halo" => parsed.halo = Some(reader.number(&flag)?),
             "--section" => parsed.section = Some(reader.number(&flag)?),
+            "--threads" => parsed.threads = Some(reader.count(&flag)?),
             "--float-unnamed" => parsed.float_unnamed = true,
             _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
         }
@@ -541,6 +558,9 @@ fn options(args: &Args) -> Options {
     }
     if let Some(section_um) = args.section {
         options.windows.section_um = section_um;
+    }
+    if let Some(threads) = args.threads {
+        options.windows.threads = threads;
     }
     options.float_unnamed = args.float_unnamed;
     options

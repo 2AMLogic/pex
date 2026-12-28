@@ -94,6 +94,7 @@ fn window(halo_um: f64, section_um: f64) -> WindowControl {
     WindowControl {
         halo_um,
         section_um,
+        threads: 1,
     }
 }
 

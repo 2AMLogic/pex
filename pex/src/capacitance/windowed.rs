@@ -57,8 +57,8 @@
 //! conductor. A conductor that a window holds only in part is
 //! coupled through that part alone and is not listed.
 //! [`Windowed::complete`] says whether every window held the whole mesh, in
-//! which case nothing at all was dropped. The result repeats the halo and
-//! the section side it was solved with.
+//! which case nothing at all was dropped. The result repeats the control
+//! it was solved with, the thread count apart from every figure.
 //!
 //! # Floating metal
 //!
@@ -123,10 +123,91 @@
 //! before anything is summed. The same
 //! shapes drawn in any order give the same result bit for bit. A [`Windowed`] holds no panel
 //! charges. [`pex::rc`](crate::rc) takes the charge of every panel of every
-//! window as it is solved, in that order, and files it at once under the
+//! window, in that order whatever thread solved it
+//! ([Threads](#threads)), and files it at once under the
 //! node that holds the panel ([windowed](crate::rc#windows)), so the same
 //! shapes give it the same network bit for bit and no table over
 //! conductors and panels is ever formed.
+//!
+//! # Threads
+//!
+//! [`WindowControl::threads`] is how many threads solve the windows. A
+//! window is factored and solved from the panels it holds, the dielectric
+//! and the settings alone; nothing passes from one window to another but
+//! what is filed in the order of the sections. So the windows can be
+//! solved on several threads and filed in that order on the calling
+//! thread, and the result is the same bit for bit at every count: the
+//! matrix, the asymmetry, the dropped pairs, the floating metal cut and
+//! every charge given to the RC join, hence the same SPEF, SPICE and JSON
+//! files. The unit tests of this module hold 0, 2, 8 and `usize::MAX`
+//! threads to 1 on a homogeneous and a stratified dielectric with
+//! floating metal; `pex/tests/floating.rs` does the same for the solve,
+//! the network and the three files, `pex/tests/rc_windowed.rs` for the
+//! network without floating metal, and `pex/tests/pipeline.rs` for the
+//! files of the command.
+//!
+//! *One thread*, the default of `pex::pipeline` and of the `pex` command
+//! (zero is one), solves the windows in the order of the sections on the
+//! calling thread and starts no thread; it is the safe count where no
+//! thread can be started, as on `wasm32-wasip1`. *Two or more* start one
+//! thread fewer than the count, each taking the next run of sections in
+//! turn; a run is consecutive sections that share one window and take one
+//! factorization, so no window is factored twice that the loop on one
+//! thread factors once. No more threads are started than there are runs,
+//! and a thread that cannot be started leaves its windows to the others:
+//! the result does not change. The charges of every window are kept until
+//! every thread is done, then filed in the order of the sections, so each
+//! sum into the matrix and into the join is the serial one.
+//!
+//! *Errors.* A window that fails keeps its error in its place, and the
+//! error returned is that of the first failing section in the order of
+//! the sections, the one the loop on one thread returns, whatever order
+//! the windows finished in. A thread that panics carries its panic to the
+//! caller. The tables of the stratified kernel are kept per thread; their
+//! entries are determined by their keys, so the integrals are the same on
+//! every thread.
+//!
+//! *Memory.* Each thread holds one window at a time: its potential matrix
+//! and its factor, one double for each pair of its panels (512 MiB at
+//! [`MAX_SOLVE_PANELS`]), its facets and a few vectors of its length.
+//! Beyond that the charges of every window are kept until they are filed,
+//! one double for each panel of each window: the sum of the window sizes,
+//! which the loop on one thread does not hold. So the peak is that of the
+//! solve on one thread, plus the windows solved at once beyond the first,
+//! plus that sum. For the 768-window case below, in windows of at most
+//! 144 panels, eight matrices of 144 panels are 1.3 MB and the charges
+//! kept are at most 0.9 MB; the whole extraction measured below peaked
+//! at 57 MB on one thread and at 72 MB on eight. The 15 MB between them
+//! is far more than those buffers: it is what the threads and their
+//! allocators hold, which was not measured apart.
+//!
+//! *Measured.* The 768-window case of [Cost and limits](#cost-and-limits)
+//! is timed by `cargo test --release -p pex --test pipeline -- --ignored
+//! --nocapture threads`, which runs the windowed solve alone
+//! ([`solve_windowed`] of the mesh) and the whole extraction
+//! ([`pex::pipeline::extract`](crate::pipeline)) of it at 1, 2, 4 and 8
+//! threads, and prints the high-water mark of the process after each.
+//! Measured on 2026-12-28 with rustc 1.101.0 on a host of 16 vCPUs
+//! (8 cores, Intel Xeon Platinum 8488C, Linux 7.0.0) that ran other work
+//! too, which held the load average at 9 to 22, this test's threads
+//! included, in two runs:
+//!
+//! | Threads | Windowed solve | Whole extraction | Peak memory |
+//! |---------|----------------|------------------|-------------|
+//! | 1 | 13.3 to 18.1 s | 13.7 to 18.6 s | 57 MB |
+//! | 2 | 8.0 to 10.5 s | 8.5 to 11.0 s | 68 MB |
+//! | 4 | 5.9 to 7.1 s | 6.0 to 7.7 s | 70 MB |
+//! | 8 | 5.8 to 6.0 s | 6.0 to 6.3 s | 72 MB |
+//!
+//! `/usr/bin/time -v` around each run gave a peak resident set of 73,744
+//! and 73,912 kB, the 72 MB above. The whole extraction took 0.2 to 0.9 s
+//! longer than the solve alone, the resistance extraction and the
+//! reduction being the rest. The speedup of the solve is 1.7 at two
+//! threads, 2.2 to 2.6 at four and 2.3 to 3.0 at eight, each run against
+//! its own time on one thread: short of the count of threads, and eight
+//! gained little over four in the first run, on a host whose other work
+//! held the cores. The figures are of a loaded host and two runs, not a
+//! benchmark; no other case is claimed.
 //!
 //! # Cost and limits
 //!
@@ -134,7 +215,8 @@
 //! any is solved, and the first too large, at which the sizing stops, is a
 //! [`WindowError::Solve`] of [`SolveError::TooManyPanels`]. Choose a shorter section or halo then. The
 //! checks of the whole mesh still compare every pair of panels, and the
-//! result is a dense matrix over conductors. No runtime is claimed here.
+//! result is a dense matrix over conductors. The only runtime claimed is
+//! the measured one of [Threads](#threads).
 //!
 //! # Error against the halo
 //!
@@ -181,6 +263,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+#[cfg(test)]
+use std::cell::Cell;
 
 use super::{
     assembled, refined, stratified, substitute, validated, Boundary, Eliminated, Facet, Medium,
@@ -188,7 +275,7 @@ use super::{
     MAX_SOLVE_PANELS, MICROMETRE,
 };
 
-/// How a mesh is divided into windows.
+/// How a mesh is divided into windows, and the threads that solve them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowControl {
     /// Distance in the drawing, in micrometres, within which metal enters
@@ -197,6 +284,13 @@ pub struct WindowControl {
     /// Side of the square tiles that divide a conductor into sections, in
     /// micrometres. Positive; infinite leaves each conductor whole.
     pub section_um: f64,
+    /// Threads to solve the windows on: one, the calling thread alone,
+    /// which starts no thread and is the default of `pex::pipeline`; zero
+    /// is one. Two or more start one thread fewer, each taking windows in
+    /// turn, and no more than one a run of sections that share a window.
+    /// The result is the same bit for bit at every count; see
+    /// [Threads](self#threads).
+    pub threads: usize,
 }
 
 /// The two estimates of one coupling that differed most.
@@ -222,7 +316,8 @@ pub struct Windowed {
     pub conductors: Vec<String>,
     /// Maxwell capacitance matrix in farads, symmetric.
     pub matrix: Vec<Vec<f64>>,
-    /// The halo and section side used.
+    /// The control used, [`threads`](WindowControl::threads) included: the
+    /// only field that differs between two counts.
     pub control: WindowControl,
     /// Number of windows solved, one for each section.
     pub windows: usize,
@@ -468,7 +563,8 @@ impl<'a> OrderedMesh<'a> {
 /// panel of the window at zero. The panels come section by section, in
 /// order of conductor and tile, and within a window in the canonical order,
 /// so the same shapes drawn in any order give the same calls with the same
-/// bits.
+/// bits, on every [`WindowControl::threads`]: the calls are made on the
+/// calling thread whatever thread solved a window.
 pub(crate) fn solve_retaining(
     mesh: &OrderedMesh<'_>,
     dielectric: &Dielectric<'_>,
@@ -574,13 +670,339 @@ struct Oversized {
 
 /// A factored window: its panels, their facets, the potential
 /// matrix with the diagonal of its factor, and its floating conductors,
-/// eliminated against that factor.
-struct Factored<'a> {
-    of: &'a [usize],
+/// eliminated against that factor. Shared read-only by the sections of
+/// its run while each is solved.
+struct Factored {
     held: Vec<Facet>,
     matrix: Vec<f64>,
     diagonal: Vec<f64>,
     eliminated: Option<Eliminated<f64>>,
+}
+
+/// What every window of one solve is factored and solved with.
+struct Setting<'a> {
+    /// The mesh, for the names of its conductors.
+    panels: &'a PanelMesh,
+    /// Input conductor indices in ID order.
+    conductors: &'a [usize],
+    /// Input panel indices in conductor and vertex order.
+    input: &'a [usize],
+    /// The rank in ID order of the conductor of each panel in the
+    /// canonical order.
+    owner: &'a [usize],
+    /// The row of each conductor in ID order among those that do not
+    /// float, `None` for one that floats.
+    rows_of: &'a [Option<usize>],
+    ordered: &'a [Facet],
+    mirrored: &'a [Facet],
+    /// The floating conductors in ID order, each with its panels as
+    /// positions in the canonical order.
+    floating: &'a [(usize, Vec<usize>)],
+    control: &'a SolveControl,
+    ground: Option<f64>,
+    layered: Option<&'a StratifiedMedium>,
+    /// The charge of a unit density on a unit area.
+    scale: f64,
+    rules: Rules,
+}
+
+impl Setting<'_> {
+    /// A kernel of the dielectric slabs, with the caches of one thread.
+    /// Its entries are determined by their keys, so every thread's kernel
+    /// gives the same integrals.
+    fn kernel(&self) -> Option<stratified::Kernel<'_, f64>> {
+        self.layered
+            .map(|medium| stratified::Kernel::lossless(medium, self.ordered))
+    }
+
+    /// `error` of the window of `section`: its panel indices turned into
+    /// those of the input, and the conductor that owns the section named.
+    fn failed(&self, section: &Section, error: SolveError) -> WindowError {
+        WindowError::Solve {
+            conductor: Some(self.panels.conductors[self.conductors[section.conductor]].clone()),
+            error: of_input(error, |local| self.input[section.window[local]]),
+        }
+    }
+
+    /// Factors the window of `section`: its panels and their mirror images
+    /// assembled and factored, and the floating conductors the window holds
+    /// eliminated against that factor through the panels it holds of each.
+    fn factor(
+        &self,
+        section: &Section,
+        kernel: &mut Option<stratified::Kernel<'_, f64>>,
+    ) -> Result<Factored, WindowError> {
+        let held: Vec<Facet> = section
+            .window
+            .iter()
+            .map(|&p| self.ordered[p].clone())
+            .collect();
+        let below: Vec<Facet> = if self.mirrored.is_empty() {
+            Vec::new()
+        } else {
+            section
+                .window
+                .iter()
+                .map(|&p| self.mirrored[p].clone())
+                .collect()
+        };
+        let (matrix, diagonal) = assembled(
+            &held,
+            &below,
+            self.ground,
+            kernel,
+            &self.rules,
+            self.control,
+        )
+        .map_err(|error| self.failed(section, error))?;
+        let areas: Vec<f64> = held.iter().map(|facet| facet.area).collect();
+        // The floating conductors of the window through the panels it
+        // holds of each.
+        let mut groups = Vec::new();
+        let mut conductors = Vec::new();
+        for (rank, fill_panels) in self.floating {
+            // The panels of the window, as positions in it.
+            let inside: Vec<usize> = fill_panels
+                .iter()
+                .copied()
+                .filter_map(|p| section.window.binary_search(&p).ok())
+                .collect();
+            if !inside.is_empty() {
+                groups.push(inside);
+                conductors.push(self.conductors[*rank]);
+            }
+        }
+        let eliminated = if groups.is_empty() {
+            None
+        } else {
+            let mut solve = |rhs: Vec<f64>, excited: usize| {
+                refined(&matrix, &held, &rhs, self.control, excited, None, |rhs| {
+                    substitute(&matrix, &diagonal, held.len(), rhs)
+                })
+            };
+            Some(
+                Eliminated::new(groups, conductors, &areas, self.scale, &mut solve)
+                    .map_err(|error| self.failed(section, error))?,
+            )
+        };
+        Ok(Factored {
+            held,
+            matrix,
+            diagonal,
+            eliminated,
+        })
+    }
+
+    /// The charge of every panel of the window of `section`, in its
+    /// canonical order, with the section alone at one volt and the floating
+    /// metal of the window left to float.
+    fn charges(&self, factored: &Factored, section: &Section) -> Result<Vec<f64>, WindowError> {
+        let Factored {
+            held,
+            matrix,
+            diagonal,
+            eliminated,
+        } = factored;
+        let mut rhs = vec![0.0; held.len()];
+        for panel in &section.panels {
+            if let Ok(local) = section.window.binary_search(panel) {
+                rhs[local] = held[local].area;
+            }
+        }
+        let density = refined(
+            matrix,
+            held,
+            &rhs,
+            self.control,
+            self.conductors[section.conductor],
+            eliminated.as_ref(),
+            |rhs| substitute(matrix, diagonal, held.len(), rhs),
+        )
+        .map_err(|error| self.failed(section, error))?;
+        Ok(density
+            .iter()
+            .zip(held.iter())
+            .map(|(x, facet)| self.scale * x * facet.area)
+            .collect())
+    }
+}
+
+/// Where the charge of every window goes, in the order of the sections.
+struct Shares<'a, R: FnMut(usize, usize, f64)> {
+    /// The row of each conductor, summed over its sections.
+    rows: Vec<Vec<f64>>,
+    /// The pairs of conductors that shared a window.
+    shared: BTreeSet<[usize; 2]>,
+    /// The floating conductors a window held only in part.
+    cut: BTreeSet<String>,
+    retain: &'a mut R,
+}
+
+impl<R: FnMut(usize, usize, f64)> Shares<'_, R> {
+    /// Names the floating conductors a window holds only in part.
+    fn cut(&mut self, setting: &Setting<'_>, window: &[usize]) {
+        for rank in cut_in(window, setting.floating) {
+            let conductor = setting.conductors[rank];
+            self.cut
+                .insert(setting.panels.conductors[conductor].clone());
+        }
+    }
+
+    /// Files the charges of the panels of a solved window: the row of its
+    /// section, the pairs that shared the window, and the join.
+    fn file(&mut self, setting: &Setting<'_>, section: &Section, charges: &[f64]) {
+        let conductor = setting.conductors[section.conductor];
+        let row = setting.rows_of[section.conductor].expect("a section is of a held conductor");
+        for (&panel, &charge) in section.window.iter().zip(charges) {
+            let other = setting.owner[panel];
+            // A floating conductor takes the charge it takes, which no
+            // row holds; its panels still give it to the join.
+            if let Some(column) = setting.rows_of[other] {
+                self.rows[row][column] += charge;
+                if column != row {
+                    self.shared.insert([row.min(column), row.max(column)]);
+                }
+            }
+            (self.retain)(conductor, setting.input[panel], charge);
+        }
+    }
+}
+
+/// The floating conductors, by rank, that a `window` holds only in part.
+fn cut_in<'a>(
+    window: &'a [usize],
+    floating: &'a [(usize, Vec<usize>)],
+) -> impl Iterator<Item = usize> + 'a {
+    floating.iter().filter_map(|(rank, panels)| {
+        let inside = panels
+            .iter()
+            .filter(|p| window.binary_search(p).is_ok())
+            .count();
+        (inside > 0 && inside < panels.len()).then_some(*rank)
+    })
+}
+
+/// The runs of consecutive sections that share one window, as `[start,
+/// end)` into the sections: each run takes one factorization.
+fn runs(sections: &[Section]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for next in 1..=sections.len() {
+        if next == sections.len() || sections[next].window != sections[start].window {
+            runs.push((start, next));
+            start = next;
+        }
+    }
+    runs
+}
+
+/// Solves the windows in the order of the sections on the calling thread,
+/// each run factored once and its sections filed as each is solved.
+fn in_order(
+    setting: &Setting<'_>,
+    sections: &[Section],
+    runs: &[(usize, usize)],
+    shares: &mut Shares<'_, impl FnMut(usize, usize, f64)>,
+) -> Result<(), WindowError> {
+    let mut kernel = setting.kernel();
+    for &(start, end) in runs {
+        shares.cut(setting, &sections[start].window);
+        let factored = setting.factor(&sections[start], &mut kernel)?;
+        for section in &sections[start..end] {
+            let charges = setting.charges(&factored, section)?;
+            shares.file(setting, section, &charges);
+        }
+    }
+    Ok(())
+}
+
+// Threads the windowed solves started from this thread, for the tests.
+#[cfg(test)]
+thread_local! {
+    static STARTED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Solves the windows on `threads` threads, the calling thread one of
+/// them: each takes the next run of sections in turn, factors it and
+/// solves its sections, and the charges are filed in the order of the
+/// sections once every thread is done ([Threads](self#threads)). A window
+/// that fails keeps its error in its place, so the error returned is that
+/// of the first failing section in that order. A thread that cannot be
+/// started leaves its windows to the others.
+fn on_threads(
+    setting: &Setting<'_>,
+    sections: &[Section],
+    runs: &[(usize, usize)],
+    threads: usize,
+    shares: &mut Shares<'_, impl FnMut(usize, usize, f64)>,
+) -> Result<(), WindowError> {
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<OnceLock<Result<Vec<f64>, WindowError>>> =
+        sections.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        let mut kernel = setting.kernel();
+        while let Some(&(start, end)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // A factor that fails fails every section of its run, as the
+            // first of them fails on one thread.
+            let factored = match setting.factor(&sections[start], &mut kernel) {
+                Ok(factored) => factored,
+                Err(error) => {
+                    for result in &results[start..end] {
+                        let _ = result.set(Err(error.clone()));
+                    }
+                    continue;
+                }
+            };
+            let mut failed = None;
+            for (index, section) in (start..end).zip(&sections[start..end]) {
+                match setting.charges(&factored, section) {
+                    Ok(charges) => {
+                        let _ = results[index].set(Ok(charges));
+                    }
+                    Err(error) => {
+                        failed = Some((index, error));
+                        break;
+                    }
+                }
+            }
+            // A section that fails is not solved past, as on one thread; the
+            // rest of the run keeps its error, which is returned at the
+            // section that failed.
+            if let Some((index, error)) = failed {
+                for result in &results[index..end] {
+                    let _ = result.set(Err(error.clone()));
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut started = Vec::new();
+        for _ in 1..threads {
+            match std::thread::Builder::new().spawn_scoped(scope, work) {
+                Ok(handle) => started.push(handle),
+                Err(_) => break,
+            }
+        }
+        #[cfg(test)]
+        STARTED.with(|count| count.set(count.get() + started.len()));
+        work();
+        for handle in started {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+    for &(start, end) in runs {
+        shares.cut(setting, &sections[start].window);
+        for (index, section) in (start..end).zip(&sections[start..end]) {
+            match results[index].take() {
+                Some(Ok(charges)) => shares.file(setting, section, &charges),
+                Some(Err(error)) => return Err(error),
+                None => unreachable!("every window is solved or keeps its error"),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `error` of a window, its panel indices turned into those of the input.
@@ -655,118 +1077,38 @@ fn windowed(
         })?;
 
     let count = input_conductors.len() - floating.len();
-    let rules = Rules::new();
-    let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &ordered));
-    let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
-    let mut rows = vec![vec![0.0; count]; count];
-    let mut shared = BTreeSet::new();
-    // The floating conductors a window held only in part.
-    let mut cut = BTreeSet::new();
-    // Neighbouring sections often share a window, whose factor is kept.
-    let mut last: Option<Factored<'_>> = None;
-    for section in &sections {
-        let section_owner = input_conductors[section.conductor];
-        let failed = |error| WindowError::Solve {
-            conductor: Some(panels.conductors[section_owner].clone()),
-            error: of_input(error, |local| input[section.window[local]]),
-        };
-        let factored = match last.take() {
-            Some(factored) if factored.of == section.window => factored,
-            _ => {
-                let held: Vec<Facet> = section.window.iter().map(|&p| ordered[p].clone()).collect();
-                let below: Vec<Facet> = if mirrored.is_empty() {
-                    Vec::new()
-                } else {
-                    section
-                        .window
-                        .iter()
-                        .map(|&p| mirrored[p].clone())
-                        .collect()
-                };
-                let (matrix, diagonal) =
-                    assembled(&held, &below, ground, &mut kernel, &rules, control)
-                        .map_err(failed)?;
-                let areas: Vec<f64> = held.iter().map(|facet| facet.area).collect();
-                // The floating conductors of the window through the panels
-                // it holds of each; a conductor it holds in part is cut.
-                let mut groups = Vec::new();
-                let mut conductors = Vec::new();
-                for (rank, fill_panels) in &floating {
-                    let conductor = input_conductors[*rank];
-                    // The panels of the window, as positions in it.
-                    let inside: Vec<usize> = fill_panels
-                        .iter()
-                        .copied()
-                        .filter_map(|p| section.window.binary_search(&p).ok())
-                        .collect();
-                    if !inside.is_empty() && inside.len() < fill_panels.len() {
-                        cut.insert(panels.conductors[conductor].clone());
-                    }
-                    if !inside.is_empty() {
-                        groups.push(inside);
-                        conductors.push(conductor);
-                    }
-                }
-                let eliminated = if groups.is_empty() {
-                    None
-                } else {
-                    let mut solve = |rhs: Vec<f64>, excited: usize| {
-                        refined(&matrix, &held, &rhs, control, excited, None, |rhs| {
-                            substitute(&matrix, &diagonal, held.len(), rhs)
-                        })
-                    };
-                    Some(
-                        Eliminated::new(groups, conductors, &areas, scale, &mut solve)
-                            .map_err(failed)?,
-                    )
-                };
-                Factored {
-                    of: &section.window,
-                    held,
-                    matrix,
-                    diagonal,
-                    eliminated,
-                }
-            }
-        };
-        let row = rows_of[section.conductor].expect("a section is of a held conductor");
-        let (held, matrix, diagonal, eliminated) = (
-            &factored.held,
-            &factored.matrix,
-            &factored.diagonal,
-            &factored.eliminated,
-        );
-        let mut rhs = vec![0.0; held.len()];
-        for panel in &section.panels {
-            if let Ok(local) = section.window.binary_search(panel) {
-                rhs[local] = held[local].area;
-            }
-        }
-        let density = refined(
-            matrix,
-            held,
-            &rhs,
-            control,
-            section_owner,
-            eliminated.as_ref(),
-            |rhs| substitute(matrix, diagonal, held.len(), rhs),
-        )
-        .map_err(failed)?;
-        for ((&panel, x), facet) in section.window.iter().zip(&density).zip(held.iter()) {
-            let other = owner[panel];
-            let charge = scale * x * facet.area;
-            // A floating conductor takes the charge it takes, which no
-            // row holds; its panels still give it to the join.
-            if let Some(column) = rows_of[other] {
-                rows[row][column] += charge;
-                if column != row {
-                    shared.insert([row.min(column), row.max(column)]);
-                }
-            }
-            retain(section_owner, input[panel], charge);
-        }
-        last = Some(factored);
+    let setting = Setting {
+        panels,
+        conductors: input_conductors,
+        input,
+        owner: &owner,
+        rows_of,
+        ordered: &ordered,
+        mirrored: &mirrored,
+        floating: &floating,
+        control,
+        ground,
+        layered,
+        scale: 4.0 * PI * EPSILON_0 * epsilon_scale,
+        rules: Rules::new(),
+    };
+    let runs = runs(&sections);
+    // Zero is one, and no more threads than runs of sections to solve.
+    let threads = window.threads.max(1).min(runs.len().max(1));
+    let mut shares = Shares {
+        rows: vec![vec![0.0; count]; count],
+        shared: BTreeSet::new(),
+        cut: BTreeSet::new(),
+        retain: &mut retain,
+    };
+    if threads > 1 {
+        on_threads(&setting, &sections, &runs, threads, &mut shares)?;
+    } else {
+        in_order(&setting, &sections, &runs, &mut shares)?;
     }
+    let Shares {
+        rows, shared, cut, ..
+    } = shares;
 
     let (matrix, asymmetry) = combined(&rows, &shared);
     check(&matrix)?;
@@ -947,6 +1289,7 @@ mod tests {
         let window = WindowControl {
             halo_um: 0.75,
             section_um: 0.75,
+            threads: 1,
         };
         let held: Vec<Option<usize>> = (0..4).map(Some).collect();
         let sizes: Vec<usize> = sections(&facets, &owner, &held, &window, 3)
@@ -978,5 +1321,198 @@ mod tests {
         assert_eq!(matrix[1], [-1.5, 4.0, 0.0]);
         let worst = worst.unwrap();
         assert_eq!((worst.row, worst.column, worst.relative), (0, 1, 0.25));
+    }
+
+    use crate::capacitance::{Panel, Surface};
+
+    #[test]
+    fn the_runs_are_the_consecutive_sections_that_share_one_window() {
+        let section = |conductor: usize, window: &[usize]| Section {
+            conductor,
+            window: window.to_vec(),
+            panels: Vec::new(),
+        };
+        let sections = [
+            section(0, &[0, 1, 2]),
+            section(0, &[0, 1, 2]),
+            section(0, &[1, 2, 3]),
+            section(1, &[4]),
+            section(1, &[4]),
+            section(1, &[4]),
+            section(1, &[0, 1, 2]),
+        ];
+        // Two windows alike but not consecutive are two runs.
+        assert_eq!(runs(&sections), [(0, 2), (2, 3), (3, 6), (6, 7)]);
+        assert_eq!(runs(&sections[..1]), [(0, 1)]);
+        assert!(runs(&sections[..0]).is_empty());
+    }
+
+    const SLABS: &str = "vias = []\n\n\
+         [[dielectrics]]\nz_bottom_um = 0.0\nthickness_um = 0.5\nepsilon_r = 4.0\n\n\
+         [[dielectrics]]\nz_bottom_um = 0.5\nthickness_um = 0.5\nepsilon_r = 3.0\n\n\
+         [[conductors]]\nname = \"M1\"\ngds_layer = 68\ngds_datatype = 20\nz_bottom_um = 0.5\n\
+         thickness_um = 0.3\nsheet_resistance_ohm_per_sq = 0.1\netch_bias_um = 0.0\n";
+
+    /// A thin rectangle of `conductor` from `(x0, y0)` to `(x1, y1)` µm at
+    /// the height of `z` µm, drawn in cells of `cell` µm.
+    fn sheets(
+        panels: &mut Vec<Panel>,
+        conductor: usize,
+        z: f64,
+        (x0, y0, x1, y1): (f64, f64, f64, f64),
+        cell: f64,
+    ) {
+        let m = |um: f64| um * MICROMETRE;
+        let columns = ((x1 - x0) / cell) as usize;
+        let rows = ((y1 - y0) / cell) as usize;
+        for i in 0..columns {
+            for j in 0..rows {
+                let (a, b) = (m(x0 + i as f64 * cell), m(y0 + j as f64 * cell));
+                let (w, h) = (m(cell), m(cell));
+                panels.push(Panel {
+                    conductor,
+                    surface: Surface::Midplane,
+                    vertices: vec![
+                        [a, b, m(z)],
+                        [a + w, b, m(z)],
+                        [a + w, b + h, m(z)],
+                        [a, b + h, m(z)],
+                    ],
+                    area: 0.0,
+                    normal: [0.0; 3],
+                    centroid: [0.0; 3],
+                });
+            }
+        }
+    }
+
+    /// Two wires of 8 by 0.5 µm at `y = 0` and `y = 2` with four floating
+    /// squares of 1 µm between them, in cells of 0.5 µm at 0.65 µm: the
+    /// fill pattern of `pex/tests/floating.rs`, shorter. The conductors
+    /// are `a`, `b`, `f0`, `f1`, `f2`, `f3`; the squares float.
+    fn fill_pattern() -> PanelMesh {
+        let mut panels = Vec::new();
+        sheets(&mut panels, 0, 0.65, (0.0, 0.0, 8.0, 0.5), 0.5);
+        sheets(&mut panels, 1, 0.65, (0.0, 2.0, 8.0, 2.5), 0.5);
+        for k in 0..4 {
+            sheets(
+                &mut panels,
+                2 + k,
+                0.65,
+                (0.5 + 2.0 * k as f64, 0.75, 1.5 + 2.0 * k as f64, 1.75),
+                0.5,
+            );
+        }
+        PanelMesh {
+            conductors: ["a", "b", "f0", "f1", "f2", "f3"]
+                .map(String::from)
+                .to_vec(),
+            panels,
+            floating: [2, 3, 4, 5].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn every_thread_count_gives_the_same_bits_and_files_on_the_calling_thread() {
+        let panels = fill_pattern();
+        assert_eq!(panels.panels.len(), 48);
+        let stackup = crate::stackup::Stackup::from_toml(SLABS).unwrap();
+        let slabs = StratifiedMedium::new(&stackup, 3.0, stratified::Backside::Ground).unwrap();
+        let homogeneous = Medium {
+            epsilon_r: 3.9,
+            boundary: Boundary::GroundPlane { z_um: 0.0 },
+        };
+        for dielectric in [
+            Dielectric::Homogeneous(&homogeneous),
+            Dielectric::Stratified(&slabs),
+        ] {
+            let solve = |threads: usize| {
+                let window = WindowControl {
+                    halo_um: 0.5,
+                    section_um: 1.0,
+                    threads,
+                };
+                let caller = std::thread::current().id();
+                let mut calls = Vec::new();
+                let result = solve_retaining(
+                    &OrderedMesh::new(&panels).unwrap(),
+                    &dielectric,
+                    &window,
+                    &SolveControl::default(),
+                    |excited, panel, charge| {
+                        // The join is fed on the calling thread, in the
+                        // order of the sections, whatever solved a window.
+                        assert_eq!(std::thread::current().id(), caller);
+                        calls.push((excited, panel, charge.to_bits()));
+                    },
+                )
+                .unwrap();
+                (result, calls)
+            };
+            let (one, calls) = solve(1);
+            // Sixteen tiles of the wires, no window whole, and every
+            // square cut by the edge of a window.
+            assert_eq!(one.windows, 16);
+            assert!(!one.complete);
+            assert_eq!(one.cut_floating, ["f0", "f1", "f2", "f3"]);
+            // Every panel of every window: the two of its section at least.
+            assert!(calls.len() >= 2 * 16);
+            assert!(calls.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+            // Zero is one; more threads than windows start no more than
+            // the runs; the bits and the calls are the same.
+            for threads in [0, 2, 8, usize::MAX] {
+                let (other, other_calls) = solve(threads);
+                assert_eq!(other.conductors, one.conductors, "{threads}");
+                assert_eq!(other.matrix, one.matrix, "{threads}");
+                assert_eq!(other.asymmetry, one.asymmetry, "{threads}");
+                assert_eq!(other.dropped, one.dropped, "{threads}");
+                assert_eq!(other.cut_floating, one.cut_floating, "{threads}");
+                assert_eq!(
+                    (other.windows, other.largest_window, other.complete),
+                    (one.windows, one.largest_window, one.complete)
+                );
+                assert_eq!(other_calls, calls, "{threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn one_thread_starts_no_thread_and_no_count_starts_more_than_the_runs() {
+        let panels = fill_pattern();
+        let started = || STARTED.with(Cell::get);
+        let solve = |threads: usize| {
+            solve_windowed(
+                &panels,
+                &Medium {
+                    epsilon_r: 3.9,
+                    boundary: Boundary::GroundPlane { z_um: 0.0 },
+                },
+                &WindowControl {
+                    halo_um: 0.5,
+                    section_um: 1.0,
+                    threads,
+                },
+                &SolveControl::default(),
+            )
+            .unwrap()
+        };
+        // One thread, and zero as one, solve on the calling thread alone.
+        for threads in [1, 0] {
+            let before = started();
+            solve(threads);
+            assert_eq!(started(), before, "{threads} threads");
+        }
+        // The calling thread is one of the count: two start one more and
+        // eight seven more.
+        for (threads, more) in [(2, 1), (8, 7)] {
+            let before = started();
+            solve(threads);
+            assert_eq!(started() - before, more, "{threads} threads");
+        }
+        // Sixteen sections, none sharing its window: no count starts more
+        // than the other fifteen.
+        let before = started();
+        solve(usize::MAX);
+        assert!((7..16).contains(&(started() - before)), "every thread");
     }
 }
