@@ -74,7 +74,11 @@ The pipeline solves capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
 run the windowed solver below the limit too. The JSON summary records
-which solver ran and what the windowed solve dropped.
+which solver ran and what the windowed solve dropped. `--threads` sets
+how many threads solve the windows: one by default, which starts no
+thread; the files are the same bytes at any count, and no more threads
+are started than there are windows (`pex::capacitance::windowed`,
+*Threads*).
 
 A shape marked `"floating": true` in the JSON layout, or drawn on a pair
 the layer map names a fill layer (`"fill": [{ "gds_layer": 68,
@@ -246,8 +250,9 @@ the dense network within `1e-9`, with each conductor whole and in sections;
 with a finite halo the capacitances summed over the nodes of each net are
 the windowed matrix of the result within `1e-9` of its largest diagonal
 entry; a pair the halo dropped is named by conductor and has no branch; the
-same shapes in another order give the same network bit for bit; and a bus
-of 8320 panels above the dense limit gives a network.
+same shapes in another order give the same network bit for bit, and on
+zero, two and eight threads as on one, in one dielectric and in slabs; and
+a bus of 8320 panels above the dense limit gives a network.
 
 `cargo test --test floating -- --nocapture` checks floating conductors,
 from the solve to the files. Two geometries put a floating plate between
@@ -287,6 +292,15 @@ screening in that window, so the assembled matrix can differ from the
 global Schur complement. On the 240-panel fill pattern with 2.5 µm
 sections, the test bounds the error against dense by 3e-2, 1e-2 and
 3e-3 at halos of 1.5, 2.5 and 5 µm.
+
+The same fill pattern in sections that cut its squares, and the layout
+with fill through `pex::pipeline`, are solved on zero, two and eight
+threads as on one, in one dielectric and in the slabs of the stackup: the
+matrix, the asymmetry, the dropped pairs, the squares cut, the network
+the charges build and the SPEF, SPICE and JSON files are the same bits.
+Where four windows fail under a tolerance none can meet, the plate's
+window a hundred times the work of the three squares', every thread count
+returns the error of the first section in order, as one thread does.
 
 The network of a layout with fill sums to the reduced matrix in both
 dense and windowed extraction. The SPEF, SPICE and JSON files contain no
@@ -335,7 +349,9 @@ reports; a net with no pin or with one is a warning by name and in no
 file; a mesh above the dense panel limit takes the windowed path, whose
 summary names the path, the controls, the windows, the dropped couplings
 and the asymmetry, and a window itself above the limit is `WindowTooLarge`
-and the command exits non-zero having written no file; a bus of twenty
+and the command exits non-zero having written no file; `--threads` writes
+the same three files as one thread and refuses a count that is not a whole
+number of one or more; a bus of twenty
 lines of 10 µm by 0.5 µm at a pitch of 1 µm, thin sheets in cells of
 0.5 µm over a ground plane, extracted both ways with a halo of 1.5 µm in
 sections of 2.5 µm (`cargo test --test pipeline
@@ -346,16 +362,18 @@ the geometric mean of the two totals, within its tolerances of 1e-2 and
 etch bias the resistance and the capacitance are those of the layout drawn
 at its etched size, and differ from the unbiased and the oppositely biased
 ones; and the bytes of the three files are the same across runs and input
-orders. Two runs are gated, since a dense solve near the limit and a
+orders. Three runs are gated, since a dense solve near the limit and a
 windowed solve of 24,576 panels take minutes unoptimized:
 `cargo test --release -p pex --test pipeline -- --ignored --nocapture`
 extracts a bus of 8000 panels, just below the limit, both ways with a
-finite halo and holds each total and coupling to the same tolerances, and
+finite halo and holds each total and coupling to the same tolerances,
 a bus of 24,576 panels, every line a net, through the windowed path, its
 capacitances non-negative, each coupling alike on both nets and each net's
 ground and couplings its entry of the windowed matrix diagonal within
-`1e-9` of the largest; the tests print their times, and `/usr/bin/time -v`
-around them gives the peak memory of each path. With ngspice on `PATH` the
+`1e-9` of the largest, and the same bus at 1, 2, 4 and 8 threads, the
+windowed solve alone and the whole extraction timed apart, the solve and
+the three files those of one thread; the tests print their times, and
+`/usr/bin/time -v` around them gives the peak memory of each path. With ngspice on `PATH` the
 written subcircuit is run: the port currents at 1 Hz are the columns of
 that direct-current matrix within `1e-9`, and with every port at one volt
 the current is that of the total capacitance to ground. With `openroad` on

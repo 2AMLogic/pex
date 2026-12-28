@@ -52,12 +52,13 @@ use common::{ngspice_on_path, ngspice_raw, parse_raw};
 use network::{capacitance, check_invariants, conductance, index, solve_dense};
 use openroad::{liberty, openroad_output, openroad_version, LEF};
 use pex::capacitance::{
-    mesh as cut_panels, solve_windowed, Boundary, Medium, SurfaceConvention, WindowControl,
+    mesh as cut_panels, solve_windowed, Boundary, Medium, SolveControl, SurfaceConvention,
+    WindowControl,
 };
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
 use pex::pipeline::{
     Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, Temperature, Warning,
-    DEFAULT_HALO_UM, DEFAULT_SECTION_UM,
+    DEFAULT_HALO_UM, DEFAULT_SECTION_UM, DEFAULT_THREADS,
 };
 use pex::reduce::{Kind, Network};
 use pex::resistance::Point;
@@ -810,10 +811,13 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
         options.windows,
         WindowControl {
             halo_um: DEFAULT_HALO_UM,
-            section_um: DEFAULT_SECTION_UM
+            section_um: DEFAULT_SECTION_UM,
+            threads: DEFAULT_THREADS,
         }
     );
     assert_eq!((DEFAULT_HALO_UM, DEFAULT_SECTION_UM), (5.0, 10.0));
+    // One thread by default: the calling thread alone, which starts none.
+    assert_eq!(DEFAULT_THREADS, 1);
     let too_large = Error::WindowTooLarge {
         conductor: "q".into(),
         panels: 10_000,
@@ -830,6 +834,7 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: f64::INFINITY,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     assert_eq!(
         pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
@@ -840,6 +845,7 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: 0.1,
         section_um: 0.5,
+        threads: 1,
     };
     let extracted = run(&square, &options);
     assert_eq!(extracted.summary.panels, 10_000);
@@ -929,6 +935,7 @@ fn the_windowed_path_below_the_limit_agrees_with_the_dense_one() {
     options.windows = WindowControl {
         halo_um: 1.5,
         section_um: 2.5,
+        threads: 1,
     };
     let windowed = run(&lines, &options);
     let Solve::Windowed(windows) = &windowed.summary.solve else {
@@ -1045,6 +1052,7 @@ fn a_layout_just_below_the_limit_agrees_both_ways() {
     options.windows = WindowControl {
         halo_um: 2.5,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     let started = Instant::now();
     let windowed = run(&lines, &options);
@@ -1081,6 +1089,7 @@ fn a_mesh_of_24576_panels_extracts_through_the_windowed_path() {
     let windows = WindowControl {
         halo_um: 1.0,
         section_um: 4.0,
+        threads: 1,
     };
     let options = Options {
         surface: SurfaceConvention::ThinSheet,
@@ -1194,6 +1203,90 @@ fn a_mesh_of_24576_panels_extracts_through_the_windowed_path() {
             .sum::<usize>(),
         2 * 191
     );
+}
+
+/// The high-water mark of the process's resident memory in MB, from the
+/// `VmHWM` line of `/proc/self/status` on Linux; `None` elsewhere.
+fn peak_memory_mb() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+#[test]
+#[ignore = "the windowed solve of 24,576 panels takes a minute unoptimized, four times here: cargo test --release -p pex --test pipeline -- --ignored --nocapture threads"]
+fn the_768_windows_are_timed_on_1_2_4_and_8_threads() {
+    // The bus of 192 lines of 16 µm by 0.5 µm at a pitch of 1 µm, thin
+    // sheets in cells of 0.25 µm: 24,576 panels, 768 windows of at most
+    // 144 panels at a halo of 1 µm in sections of 4 µm. At 1, 2, 4 and 8
+    // threads: the windowed solve alone, the whole extraction, and the
+    // peak memory of the process so far, which is that of the largest
+    // count run before. The figures are in the documentation of
+    // `pex::capacitance::windowed`, with the host they were measured on.
+    let lines = bus(192, 16.0, 0.5, 1.0);
+    let panels = pex::capacitance::MeshControl {
+        max_edge_um: 0.25,
+        edge_grading: 0,
+    };
+    let stackup = stackup(0.0);
+    let nets = lines.resolve(&stackup).unwrap();
+    let mesh = cut_panels(&nets.geometry(SurfaceConvention::ThinSheet), &panels).unwrap();
+    assert_eq!(mesh.panels.len(), 24_576);
+    let medium = Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    };
+    let control = SolveControl::default();
+    let mut one: Option<(pex::capacitance::Windowed, [String; 3])> = None;
+    for threads in [1, 2, 4, 8] {
+        let windows = WindowControl {
+            halo_um: 1.0,
+            section_um: 4.0,
+            threads,
+        };
+        let started = Instant::now();
+        let solve = solve_windowed(&mesh, &medium, &windows, &control).unwrap();
+        let solve_time = started.elapsed().as_secs_f64();
+        assert_eq!(solve.windows, 768);
+        let options = Options {
+            surface: SurfaceConvention::ThinSheet,
+            panels: pex::capacitance::MeshControl {
+                max_edge_um: 0.25,
+                edge_grading: 0,
+            },
+            sheets: pex::resistance::MeshControl {
+                max_cell: 1000.0,
+                regions: Vec::new(),
+            },
+            windows,
+            ..Options::default()
+        };
+        let started = Instant::now();
+        let extracted = run(&lines, &options);
+        let whole_time = started.elapsed().as_secs_f64();
+        let files = [
+            extracted.spef().unwrap(),
+            extracted.spice("dut").unwrap(),
+            extracted.json().unwrap(),
+        ];
+        eprintln!(
+            "{threads} thread{}: windowed solve {solve_time:.1} s, whole extraction {whole_time:.1} s, \
+             peak {} MB so far",
+            if threads == 1 { "" } else { "s" },
+            peak_memory_mb().map_or_else(|| "?".to_owned(), |mb| mb.to_string())
+        );
+        // Every count: the solve and the three files of one thread.
+        if let Some((first, first_files)) = &one {
+            assert_eq!(solve.matrix, first.matrix, "{threads} threads");
+            assert_eq!(solve.asymmetry, first.asymmetry);
+            assert_eq!(solve.dropped, first.dropped);
+            assert_eq!(solve.cut_floating, first.cut_floating);
+            assert_eq!(files, *first_files, "{threads} threads");
+        } else {
+            one = Some((solve, files));
+        }
+    }
 }
 
 #[test]
@@ -1647,6 +1740,7 @@ fn a_stackup_with_coefficients_gives_the_bytes_it_gave_without_a_temperature() {
             windows: WindowControl {
                 halo_um: 1.5,
                 section_um: 2.5,
+                threads: DEFAULT_THREADS,
             },
             ..Options::default()
         };
@@ -2411,6 +2505,29 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
         ports(&fs::read_to_string(dir.path("out.spice")).unwrap()),
         ["a", "b"]
     );
+    // On four threads the three files are the same bytes.
+    let (ok, stderr) = square(&[
+        "--spef",
+        "four.spef",
+        "--spice",
+        "four.spice",
+        "--json",
+        "four.json",
+        "--halo",
+        "0.1",
+        "--section",
+        "0.5",
+        "--threads",
+        "4",
+    ]);
+    assert!(ok, "{stderr}");
+    for which in ["spef", "spice", "json"] {
+        assert_eq!(
+            fs::read_to_string(dir.path(&format!("four.{which}"))).unwrap(),
+            fs::read_to_string(dir.path(&format!("out.{which}"))).unwrap(),
+            "{which}"
+        );
+    }
     // Below the limit, in panels of half a micrometre, the path is dense,
     // and windowed under --windowed with the controls given.
     let (_, stderr) = square(&["--json", "dense.json", "--max-edge", "0.5"]);
@@ -2444,6 +2561,7 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: 1.5,
         section_um: 2.5,
+        threads: 1,
     };
     let (ok, stderr) = dir.pex(&[
         "--layout",
@@ -2489,6 +2607,27 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
         (
             &["--json", "x.json", "--section", "wide"][..],
             "--section needs a number",
+        ),
+        // A thread count that is not a whole number of one or more.
+        (
+            &["--json", "x.json", "--threads", "0"][..],
+            "--threads needs a whole number of 1 or more, got \"0\"",
+        ),
+        (
+            &["--json", "x.json", "--threads", "-2"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads", "1.5"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads", "many"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads"][..],
+            "--threads needs a value",
         ),
     ] {
         let (ok, stderr) = square(args);

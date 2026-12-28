@@ -149,6 +149,14 @@
 //! halo of 1 µm in sections of 4 µm, 768 windows of at most 144 panels,
 //! in a test that peaks at 112 MB with the matrix solved once more.
 //!
+//! *Threads.* [`Options::windows`] carries
+//! [`threads`](capacitance::WindowControl::threads), one by default: the
+//! windows are solved in the order of the sections on the calling thread,
+//! which starts no thread. Two or more share the windows between threads
+//! and give the same SPEF, SPICE and JSON bytes bit for bit; the `pex`
+//! command takes the count as `--threads`. What the count costs and what
+//! it saves is in [capacitance::windowed](crate::capacitance::windowed#threads).
+//!
 //! # Summary
 //!
 //! [`Extraction::json`] writes the summary as one JSON object: the design,
@@ -302,6 +310,12 @@ pub const DEFAULT_HALO_UM: f64 = 5.0;
 /// micrometres.
 pub const DEFAULT_SECTION_UM: f64 = 10.0;
 
+/// The threads of the windowed solve under [`Options::default`]: one, the
+/// calling thread alone, which starts no thread. The solve gives the same
+/// files at every count
+/// ([`threads`](capacitance::WindowControl::threads)).
+pub const DEFAULT_THREADS: usize = 1;
+
 /// What [`extract`] is given beyond the layout, the stackup and the
 /// dielectric: the settings of every stage.
 #[derive(Debug, Clone, PartialEq)]
@@ -318,8 +332,8 @@ pub struct Options {
     pub solver: Solver,
     /// The settings of the capacitance solve, dense or windowed.
     pub solve: capacitance::SolveControl,
-    /// The halo and the section side of the windowed solve, taken above
-    /// the dense limit and, under `windowed`, below it.
+    /// The halo, the section side and the threads of the windowed solve,
+    /// taken above the dense limit and, under `windowed`, below it.
     pub windows: capacitance::WindowControl,
     /// Take the windowed solve below the dense limit too, so that the two
     /// paths can be compared on one layout.
@@ -351,6 +365,7 @@ impl Default for Options {
             windows: capacitance::WindowControl {
                 halo_um: DEFAULT_HALO_UM,
                 section_um: DEFAULT_SECTION_UM,
+                threads: DEFAULT_THREADS,
             },
             windowed: false,
             threshold_s: 0.0,

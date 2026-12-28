@@ -251,10 +251,12 @@
 //! window that excites such a conductor. No table over conductors and
 //! panels is formed. The join keeps two sums per panel, the negative shares,
 //! one share per node and one vector per pair of nets that a window held
-//! together. The windows come in
-//! the order of the solve, which does not depend on the order of the
-//! shapes, so the same shapes drawn in any order give the same network bit
-//! for bit.
+//! together. The windows are filed in the order of the solve, which
+//! depends neither on the order of the shapes nor on
+//! [`threads`](crate::capacitance::WindowControl::threads), the count of
+//! threads that solved them: the charges reach the join on the calling
+//! thread, in that order, so the same shapes drawn in any order, on any
+//! count of threads, give the same network bit for bit.
 //!
 //! The IDs of the mesh name the rows of the matrix and the dropped pairs,
 //! so one that appears twice is an [`Error::DuplicateConductorId`].
@@ -420,6 +422,7 @@
 //!     &WindowControl {
 //!         halo_um: f64::INFINITY,
 //!         section_um: 5.0,
+//!         threads: 1,
 //!     },
 //!     &SolveControl::default(),
 //!     0.001,
@@ -1516,6 +1519,7 @@ mod tests {
                 control: WindowControl {
                     halo_um: 1.0,
                     section_um: 1.0,
+                    threads: 1,
                 },
                 windows: 2,
                 largest_window: 2,
