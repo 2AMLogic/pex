@@ -267,9 +267,9 @@ pub enum WindowError {
     InvalidSection(f64),
     /// Two conductors of the input mesh have the same ID.
     DuplicateConductorId { conductor: String },
-    /// A check of the mesh or a solve failed. Panel indices are those of the
-    /// input mesh; `conductor` names the conductor whose window failed, and
-    /// is `None` for a fault of the whole mesh.
+    /// A check of the mesh or a solve failed. Panel and excitation indices
+    /// refer to the input mesh. `conductor` names the held conductor whose
+    /// section owns the window, or is `None` for a fault of the whole mesh.
     Solve {
         conductor: Option<String>,
         error: SolveError,
@@ -585,14 +585,14 @@ struct Factored<'a> {
 }
 
 /// `error` of a window, its panel indices turned into those of the input.
-fn of_input(error: SolveError, input: &[usize]) -> SolveError {
+fn of_input(error: SolveError, input_panel: impl Fn(usize) -> usize) -> SolveError {
     match error {
         SolveError::IntegralNotConverged { first, second } => SolveError::IntegralNotConverged {
-            first: input[first],
-            second: input[second],
+            first: input_panel(first),
+            second: input_panel(second),
         },
         SolveError::Singular { panel } => SolveError::Singular {
-            panel: input[panel],
+            panel: input_panel(panel),
         },
         other => other,
     }
@@ -615,7 +615,7 @@ fn windowed(
     }
     let OrderedMesh {
         panels,
-        names,
+        names: input_conductors,
         rank,
         held: rows_of,
         panel_order: input,
@@ -628,12 +628,6 @@ fn windowed(
             }
         })?;
 
-    // Every conductor in ID order, held or floating, for the errors and
-    // the panels of the floating ones.
-    let ids: Vec<String> = names
-        .iter()
-        .map(|&i| panels.conductors[i].clone())
-        .collect();
     let owner: Vec<usize> = input
         .iter()
         .map(|&i| rank[panels.panels[i].conductor])
@@ -645,7 +639,7 @@ fn windowed(
         input.iter().map(|&i| images[i].clone()).collect()
     };
     // The floating conductors, in ID order, with their panels.
-    let floating: Vec<(usize, Vec<usize>)> = (0..ids.len())
+    let floating: Vec<(usize, Vec<usize>)> = (0..input_conductors.len())
         .filter(|&r| rows_of[r].is_none())
         .map(|r| (r, (0..ordered.len()).filter(|&p| owner[p] == r).collect()))
         .collect();
@@ -653,7 +647,7 @@ fn windowed(
     let sections =
         sections(&ordered, &owner, rows_of, window, MAX_SOLVE_PANELS).map_err(|over| {
             WindowError::Solve {
-                conductor: Some(ids[over.conductor].clone()),
+                conductor: Some(panels.conductors[input_conductors[over.conductor]].clone()),
                 error: SolveError::TooManyPanels {
                     panels: over.panels,
                     limit: MAX_SOLVE_PANELS,
@@ -661,7 +655,7 @@ fn windowed(
             }
         })?;
 
-    let count = ids.len() - floating.len();
+    let count = input_conductors.len() - floating.len();
     let rules = Rules::new();
     let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &ordered));
     let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
@@ -672,16 +666,11 @@ fn windowed(
     // Neighbouring sections often share a window, whose factor is kept.
     let mut last: Option<Factored<'_>> = None;
     for section in &sections {
-        // An error of this window, under the conductor `conductor` names
-        // in ID order, its panel indices those of the input.
-        let window_error = |conductor: usize, error: SolveError| {
-            let input: Vec<usize> = section.window.iter().map(|&p| input[p]).collect();
-            WindowError::Solve {
-                conductor: Some(ids[conductor].clone()),
-                error: of_input(error, &input),
-            }
+        let section_owner = input_conductors[section.conductor];
+        let failed = |error| WindowError::Solve {
+            conductor: Some(panels.conductors[section_owner].clone()),
+            error: of_input(error, |local| input[section.window[local]]),
         };
-        let failed = |error| window_error(section.conductor, error);
         let factored = match last.take() {
             Some(factored) if factored.of == section.window => factored,
             _ => {
@@ -703,15 +692,16 @@ fn windowed(
                 // it holds of each; a conductor it holds in part is cut.
                 let mut groups = Vec::new();
                 let mut conductors = Vec::new();
-                for &(conductor, ref panels) in &floating {
+                for (rank, fill_panels) in &floating {
+                    let conductor = input_conductors[*rank];
                     // The panels of the window, as positions in it.
-                    let inside: Vec<usize> = panels
+                    let inside: Vec<usize> = fill_panels
                         .iter()
                         .copied()
                         .filter_map(|p| section.window.binary_search(&p).ok())
                         .collect();
-                    if !inside.is_empty() && inside.len() < panels.len() {
-                        cut.insert(ids[conductor].clone());
+                    if !inside.is_empty() && inside.len() < fill_panels.len() {
+                        cut.insert(panels.conductors[conductor].clone());
                     }
                     if !inside.is_empty() {
                         groups.push(inside);
@@ -727,15 +717,8 @@ fn windowed(
                         })
                     };
                     Some(
-                        Eliminated::new(groups, conductors, &areas, scale, &mut solve).map_err(
-                            |error| match error {
-                                SolveError::FloatingSingular { conductor }
-                                | SolveError::NotConverged { conductor, .. } => {
-                                    window_error(conductor, error)
-                                }
-                                error => window_error(section.conductor, error),
-                            },
-                        )?,
+                        Eliminated::new(groups, conductors, &areas, scale, &mut solve)
+                            .map_err(failed)?,
                     )
                 };
                 Factored {
@@ -762,7 +745,7 @@ fn windowed(
                 rhs[local] = held[local].area;
             }
         }
-        let solved = refined(matrix, held, &rhs, control, section.conductor, |rhs| {
+        let solved = refined(matrix, held, &rhs, control, section_owner, |rhs| {
             substitute(matrix, diagonal, held.len(), rhs)
         })
         .map_err(failed)?;
@@ -781,14 +764,14 @@ fn windowed(
                     shared.insert([row.min(column), row.max(column)]);
                 }
             }
-            retain(names[section.conductor], input[panel], charge);
+            retain(section_owner, input[panel], charge);
         }
         last = Some(factored);
     }
 
     let (matrix, asymmetry) = combined(&rows, &shared);
     check(&matrix)?;
-    let conductors: Vec<String> = names
+    let conductors: Vec<String> = input_conductors
         .iter()
         .zip(rows_of.iter())
         .filter(|(_, row)| row.is_some())

@@ -211,8 +211,8 @@ impl fmt::Display for Warning {
                 texts,
             } => write!(
                 f,
-                "GDS layer/datatype {gds_layer}/{gds_datatype} maps to no conductor, via, \
-                 fill or label layer: {polygons} polygons and {texts} texts are left out"
+                "GDS layer/datatype {gds_layer}/{gds_datatype} maps to no conductor, via or \
+                 label layer: {polygons} polygons and {texts} texts are left out"
             ),
             Self::Nodes { count } => {
                 write!(

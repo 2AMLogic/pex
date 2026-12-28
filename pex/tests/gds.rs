@@ -2509,8 +2509,8 @@ fn what_is_left_out_is_listed() {
         ]
     );
     let texts: Vec<String> = read.warnings.iter().map(|w| w.to_string()).collect();
-    assert_eq!(texts[0], "GDS layer/datatype 64/5 maps to no conductor, via, fill or label layer: 0 polygons and 1 texts are left out");
-    assert_eq!(texts[1], "GDS layer/datatype 64/20 maps to no conductor, via, fill or label layer: 1 polygons and 0 texts are left out");
+    assert_eq!(texts[0], "GDS layer/datatype 64/5 maps to no conductor, via or label layer: 0 polygons and 1 texts are left out");
+    assert_eq!(texts[1], "GDS layer/datatype 64/20 maps to no conductor, via or label layer: 1 polygons and 0 texts are left out");
     assert_eq!(
         texts[4],
         "2 NODE elements, which draw no geometry, are left out"

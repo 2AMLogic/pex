@@ -15,8 +15,11 @@
 //! [`capacitance::solve`](crate::capacitance::solve) and
 //! [`solve_stratified`](crate::capacitance::solve_stratified) return; or,
 //! through [Windows](#windows), a windowed solve gives those charges
-//! window by window. A
-//! conductor of the solve that no net names is held quiet: with it at zero
+//! window by window. Reusing a dense solve requires the same conductor IDs
+//! in order, floating set, and ordered panels with the same owners and
+//! vertices. A mismatch returns [`Error::SolveMismatch`].
+//!
+//! A conductor of the solve that no net names is held quiet: with it at zero
 //! volts, a net charges its self-capacitance, the diagonal entry of the
 //! matrix. One that [floats](crate::capacitance#floating-conductors),
 //! [`PanelMesh::floating`], is eliminated by the solve: it has no row, its
@@ -520,10 +523,8 @@ pub struct WindowedExtraction {
 pub enum Error {
     /// `dbu_um` is not finite and strictly positive.
     InvalidDatabaseUnit(f64),
-    /// `maxwell` is not a solve of the panel mesh: its conductors differ,
-    /// a matrix row or a charge column has another length, an entry is
-    /// not finite, the mesh names a floating conductor beyond its list, or
-    /// the vertices of a panel of a net make no facet.
+    /// The Maxwell result has no charges for this mesh's ordered conductors,
+    /// floating set and panels, or its ports, dimensions or values are invalid.
     SolveMismatch,
     /// Net `0` names the conductor `1`, which is no conductor of the panel
     /// mesh.
@@ -1039,28 +1040,18 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
-    // No solve takes a mesh that names a floating conductor it lacks, and
-    // the rows below would pass over the index without a trace.
-    if panels
-        .floating
-        .range(panels.conductors.len()..)
-        .next()
-        .is_some()
-    {
-        return Err(Error::SolveMismatch);
-    }
-    // The conductors that float have no row, no column and no column of
-    // charges in the solve; the rest are its rows in their order.
-    let held: Vec<&str> = panels
-        .rows()
+    // Each charge column is indexed by input panel, including the panels
+    // of floating conductors omitted from the matrix ports.
+    let held = panels
+        .conductors
         .iter()
-        .zip(&panels.conductors)
-        .filter(|(row, _)| row.is_some())
-        .map(|(_, id)| id.as_str())
-        .collect();
-    let count = held.len();
+        .enumerate()
+        .filter(|(index, _)| !panels.floating.contains(index))
+        .map(|(_, id)| id);
+    let count = maxwell.conductors.len();
     let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
-    if maxwell.conductors != held
+    if !maxwell.charges_match_mesh(panels)
+        || maxwell.conductors.iter().ne(held)
         || maxwell.matrix.len() != count
         || maxwell
             .matrix

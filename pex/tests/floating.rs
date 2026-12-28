@@ -18,13 +18,16 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::process::Command;
 
+#[path = "common/admittance.rs"]
+mod admittance_checks;
 #[path = "common/network.rs"]
 mod network;
 
 use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, solve_windowed, solve_windowed_stratified,
     Backside, Boundary, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
-    SolveControl, SolveError, StratifiedMedium, SurfaceConvention, WindowControl, EPSILON_0,
+    SolveControl, SolveError, StratifiedMedium, SurfaceConvention, WindowControl, WindowError,
+    EPSILON_0,
 };
 use pex::layout::{Direction, Layout, Pin, PinKind};
 use pex::pipeline::{Code, Dielectric, Options, Solve};
@@ -73,7 +76,7 @@ const RECIPROCITY_RTOL: f64 = 1e-12;
 const SCHUR_RTOL: f64 = 1e-10;
 
 /// A dense solve and a windowed one whose every window holds the whole
-/// mesh, against the largest diagonal entry.
+/// mesh, relative to the geometric mean of each pair of diagonal entries.
 const WINDOWED_RTOL: f64 = 1e-9;
 
 /// The capacitance of two plates with and without a floating sheet in
@@ -782,7 +785,7 @@ fn a_floating_conductor_the_mesh_cannot_name_is_refused() {
             },
             &control()
         ),
-        Err(pex::capacitance::windowed::WindowError::DuplicateConductorId { .. })
+        Err(WindowError::DuplicateConductorId { .. })
     ));
 }
 
@@ -891,12 +894,9 @@ fn the_admittance_is_the_schur_complement_of_the_admittance_with_every_conductor
             let all = solve_admittance(&every, &medium_every, frequency_hz, &control()).unwrap();
             assert_eq!(reduced.conductors, ["left", "right", "bridge"], "{what}");
             assert_eq!(all.conductors.len(), 4);
-            let admittance = |y: &pex::capacitance::Admittance, i: usize, j: usize| -> [f64; 2] {
-                [y.conductance[i][j], y.omega() * y.capacitance[i][j]]
-            };
             // The complex Schur complement of `Y`, by the elimination of
             // the real one on the two parts.
-            let y = |i: usize, j: usize| admittance(&all, i, j);
+            let y = |i, j| all.admittance(i, j);
             let inverse = |a: [f64; 2]| {
                 [
                     a[0] / (a[0] * a[0] + a[1] * a[1]),
@@ -906,7 +906,8 @@ fn the_admittance_is_the_schur_complement_of_the_admittance_with_every_conductor
             let product =
                 |a: [f64; 2], b: [f64; 2]| [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
             let minus = |a: [f64; 2], b: [f64; 2]| [a[0] - b[0], a[1] - b[1]];
-            let scale = admittance(&all, 3, 3)[0].hypot(admittance(&all, 3, 3)[1]);
+            let [g_ff, b_ff] = y(3, 3);
+            let scale = g_ff.hypot(b_ff);
             let mut worst = 0.0_f64;
             for i in 0..3 {
                 for j in 0..3 {
@@ -914,7 +915,7 @@ fn the_admittance_is_the_schur_complement_of_the_admittance_with_every_conductor
                         y(i, j),
                         product(product(y(i, 3), inverse(y(3, 3))), y(3, j)),
                     );
-                    let got = admittance(&reduced, i, j);
+                    let got = reduced.admittance(i, j);
                     let error = (got[0] - expected[0]).hypot(got[1] - expected[1]) / scale;
                     worst = worst.max(error);
                 }
@@ -926,14 +927,7 @@ fn the_admittance_is_the_schur_complement_of_the_admittance_with_every_conductor
             // solve would have refused it. The net charge on the floating
             // sheet, in phase and lagging, is zero.
             let (g, c) = (&reduced.conductance, &reduced.capacitance);
-            for i in 0..3 {
-                for j in 0..i {
-                    let scale =
-                        (g[i][i] * g[j][j]).hypot(reduced.omega() * (c[i][i] * c[j][j]).sqrt());
-                    assert!((g[i][j] - g[j][i]).abs() <= 1e-12 * scale, "{what}");
-                    assert!((c[i][j] - c[j][i]).abs() <= 1e-12 * scale, "{what}");
-                }
-            }
+            admittance_checks::check_reciprocity(&reduced, &what);
             assert!(positive_definite(c), "{what}");
             let mut semidefinite = g.clone();
             let shift = 1e-6 * reduced.omega() * largest(c);
@@ -984,6 +978,56 @@ fn fill_pattern(reverse: bool) -> PanelMesh {
         &geometry(stackup(), SurfaceConvention::ThinSheet, shapes, &floating),
         &cells(0.5, 0),
     )
+}
+
+#[test]
+fn window_errors_name_the_section_owner_and_the_input_excitation() {
+    let panels = fill_pattern(true);
+    let all_held = held(&panels);
+    let window = WindowControl {
+        halo_um: 1.5,
+        section_um: 2.5,
+    };
+    let strict = SolveControl {
+        potential_tolerance: 1e-24,
+        max_refinements: 0,
+        ..control()
+    };
+    for (mesh, excited) in [(&panels, "fill00"), (&all_held, "a")] {
+        let error = solve_windowed(mesh, &ground(), &window, &strict).unwrap_err();
+        let expected = mesh.conductors.iter().position(|id| id == excited).unwrap();
+        assert!(
+            matches!(
+                &error,
+                WindowError::Solve {
+                    conductor: Some(owner),
+                    error: SolveError::NotConverged { conductor, .. }
+                } if owner == "a" && *conductor == expected
+            ),
+            "{excited} (input index {expected}) in the window of a: {error}"
+        );
+    }
+
+    // Underflow the charge scale to zero so even a converged excitation
+    // leaves a zero pivot when the window factors its floating block.
+    let tiny = Medium {
+        epsilon_r: f64::from_bits(1),
+        ..ground()
+    };
+    let expected = panels
+        .conductors
+        .iter()
+        .position(|id| id == "fill00")
+        .unwrap();
+    assert_eq!(
+        solve_windowed(&panels, &tiny, &window, &control()).unwrap_err(),
+        WindowError::Solve {
+            conductor: Some("a".into()),
+            error: SolveError::FloatingSingular {
+                conductor: expected
+            },
+        }
+    );
 }
 
 #[test]

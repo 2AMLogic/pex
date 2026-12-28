@@ -1910,6 +1910,46 @@ pub struct Maxwell {
     /// are zero. One column per conductor that does not float, in their
     /// order.
     pub charges: Vec<Vec<f64>>,
+    /// The ordered solve inputs that index the charge columns.
+    charge_mesh: Option<ChargeMesh>,
+}
+
+/// Only the mesh data read by the solve. Panel areas, normals and
+/// centroids are derived from the vertices.
+#[derive(Debug, Clone, PartialEq)]
+struct ChargeMesh {
+    conductors: Vec<String>,
+    floating: BTreeSet<usize>,
+    panels: Vec<(usize, Vec<[f64; 3]>)>,
+}
+
+impl Maxwell {
+    /// Construct a port matrix without panel charges, for example for
+    /// [SPICE output](crate::spice::write_rc_subckt). Distributed RC
+    /// extraction requires the panel charges returned by a mesh solve.
+    pub fn from_matrix(conductors: Vec<String>, matrix: Vec<Vec<f64>>) -> Self {
+        Self {
+            conductors,
+            matrix,
+            charges: Vec::new(),
+            charge_mesh: None,
+        }
+    }
+
+    pub(crate) fn charges_match_mesh(&self, mesh: &PanelMesh) -> bool {
+        self.charge_mesh.as_ref().is_some_and(|source| {
+            source.conductors == mesh.conductors
+                && source.floating == mesh.floating
+                && source.panels.len() == mesh.panels.len()
+                && source
+                    .panels
+                    .iter()
+                    .zip(&mesh.panels)
+                    .all(|((owner, vertices), panel)| {
+                        *owner == panel.conductor && *vertices == panel.vertices
+                    })
+        })
+    }
 }
 
 /// Why a mesh was not solved.
@@ -3192,6 +3232,15 @@ fn solve_with(
         conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
         matrix,
         charges,
+        charge_mesh: Some(ChargeMesh {
+            conductors: panels.conductors.clone(),
+            floating: panels.floating.clone(),
+            panels: panels
+                .panels
+                .iter()
+                .map(|p| (p.conductor, p.vertices.clone()))
+                .collect(),
+        }),
     })
 }
 

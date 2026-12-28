@@ -14,6 +14,8 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
+#[path = "common/admittance.rs"]
+mod admittance_checks;
 mod common;
 
 use common::{ngspice_on_path, ngspice_raw, parse_raw, Raw};
@@ -3538,13 +3540,6 @@ const OXIDE: f64 = 3.9;
 /// Conductivity in S/m of silicon of 10 Ω·cm, which is 0.1 Ω·m.
 const SIGMA_10_OHM_CM: f64 = 10.0;
 
-/// Reciprocity of an admittance matrix: `|Y[i][j] - Y[j][i]|` against
-/// `sqrt(|Y[i][i]| |Y[j][j]|)`. The complex potential matrix is assembled
-/// symmetric and factored as `L D Lᵀ`, so what is left is the rounding of
-/// the substitutions, which a small conductance beside a large susceptance
-/// feels at the scale of the susceptance.
-const ADMITTANCE_RECIPROCITY_RTOL: f64 = 1e-12;
-
 /// A complex number as its real and imaginary parts.
 type Phasor = [f64; 2];
 
@@ -3655,8 +3650,8 @@ fn definite_with(matrix: &[Vec<f64>], allowance: f64) -> bool {
 }
 
 /// The invariants of an admittance matrix `Y = G + jω C_eff`: the ports
-/// and the frequency it names, reciprocity within
-/// `ADMITTANCE_RECIPROCITY_RTOL`, a positive definite `C_eff`, and a `G`
+/// and the frequency it names, reciprocity within 1e-12 of the geometric
+/// mean of the diagonal magnitudes, a positive definite `C_eff`, and a `G`
 /// that is positive semidefinite to 1e-9 of `ω` times the largest
 /// diagonal entry of `C_eff`. A `dissipative` fixture, in which every
 /// excitation drives a field through a conductive slab, must also have a
@@ -3675,7 +3670,6 @@ fn check_admittance(
     assert_eq!(y.frequency_hz.to_bits(), frequency_hz.to_bits(), "{what}");
     assert_eq!(y.omega(), omega, "{what}");
     assert_eq!((g.len(), c.len()), (n, n), "{what}");
-    let size = |i: usize| g[i][i].hypot(omega * c[i][i]);
     let mut largest = 0.0_f64;
     for i in 0..n {
         assert_eq!((g[i].len(), c[i].len()), (n, n), "{what}");
@@ -3684,14 +3678,8 @@ fn check_admittance(
             assert!(g[i][j].is_finite() && c[i][j].is_finite(), "{what}");
             assert_eq!(y.admittance(i, j), [g[i][j], omega * c[i][j]], "{what}");
         }
-        for j in 0..i {
-            let asymmetry = (g[i][j] - g[j][i]).hypot(omega * (c[i][j] - c[j][i]));
-            assert!(
-                asymmetry <= ADMITTANCE_RECIPROCITY_RTOL * (size(i) * size(j)).sqrt(),
-                "{what}: Y[{i}][{j}] and Y[{j}][{i}] differ by {asymmetry:e} S"
-            );
-        }
     }
+    admittance_checks::check_reciprocity(y, what);
     assert!(
         positive_definite(c),
         "{what}: C_eff is not positive definite"
@@ -4833,10 +4821,11 @@ fn spice_rc_subckt_refuses_rounding_that_adds_up_beyond_the_tolerance() {
     };
     let ports = ["a", "b", "c"];
     let valid = unit3();
-    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
-        conductors: ports.iter().map(|&name| name.to_owned()).collect(),
-        matrix: matrix.to_vec(),
-        charges: Vec::new(),
+    let maxwell = |matrix: &[Vec<f64>]| {
+        Maxwell::from_matrix(
+            ports.iter().map(|&name| name.to_owned()).collect(),
+            matrix.to_vec(),
+        )
     };
 
     // Two couplings of 7.5e-13 in a row: no branch is beyond the
@@ -4926,11 +4915,7 @@ fn spice_rc_subckt_refuses_rounding_that_adds_up_beyond_the_tolerance() {
 fn spice_rc_subckt_refuses_what_it_cannot_write() {
     let valid = unit2();
     let y = admittance(&["a", "b"], 1e9, &valid, &valid);
-    let maxwell = Maxwell {
-        conductors: vec!["a".to_owned(), "b".to_owned()],
-        matrix: valid.clone(),
-        charges: Vec::new(),
-    };
+    let maxwell = Maxwell::from_matrix(vec!["a".to_owned(), "b".to_owned()], valid.clone());
     for name in [
         "", "1rc", "r c", "rc.x", "_r", "rc\u{e9}", "rc\n", "gnd", "Gnd",
     ] {
@@ -4956,11 +4941,10 @@ fn spice_rc_subckt_refuses_what_it_cannot_write() {
     }
     assert_eq!(
         write_rc_subckt(
-            &Maxwell {
-                conductors: vec!["x".to_owned(), "b".to_owned(), "B".to_owned()],
-                matrix: unit3(),
-                charges: Vec::new()
-            },
+            &Maxwell::from_matrix(
+                vec!["x".to_owned(), "b".to_owned(), "B".to_owned()],
+                unit3()
+            ),
             "rc"
         ),
         Err(SpiceError::NodeNameCollision {
@@ -5001,11 +4985,7 @@ fn spice_rc_subckt_refuses_what_it_cannot_write() {
         let mut written = vec![write_rc_subckt(&admittance(&["a", "b"], 1e9, &g, &c), "rc")];
         if field == "capacitance" {
             written.push(write_rc_subckt(
-                &Maxwell {
-                    conductors: vec!["a".to_owned(), "b".to_owned()],
-                    matrix: c,
-                    charges: Vec::new(),
-                },
+                &Maxwell::from_matrix(vec!["a".to_owned(), "b".to_owned()], c),
                 "rc",
             ));
         }
@@ -5055,10 +5035,8 @@ fn spice_rc_subckt_refuses_finite_entries_that_overflow() {
     assert!(huge[0][1] < SPICE_BRANCH_RTOL * largest_diagonal(&huge));
     assert_eq!(huge[0].iter().sum::<f64>(), f64::INFINITY);
     let valid = unit2();
-    let maxwell = |matrix: &[Vec<f64>]| Maxwell {
-        conductors: vec!["a".to_owned(), "b".to_owned()],
-        matrix: matrix.to_vec(),
-        charges: Vec::new(),
+    let maxwell = |matrix: &[Vec<f64>]| {
+        Maxwell::from_matrix(vec!["a".to_owned(), "b".to_owned()], matrix.to_vec())
     };
     let overflow = |field: &'static str, port: usize, value: f64| SpiceError::NonFinite {
         field,
@@ -5280,11 +5258,7 @@ fn spice_rc_subckt_header_documents_the_model() {
 
     // Without a frequency the network is the lossless Maxwell matrix, the
     // same at every frequency, and there are no resistor cards.
-    let maxwell = Maxwell {
-        conductors: vec!["1v8".to_owned(), "a b".to_owned()],
-        matrix: c,
-        charges: Vec::new(),
-    };
+    let maxwell = Maxwell::from_matrix(vec!["1v8".to_owned(), "a b".to_owned()], c);
     let expected = concat!(
         "* pex ",
         env!("CARGO_PKG_VERSION"),
