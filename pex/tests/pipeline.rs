@@ -56,12 +56,12 @@ use pex::capacitance::{
 };
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
 use pex::pipeline::{
-    Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, DEFAULT_HALO_UM,
-    DEFAULT_SECTION_UM,
+    Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, Temperature, Warning,
+    DEFAULT_HALO_UM, DEFAULT_SECTION_UM,
 };
 use pex::reduce::{Kind, Network};
 use pex::resistance::Point;
-use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
+use pex::stackup::{ConductorLayer, LayerKind, Stackup, TemperatureError, ViaLayer};
 
 const DBU_UM: f64 = 0.001;
 const EPSILON_R: f64 = 3.9;
@@ -91,7 +91,22 @@ fn conductor(name: &str, gds_layer: u32, z: f64, sheet: f64, bias: f64) -> Condu
         thickness_um: 0.3,
         sheet_resistance_ohm_per_sq: sheet,
         etch_bias_um: bias,
+        tc1_per_k: None,
+        tc2_per_k2: None,
     }
+}
+
+/// The stackup with a reference temperature of 25 °C and a linear
+/// coefficient on every layer, different from layer to layer: M1 0.003,
+/// M2 0.002 and the via 0.001 per kelvin, so that at 125 °C, 100 K on,
+/// they scale by 1.3, 1.2 and 1.1.
+fn coefficient_stackup(bias: f64) -> Stackup {
+    let mut stackup = stackup(bias);
+    stackup.reference_temperature_c = Some(25.0);
+    stackup.conductors[0].tc1_per_k = Some(0.003);
+    stackup.conductors[1].tc1_per_k = Some(0.002);
+    stackup.vias[0].tc1_per_k = Some(0.001);
+    stackup
 }
 
 /// `M1` at 0.5 µm of 0.1 ohm per square, `M2` at 1.3 µm of 0.05, a via
@@ -108,7 +123,10 @@ fn stackup(bias: f64) -> Stackup {
             upper: "M2".into(),
             resistance_per_cut_ohm: 2.0,
             cut_width_um: 1.0,
+            tc1_per_k: None,
+            tc2_per_k2: None,
         }],
+        reference_temperature_c: None,
     }
 }
 
@@ -722,18 +740,17 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
     assert_eq!(
         summary.warnings,
         vec![
-            pex::pipeline::Warning {
-                code: Code::TooFewPins,
+            pex::pipeline::Warning::TooFewPins {
                 net: "plane".into(),
                 pins: 0
             },
-            pex::pipeline::Warning {
-                code: Code::TooFewPins,
+            pex::pipeline::Warning::TooFewPins {
                 net: "stub".into(),
                 pins: 1
             },
         ]
     );
+    assert_eq!(summary.warnings[0].code(), Code::TooFewPins);
     assert!(summary.warnings[0]
         .to_string()
         .contains("net `plane` has 0 pins"));
@@ -1245,6 +1262,424 @@ fn the_etch_bias_reaches_the_sheets_and_the_panels() {
     assert!(c_biased[2] > c_ignored[2] && c_ignored[2] > c_shrunk[2]);
 }
 
+/// The layer a node of the network of the model lies on: the middle of
+/// the name of an unknown, `<net>:<layer>:<k>`, or the layer of its pin.
+fn layer_of(node: &str) -> &str {
+    match node {
+        "in" => "M1",
+        "U1:A" | "U1:Z" | "out" => "M2",
+        unknown => unknown.split(':').nth(1).expect("an unknown of a net"),
+    }
+}
+
+#[test]
+fn a_temperature_scales_every_resistance_and_nothing_else() {
+    let cold = model();
+    assert_eq!(cold.summary.temperature, None);
+    let mut hot_options = options();
+    hot_options.temperature_c = Some(125.0);
+    let hot = pex::pipeline::extract(
+        &two_nets(),
+        &coefficient_stackup(0.0),
+        &dielectric(),
+        &hot_options,
+    )
+    .unwrap();
+    assert!(
+        hot.summary.warnings.is_empty(),
+        "{:?}",
+        hot.summary.warnings
+    );
+    assert_eq!(
+        hot.summary.temperature,
+        Some(Temperature {
+            celsius: 125.0,
+            reference_celsius: Some(25.0)
+        })
+    );
+
+    // The one-layer wire `out`, on M2 alone: every resistor of its mesh
+    // scales alike, so its resistance is 1.2 times the cold one.
+    let (cold_out, hot_out) = (net(&cold.summary, "out"), net(&hot.summary, "out"));
+    assert!(
+        close(
+            hot_out.resistance_ohm[0].ohm,
+            1.2 * cold_out.resistance_ohm[0].ohm,
+            1e-12
+        ),
+        "{} against 1.2 x {}",
+        hot_out.resistance_ohm[0].ohm,
+        cold_out.resistance_ohm[0].ohm
+    );
+    // The two-layer path `in`: sheet by sheet, every resistor between two
+    // nodes on M1 is 1.3 times the cold one, on M2 1.2 times, and the one
+    // between the layers, the cut, 1.1 times. The three differ, so a cut
+    // left as written or scaled as a sheet fails here.
+    let (cold_in, hot_in) = (net(&cold.summary, "in"), net(&hot.summary, "in"));
+    assert!(hot_in.resistance_ohm[0].ohm > cold_in.resistance_ohm[0].ohm);
+    assert_eq!(cold.network.elements().len(), hot.network.elements().len());
+    let mut cuts = 0;
+    for (cold_element, hot_element) in cold.network.elements().iter().zip(hot.network.elements()) {
+        let (a, b) = (cold_element.a.as_str(), cold_element.b.as_deref());
+        assert_eq!((a, b), (hot_element.a.as_str(), hot_element.b.as_deref()));
+        match (&cold_element.kind, &hot_element.kind) {
+            (Kind::Capacitance(cold_c), Kind::Capacitance(hot_c)) => {
+                // The capacitance does not change with the temperature.
+                assert_eq!(cold_c.to_bits(), hot_c.to_bits(), "{a}");
+            }
+            (Kind::Conductance(cold_g), Kind::Conductance(hot_g)) => {
+                let b = b.expect("a resistor of a net joins two nodes");
+                let factor = match (layer_of(a), layer_of(b)) {
+                    ("M1", "M2") | ("M2", "M1") => {
+                        cuts += 1;
+                        1.1
+                    }
+                    ("M1", "M1") => 1.3,
+                    ("M2", "M2") => 1.2,
+                    (a, b) => panic!("{a} and {b}"),
+                };
+                assert!(
+                    close(1.0 / hot_g, factor / cold_g, 1e-12),
+                    "{a} to {b}: {} against {} x {}",
+                    1.0 / hot_g,
+                    factor,
+                    1.0 / cold_g
+                );
+            }
+            kinds => panic!("{kinds:?}"),
+        }
+    }
+    assert!(cuts > 0, "the cut of the model joins its layers");
+    // The summary's capacitances are those of the cold extraction.
+    for (c, h) in cold.summary.nets.iter().zip(&hot.summary.nets) {
+        assert_eq!(
+            c.ground_capacitance_f.to_bits(),
+            h.ground_capacitance_f.to_bits()
+        );
+        assert_eq!(
+            c.coupling_capacitance_f.len(),
+            h.coupling_capacitance_f.len()
+        );
+        for (to, v) in &c.coupling_capacitance_f {
+            assert_eq!(
+                v.to_bits(),
+                h.coupling_capacitance_f[to].to_bits(),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    // The same extraction as a stackup written at 125 °C: M1 at 0.13 ohm
+    // per square, M2 at 0.06 and the cut at 2.2 ohm, hand values, give the
+    // same files, the comment of the SPEF file and the temperature of the
+    // summary excepted.
+    let written = coefficient_stackup(0.0).at_temperature(125.0).unwrap();
+    assert!((written.conductors[0].sheet_resistance_ohm_per_sq - 0.13).abs() < 1e-15);
+    assert!((written.conductors[1].sheet_resistance_ohm_per_sq - 0.06).abs() < 1e-15);
+    assert!((written.vias[0].resistance_per_cut_ohm - 2.2).abs() < 1e-14);
+    // The nets resolved against the stackup at the temperature carry the
+    // scaled values into the reports of a resistance extraction too.
+    let sheets = two_nets()
+        .resolve(&written)
+        .unwrap()
+        .conductors(0, true)
+        .unwrap();
+    let layers: Vec<(&str, &pex::resistance::Conductor)> = sheets
+        .layers
+        .iter()
+        .map(|(name, conductor)| (name.as_str(), conductor))
+        .collect();
+    let network = pex::resistance::extract_multilayer(
+        &layers,
+        &sheets.cuts,
+        DBU_UM,
+        &options().sheets,
+        &options().solver,
+    )
+    .unwrap();
+    let report = pex::spice::write_report(
+        &pex::spice::Multilayer::new(&network, &layers, &sheets.cuts, DBU_UM),
+        "in",
+    )
+    .unwrap();
+    assert!(
+        report.contains("\"sheet_resistance_ohm_per_square\": 0.13")
+            && report.contains("\"sheet_resistance_ohm_per_square\": 0.06")
+            && report.contains("\"resistance_ohm\": 2.2"),
+        "{report}"
+    );
+    let prescaled =
+        pex::pipeline::extract(&two_nets(), &written, &dielectric(), &options()).unwrap();
+    let comment = "// resistances at 125 C (reference 25 C)\n";
+    let spef = hot.spef().unwrap();
+    assert_eq!(spef.match_indices("//").count(), 1);
+    assert!(
+        spef.contains(&format!("*L_UNIT 1 HENRY\n{comment}\n*D_NET in ")),
+        "{spef}"
+    );
+    assert_eq!(spef.replace(comment, ""), prescaled.spef().unwrap());
+    assert_eq!(hot.spice("dut").unwrap(), prescaled.spice("dut").unwrap());
+    let json = hot.json().unwrap();
+    assert!(
+        json.contains(
+            "\"temperature\": {\n    \"celsius\": 125.0,\n    \"reference_celsius\": \
+             25.0\n  },\n"
+        ),
+        "{json}"
+    );
+    let without = |json: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+        value.as_object_mut().unwrap().remove("temperature");
+        value
+    };
+    assert_eq!(without(&json), without(&prescaled.json().unwrap()));
+    // The cold files carry neither.
+    assert!(!cold.json().unwrap().contains("temperature"));
+    assert!(!cold.spef().unwrap().contains("//"));
+    // At the reference temperature, the files are the cold files but for
+    // the comment and the member.
+    let mut reference = options();
+    reference.temperature_c = Some(25.0);
+    let at_reference = pex::pipeline::extract(
+        &two_nets(),
+        &coefficient_stackup(0.0),
+        &dielectric(),
+        &reference,
+    )
+    .unwrap();
+    assert_eq!(
+        at_reference
+            .spef()
+            .unwrap()
+            .replace("// resistances at 25 C (reference 25 C)\n", ""),
+        cold.spef().unwrap()
+    );
+    assert_eq!(
+        at_reference.spice("dut").unwrap(),
+        cold.spice("dut").unwrap()
+    );
+    assert_eq!(
+        at_reference.summary.temperature,
+        Some(Temperature {
+            celsius: 25.0,
+            reference_celsius: Some(25.0)
+        })
+    );
+
+    // OpenSTA reads the file with its comment.
+    if openroad_version().is_some() {
+        let output = openroad_output(
+            &[
+                ("tech.lef", LEF),
+                ("buf.lib", &liberty()),
+                ("top.v", VERILOG),
+                ("top.spef", &spef),
+            ],
+            TCL,
+        );
+        assert!(
+            !(output.contains("[WARNING") || output.contains("[ERROR")),
+            "OpenSTA reported:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn a_layer_without_a_coefficient_is_warned_of_under_a_temperature() {
+    // Only M1 carries a coefficient: the via layer and M2 are named, in
+    // the order of the stackup, and their resistance is as written.
+    let mut partial = stackup(0.0);
+    partial.reference_temperature_c = Some(25.0);
+    partial.conductors[0].tc1_per_k = Some(0.003);
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let extracted = pex::pipeline::extract(&two_nets(), &partial, &dielectric(), &hot).unwrap();
+    assert_eq!(
+        extracted.summary.warnings,
+        [
+            Warning::NoTemperatureCoefficient {
+                kind: LayerKind::Conductor,
+                layer: "M2".into()
+            },
+            Warning::NoTemperatureCoefficient {
+                kind: LayerKind::Via,
+                layer: "M1-M2".into()
+            },
+        ]
+    );
+    assert_eq!(
+        extracted
+            .summary
+            .warnings
+            .iter()
+            .map(Warning::code)
+            .collect::<Vec<_>>(),
+        [
+            Code::NoTemperatureCoefficient,
+            Code::NoTemperatureCoefficient
+        ]
+    );
+    assert_eq!(
+        extracted.summary.warnings[0].to_string(),
+        "conductor layer `M2` carries no temperature coefficient: its resistance is as written \
+         at the temperature of the extraction"
+    );
+    assert_eq!(
+        extracted.summary.warnings[1].to_string(),
+        "via layer `M1-M2` carries no temperature coefficient: its resistance is as written at \
+         the temperature of the extraction"
+    );
+    let json = extracted.json().unwrap();
+    assert!(
+        json.contains(
+            "{\n      \"code\": \"no_temperature_coefficient\",\n      \"layer\": \"M2\",\n"
+        ),
+        "{json}"
+    );
+    assert!(json.contains("\"layer\": \"M1-M2\""), "{json}");
+    // `out`, on M2 alone, resists as in an extraction without a
+    // temperature; `in` has the 1.3 of M1 in it and more than that alone.
+    let cold = pex::pipeline::extract(&two_nets(), &partial, &dielectric(), &options()).unwrap();
+    assert!(cold.summary.warnings.is_empty());
+    assert!(!cold.json().unwrap().contains("no_temperature_coefficient"));
+    assert_eq!(
+        net(&extracted.summary, "out").resistance_ohm[0]
+            .ohm
+            .to_bits(),
+        net(&cold.summary, "out").resistance_ohm[0].ohm.to_bits()
+    );
+    let (hot_in, cold_in) = (
+        net(&extracted.summary, "in").resistance_ohm[0].ohm,
+        net(&cold.summary, "in").resistance_ohm[0].ohm,
+    );
+    assert!(
+        hot_in > cold_in && hot_in < 1.3 * cold_in,
+        "{hot_in} against {cold_in}"
+    );
+}
+
+#[test]
+fn a_temperature_refuses_a_coefficient_without_a_reference_and_a_bad_factor() {
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let mut no_reference = coefficient_stackup(0.0);
+    no_reference.reference_temperature_c = None;
+    assert_eq!(
+        pex::pipeline::extract(&two_nets(), &no_reference, &dielectric(), &hot).unwrap_err(),
+        Error::Temperature(TemperatureError::NoReferenceTemperature {
+            kind: LayerKind::Conductor,
+            layer: "M1".into()
+        })
+    );
+    // Without any coefficient, no reference is needed: every layer is
+    // warned of, and the temperature is recorded without one.
+    let mut plain = hot.clone();
+    plain.temperature_c = Some(f64::NAN);
+    let nan = pex::pipeline::extract(&two_nets(), &stackup(0.0), &dielectric(), &plain);
+    assert!(matches!(
+        nan,
+        Err(Error::Temperature(TemperatureError::NonFinite(value))) if value.is_nan()
+    ));
+    let all_plain =
+        pex::pipeline::extract(&two_nets(), &stackup(0.0), &dielectric(), &hot).unwrap();
+    assert_eq!(
+        all_plain.summary.temperature,
+        Some(Temperature {
+            celsius: 125.0,
+            reference_celsius: None
+        })
+    );
+    assert_eq!(all_plain.summary.warnings.len(), 3);
+    assert!(all_plain
+        .json()
+        .unwrap()
+        .contains("\"temperature\": {\n    \"celsius\": 125.0\n  },"));
+    assert!(all_plain
+        .spef()
+        .unwrap()
+        .contains("*L_UNIT 1 HENRY\n// resistances at 125 C\n\n"));
+    // A factor that is not positive, naming the via layer.
+    let mut bad = coefficient_stackup(0.0);
+    bad.vias[0].tc1_per_k = Some(-0.01);
+    assert_eq!(
+        pex::pipeline::extract(&two_nets(), &bad, &dielectric(), &hot).unwrap_err(),
+        Error::Temperature(TemperatureError::Factor {
+            kind: LayerKind::Via,
+            layer: "M1-M2".into(),
+            temperature_c: 125.0,
+            factor: 0.0,
+        })
+    );
+}
+
+#[test]
+fn a_stackup_with_coefficients_gives_the_bytes_it_gave_without_a_temperature() {
+    // The layout of `pex/tests/fixtures/golden/` with every layer carrying
+    // a coefficient and a reference temperature: the three files of each
+    // path byte for byte as the `pex` command wrote them without either.
+    let directory = format!("{}/tests/fixtures/golden", env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| {
+        fs::read_to_string(format!("{directory}/{name}")).unwrap_or_else(|error| {
+            panic!("golden {name} is unreadable: {error}; is it tracked by git?")
+        })
+    };
+    let layout = Layout::from_json(&read("wires.json")).unwrap();
+    let mut stackup = Stackup::from_toml(&read("stackup.toml")).unwrap();
+    stackup.reference_temperature_c = Some(25.0);
+    for (k, layer) in stackup.conductors.iter_mut().enumerate() {
+        layer.tc1_per_k = Some(0.003 + 0.001 * k as f64);
+        layer.tc2_per_k2 = Some(1e-6);
+    }
+    stackup.vias[0].tc1_per_k = Some(0.0005);
+    for (path, windowed) in [("dense", false), ("windowed", true)] {
+        let options = Options {
+            surface: SurfaceConvention::ThinSheet,
+            panels: pex::capacitance::MeshControl {
+                max_edge_um: 1.0,
+                edge_grading: 0,
+            },
+            sheets: pex::resistance::MeshControl {
+                max_cell: 1000.0,
+                regions: Vec::new(),
+            },
+            windowed,
+            windows: WindowControl {
+                halo_um: 1.5,
+                section_um: 2.5,
+            },
+            ..Options::default()
+        };
+        let extraction = pex::pipeline::extract(
+            &layout,
+            &stackup,
+            &Dielectric::Homogeneous(Medium {
+                epsilon_r: EPSILON_R,
+                boundary: Boundary::GroundPlane { z_um: 0.0 },
+            }),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(extraction.summary.temperature, None);
+        assert!(extraction.json().unwrap().find("temperature").is_none());
+        assert_eq!(
+            extraction.spef().unwrap(),
+            read(&format!("{path}.spef")),
+            "{path} spef"
+        );
+        assert_eq!(
+            extraction.spice("extracted_rc").unwrap(),
+            read(&format!("{path}.spice")),
+            "{path} spice"
+        );
+        assert_eq!(
+            extraction.json().unwrap(),
+            read(&format!("{path}.json")),
+            "{path} json"
+        );
+    }
+}
+
 #[test]
 fn a_pin_named_like_an_unknown_and_a_bad_threshold_are_refused() {
     let mut netted = two_nets();
@@ -1592,6 +2027,142 @@ etch_bias_um = 0.0
 "#
     .to_string()
         + "[[vias]]\nlower = \"M1\"\nupper = \"M2\"\nresistance_per_cut_ohm = 2.0\ncut_width_um = 1.0\n"
+}
+
+/// `STACKUP_JSON` with a reference temperature of 25 °C and `tc1` on M1,
+/// on M2 and on the via, as [`coefficient_stackup`].
+fn coefficient_stackup_json() -> String {
+    STACKUP_JSON
+        .replacen(
+            "{ \"dielectrics\": [],",
+            "{ \"reference_temperature_c\": 25.0, \"dielectrics\": [],",
+            1,
+        )
+        .replace(
+            "\"sheet_resistance_ohm_per_sq\": 0.1,",
+            "\"sheet_resistance_ohm_per_sq\": 0.1, \"tc1\": 0.003,",
+        )
+        .replace(
+            "\"sheet_resistance_ohm_per_sq\": 0.05,",
+            "\"sheet_resistance_ohm_per_sq\": 0.05, \"tc1\": 0.002,",
+        )
+        .replace(
+            "\"resistance_per_cut_ohm\": 2.0,",
+            "\"resistance_per_cut_ohm\": 2.0, \"tc1\": 0.001,",
+        )
+}
+
+#[test]
+fn the_command_scales_at_a_temperature_and_names_what_it_cannot() {
+    let dir = Directory::new("temperature");
+    assert_eq!(
+        Stackup::from_json(&coefficient_stackup_json()).unwrap(),
+        coefficient_stackup(0.0)
+    );
+    fs::write(dir.path("coefficients.json"), coefficient_stackup_json()).unwrap();
+    fs::write(
+        dir.path("m1-only.json"),
+        STACKUP_JSON
+            .replacen(
+                "{ \"dielectrics\": [],",
+                "{ \"reference_temperature_c\": 25.0, \"dielectrics\": [],",
+                1,
+            )
+            .replace(
+                "\"sheet_resistance_ohm_per_sq\": 0.1,",
+                "\"sheet_resistance_ohm_per_sq\": 0.1, \"tc1\": 0.003,",
+            ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path("no-reference.json"),
+        coefficient_stackup_json().replace("\"reference_temperature_c\": 25.0, ", ""),
+    )
+    .unwrap();
+    let run = |stackup: &str, more: &[&str]| {
+        let mut args = vec![
+            "--layout",
+            "layout.json",
+            "--stackup",
+            stackup,
+            "--spef",
+            "out.spef",
+            "--spice",
+            "out.spice",
+            "--json",
+            "out.json",
+            "--epsilon-r",
+            "3.9",
+            "--ground-plane",
+            "0",
+            "--max-edge",
+            "1",
+            "--max-cell",
+            "1000",
+        ];
+        args.extend(more);
+        dir.pex(&args)
+    };
+    let read = |name: &str| fs::read_to_string(dir.path(name)).ok();
+    let plain = model();
+    // At 125 °C: the files of the library's extraction at that temperature.
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "125"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let extracted =
+        pex::pipeline::extract(&two_nets(), &coefficient_stackup(0.0), &dielectric(), &hot)
+            .unwrap();
+    assert_eq!(read("out.spef").unwrap(), extracted.spef().unwrap());
+    assert_eq!(
+        read("out.spice").unwrap(),
+        extracted.spice("extracted_rc").unwrap()
+    );
+    assert_eq!(read("out.json").unwrap(), extracted.json().unwrap());
+    assert!(read("out.json")
+        .unwrap()
+        .contains("\"temperature\": {\n    \"celsius\": 125.0,"));
+    assert!(read("out.spef")
+        .unwrap()
+        .contains("// resistances at 125 C (reference 25 C)\n"));
+    // Without `--temperature`, a stackup with coefficients gives the files
+    // of one without, byte for byte.
+    let (ok, stderr) = run("coefficients.json", &[]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    assert_eq!(read("out.json").unwrap(), plain.json().unwrap());
+    assert_eq!(read("out.spef").unwrap(), plain.spef().unwrap());
+    assert!(!read("out.spef").unwrap().contains("//"));
+    // A layer without a coefficient is named on the standard error, and
+    // the files are written.
+    let (ok, stderr) = run("m1-only.json", &["--temperature", "125"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("pex: warning: no_temperature_coefficient: conductor layer `M2` carries no temperature coefficient") && stderr.contains("pex: warning: no_temperature_coefficient: via layer `M1-M2` carries no temperature coefficient"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+    assert!(read("out.json")
+        .unwrap()
+        .contains("\"code\": \"no_temperature_coefficient\""));
+    // A coefficient with no reference temperature, and a temperature that
+    // is not a number, are refused and write nothing.
+    let _ = fs::remove_file(dir.path("out.json"));
+    let (ok, stderr) = run("no-reference.json", &["--temperature", "125"]);
+    assert!(!ok && stderr.contains("conductor layer `M1` carries a temperature coefficient and the stackup gives no `reference_temperature_c`"), "{stderr}");
+    assert!(!dir.exists("out.json"));
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "nan"]);
+    assert!(
+        !ok && stderr.contains("the temperature must be finite, got NaN"),
+        "{stderr}"
+    );
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "hot"]);
+    assert!(
+        !ok && stderr.contains("--temperature needs a number") && stderr.contains("USAGE"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("out.json"));
+    assert!(staging_files(&dir).is_empty());
 }
 
 #[test]

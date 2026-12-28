@@ -1183,15 +1183,10 @@ fn a_text_over_fill_names_it_and_it_floats_no_more() {
     let extraction = extract(&read.layout, &stackup, &options());
     assert_eq!(extraction.summary.floating.conductors, 1);
     assert_eq!(extraction.summary.net_count, 0);
-    assert_eq!(
-        extraction
-            .summary
-            .warnings
-            .iter()
-            .map(|warning| (warning.code, warning.net.as_str()))
-            .collect::<Vec<_>>(),
-        [(pex::pipeline::Code::TooFewPins, "A")]
-    );
+    assert!(matches!(
+        extraction.summary.warnings.as_slice(),
+        [pex::pipeline::Warning::TooFewPins { net, .. }] if net == "A"
+    ));
 }
 
 #[test]

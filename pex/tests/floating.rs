@@ -1011,6 +1011,7 @@ fn hand_mesh(floating: bool) -> (PanelMesh, Stackup) {
         ],
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     };
     (mesh, stack)
 }
@@ -1697,13 +1698,17 @@ fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
     let extraction = extract_layout(&layout(false), &options(false));
     assert_eq!(extraction.summary.floating, Default::default());
     assert!(!file(&extraction, "json").contains("floating"));
+    let nets: Vec<(Code, &str)> = extraction
+        .summary
+        .warnings
+        .iter()
+        .map(|warning| match warning {
+            pex::pipeline::Warning::TooFewPins { net, .. } => (warning.code(), net.as_str()),
+            other => panic!("{other}"),
+        })
+        .collect();
     assert_eq!(
-        extraction
-            .summary
-            .warnings
-            .iter()
-            .map(|w| (w.code, w.net.as_str()))
-            .collect::<Vec<_>>(),
+        nets,
         [
             (Code::TooFewPins, "net0"),
             (Code::TooFewPins, "net1"),

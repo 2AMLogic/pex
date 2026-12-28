@@ -613,6 +613,8 @@ fn run_resistance(req: ResistanceRequest) -> Result<ResistanceResponse, String> 
                 upper: c.upper.clone(),
                 resistance_per_cut_ohm: c.resistance_per_cut_ohm,
                 cut_width_um: c.cut_width_um,
+                tc1_per_k: None,
+                tc2_per_k2: None,
             })
             .collect();
         let via_cuts: Vec<ViaCut<'_>> = req
