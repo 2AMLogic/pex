@@ -80,6 +80,7 @@ fn thin(shapes: Vec<Shape>, cell: f64) -> PanelMesh {
         stackup: &stackup,
         dbu_um: 0.001,
         surface: SurfaceConvention::ThinSheet,
+        floating: Default::default(),
         shapes,
     };
     let control = MeshControl {

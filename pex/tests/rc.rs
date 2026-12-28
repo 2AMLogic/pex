@@ -94,6 +94,7 @@ fn solved(
         stackup: stackup(),
         dbu_um: DBU_UM,
         surface,
+        floating: Default::default(),
         shapes,
     };
     let panels = cut_panels(
@@ -963,6 +964,69 @@ fn check_noise_and_delay(full: &Network, reduced_network: &Network) {
 }
 
 #[test]
+fn dense_join_requires_the_mesh_that_supplied_the_panel_charges() {
+    let sheet = net("w", 0.0, 10.0, 2.5);
+    let nets = [Net {
+        conductor: "w",
+        sheet: &sheet,
+    }];
+    let mut geometry = Geometry {
+        stackup: stackup(),
+        dbu_um: DBU_UM,
+        surface: SurfaceConvention::FiniteThickness,
+        shapes: vec![
+            shape("w", rect(0.0, 0.0, 10.0, 1.0)),
+            shape("f", rect(4.0, 1.2, 5.0, 2.2)),
+            shape("f", rect(4.0, 6.0, 5.0, 7.0)),
+        ],
+        floating: ["f".to_owned()].into_iter().collect(),
+    };
+    let cut = |geometry: &Geometry<'_>| {
+        cut_panels(
+            geometry,
+            &PanelMeshControl {
+                max_edge_um: 1.0,
+                edge_grading: 0,
+            },
+        )
+        .unwrap()
+    };
+    let medium = Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    };
+    let solved = |mesh: &PanelMesh| solve(mesh, &medium, &SolveControl::default()).unwrap();
+    let original = cut(&geometry);
+    let saved = solved(&original);
+    assert_eq!(saved.conductors, ["w"]);
+    let mut equivalent = cut(&geometry);
+    // Both the solve and the join derive the centroid from the vertices.
+    equivalent.panels[0].centroid = [f64::NAN; 3];
+    extract(&nets, &equivalent, &saved, DBU_UM).unwrap();
+
+    // Reorder two panels of the same wire, then reorder the shapes so
+    // even the input conductor order changes. Both preserve the port list.
+    let mut swapped = original.clone();
+    swapped.panels.swap(0, 1);
+    let mut reordered = geometry.clone();
+    reordered.shapes.rotate_left(1);
+    // Split the two fill squares into separately neutral conductors,
+    // preserving every panel's vertices and its position in the list.
+    geometry.shapes[2].conductor = "f2".into();
+    geometry.floating.insert("f2".into());
+    for mesh in [swapped, cut(&reordered), cut(&geometry)] {
+        let fresh = solved(&mesh);
+        assert_eq!(fresh.conductors, saved.conductors);
+        assert_eq!(mesh.panels.len(), original.panels.len());
+        extract(&nets, &mesh, &fresh, DBU_UM).unwrap();
+        assert_eq!(
+            extract(&nets, &mesh, &saved, DBU_UM).unwrap_err(),
+            Error::SolveMismatch
+        );
+    }
+}
+
+#[test]
 fn faults_are_refused() {
     let (aggressor, victim, panels, maxwell, _) = pair(10);
     let nets = pair_nets(&aggressor, &victim);
@@ -1044,6 +1108,15 @@ fn faults_are_refused() {
     other.matrix[0][0] = f64::NAN;
     assert_eq!(
         extract(&nets, &panels, &other, DBU_UM).unwrap_err(),
+        Error::SolveMismatch
+    );
+
+    // A mesh that no solve takes: it names a floating conductor beyond
+    // its list.
+    let mut other = panels.clone();
+    other.floating.insert(99);
+    assert_eq!(
+        extract(&nets, &other, &maxwell, DBU_UM).unwrap_err(),
         Error::SolveMismatch
     );
 
@@ -1278,6 +1351,7 @@ mod multilayer {
             stackup: process(),
             dbu_um: DBU_UM,
             surface: SurfaceConvention::ThinSheet,
+            floating: Default::default(),
             shapes: nets
                 .iter()
                 .flat_map(|(id, runs)| runs.iter().map(|r| r.shape(id)))

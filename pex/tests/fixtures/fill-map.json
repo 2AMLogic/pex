@@ -1,0 +1,8 @@
+{ "fill": [ { "gds_layer": 68, "gds_datatype": 21, "layer": "M1" } ],
+  "labels": [ { "gds_layer": 68, "gds_datatype": 5 } ],
+  "pins": [
+    { "name": "A9", "kind": "instance", "path": ["U1"], "direction": "output",
+      "layer": "M1", "min": [9000, 0], "max": [10000, 500] },
+    { "name": "B9", "kind": "instance", "path": ["U1"], "direction": "output",
+      "layer": "M1", "min": [9000, 2000], "max": [10000, 2500] }
+  ] }

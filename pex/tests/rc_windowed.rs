@@ -104,6 +104,7 @@ fn cut(shapes: Vec<Shape>, cell: f64, surface: SurfaceConvention) -> PanelMesh {
         stackup: stackup(),
         dbu_um: DBU_UM,
         surface,
+        floating: Default::default(),
         shapes,
     };
     cut_panels(
@@ -1127,6 +1128,7 @@ mod multilayer {
             stackup: process(),
             dbu_um: DBU_UM,
             surface: SurfaceConvention::ThinSheet,
+            floating: Default::default(),
             shapes: nets
                 .iter()
                 .flat_map(|(id, runs)| runs.iter().map(|r| r.shape(id)))

@@ -33,7 +33,7 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | 1. Analytic benchmark harness | Implemented | `pex::benchmarks`, `pex::verify`, [`pex/benchmarks/analytic-rc.json`](pex/benchmarks/analytic-rc.json), #2 |
 | 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate, and the shared dielectric structure file (JSON, format version 1) is read into a stackup together with a process table of conductors and vias. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4, #142 |
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
-| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix holds every conductor at a potential; floating fill, and 3D, are not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
+| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix takes a mesh past the dense limit; a conductor marked floating, dummy fill, is eliminated with no net charge in every solve; 3D is not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve, dense or windowed above the dense panel limit, into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86, #119 |
 | 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, its capacitance dense below the panel limit and windowed above it, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117, #141 |
 
@@ -97,8 +97,8 @@ from a file.
   `klayout-tools` layout geometry and `capsaicin` / `chronos` simulation and
   timing, and [`CLAUDE.md`](CLAUDE.md) says to consume sibling functionality
   rather than duplicate it.
-- **Floating-fill awareness in windowed extraction, and 3D capacitance**
-  (plan item 4, beyond what #39 scopes).
+- **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
+  fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
   electrostatic solves (conductive substrates, the stackups of a real
   process, and a finer reference mesh than the about 4 % of #91) and Magic /

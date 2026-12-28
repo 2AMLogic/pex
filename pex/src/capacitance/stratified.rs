@@ -93,6 +93,8 @@ pub(super) trait Scalar:
     const ONE: Self;
     /// The absolute value; not finite when any part is not.
     fn modulus(self) -> f64;
+    /// The real part.
+    fn real(self) -> f64;
 }
 
 impl Scalar for f64 {
@@ -100,6 +102,9 @@ impl Scalar for f64 {
     const ONE: Self = 1.0;
     fn modulus(self) -> f64 {
         self.abs()
+    }
+    fn real(self) -> f64 {
+        self
     }
 }
 

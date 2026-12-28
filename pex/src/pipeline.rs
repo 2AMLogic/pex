@@ -15,7 +15,8 @@
 //! [`MeshControl`](capacitance::MeshControl) of [`Options`], and solved in
 //! the [`Dielectric`], a homogeneous [`Medium`] or the [`StratifiedMedium`]
 //! of the stackup's slabs. A conductor of the solve that no net names is
-//! held at zero volts, as [`rc`](crate::rc) says.
+//! held at zero volts, as [`rc`](crate::rc) says, unless it is
+//! [floating metal](#floating-metal), which the solve eliminates.
 //!
 //! Each net with two pins or more has its sheets from [`Nets::conductors`],
 //! etched, and its cuts, and [`resistance::extract_multilayer_mesh`] keeps
@@ -37,8 +38,22 @@
 //! solve, where it is held at zero volts, so its capacitance is counted as
 //! its neighbours' capacitance to ground and its own pin has none: a net
 //! that matters is to have its pins. The pins of a layout are unique, so
-//! the nets in the files and the nets in the warnings are the nets of the
-//! layout without rest.
+//! the nets in the files, the nets in the warnings and the floating
+//! conductors are the nets of the layout without rest.
+//!
+//! # Floating metal
+//!
+//! A net is floating metal when every shape of it is
+//! [`floating`](crate::layout::Shape::floating) and none gave it a name
+//! ([`Net::floating`](crate::layout::Net::floating)), or, under
+//! [`Options::float_unnamed`], when no shape gave it a name and it has no
+//! pin ([`Net::given`](crate::layout::Net::given)): dummy fill, connected
+//! to nothing. Such a conductor carries no net charge in the capacitance
+//! solve and has no row or column, as
+//! [`capacitance`](crate::capacitance#floating-conductors) says; it has no
+//! network, no node in any file and no warning, and is counted in
+//! [`Summary::floating`]. The default is as it was: an unmarked shape
+//! belongs to a net, named or derived, and is held at zero volts.
 //!
 //! # Names
 //!
@@ -126,9 +141,18 @@
 //! estimate, and says nothing of the error against a dense solve, which is
 //! that of the halo. The dropped pairs are every pair of nets neither of
 //! which has a window that held the other, lower name first and in byte
-//! order, as many as there are. The members are in a fixed order and the
-//! couplings by net name, so that the same layout gives the same bytes
-//! whatever the order of its shapes, cuts and pins, on either path.
+//! order, as many as there are; and `cut_floating` the floating conductors
+//! a window held only in part, when there are any. The members are in a
+//! fixed order and the couplings by net name, so that the same layout
+//! gives the same bytes whatever the order of its shapes, cuts and pins,
+//! on either path.
+//!
+//! `floating` is written only when a conductor floats: how many did
+//! ([`Floating::conductors`]), and which a window cut
+//! ([`Floating::cut`]). The JSON of a layout without floating shapes is
+//! as it was before either, byte for byte: `cargo test --test floating`
+//! holds the three files of one to the bytes the `pex` command wrote
+//! before floating conductors were introduced.
 //!
 //! # Errors
 //!
@@ -183,8 +207,8 @@
 //! let layout = Layout {
 //!     dbu_um: 0.001,
 //!     shapes: vec![
-//!         Shape { layer: "M1".into(), net: Some("a".into()), outline: rect(0, 0, 10_000, 2000), holes: vec![] },
-//!         Shape { layer: "M1".into(), net: Some("b".into()), outline: rect(0, 4000, 10_000, 6000), holes: vec![] },
+//!         Shape { layer: "M1".into(), floating: false, net: Some("a".into()), outline: rect(0, 0, 10_000, 2000), holes: vec![] },
+//!         Shape { layer: "M1".into(), floating: false, net: Some("b".into()), outline: rect(0, 4000, 10_000, 6000), holes: vec![] },
 //!     ],
 //!     cuts: vec![],
 //!     pins: vec![
@@ -269,6 +293,10 @@ pub struct Options {
     /// The time-constant threshold of the reduction, in seconds: zero
     /// keeps every node.
     pub threshold_s: f64,
+    /// Let every conductor that no net names and no pin bounds float, as
+    /// well as the marked [floating metal](#floating-metal): false by
+    /// default, when such a conductor is a derived net held at zero volts.
+    pub float_unnamed: bool,
 }
 
 impl Default for Options {
@@ -286,6 +314,7 @@ impl Default for Options {
             },
             windowed: false,
             threshold_s: 0.0,
+            float_unnamed: false,
         }
     }
 }
@@ -361,6 +390,7 @@ impl Extraction {
                 elements_before: summary.reduction.elements_before,
                 elements_after: summary.reduction.elements_after,
             },
+            floating: (summary.floating.conductors > 0).then_some(&summary.floating),
             warnings: summary
                 .warnings
                 .iter()
@@ -396,8 +426,26 @@ pub struct Summary {
     pub nets: Vec<NetSummary>,
     /// What the reduction did.
     pub reduction: reduce::Report,
+    /// The floating metal the capacitance solve eliminated: how many
+    /// conductors, and those a window cut. Of no conductor by default.
+    pub floating: Floating,
     /// One per net of the layout left out of the files, by name.
     pub warnings: Vec<Warning>,
+}
+
+/// The floating metal of a layout, as [`Summary::floating`] counts it and
+/// the JSON summary writes it under `floating`, and only when there is
+/// any: a layout without floating shapes gives the same bytes as before.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Floating {
+    /// The conductors that floated, each with no net charge and no row or
+    /// column, and with no node in any file.
+    pub conductors: usize,
+    /// Those a window of the windowed solve held only in part, by name in
+    /// byte order, each eliminated through the panels the window held of
+    /// it ([`Windowed::cut_floating`](crate::capacitance::Windowed::cut_floating)).
+    /// Empty in a dense solve.
+    pub cut: Vec<String>,
 }
 
 /// Which capacitance solve gave the charges of the network.
@@ -437,6 +485,10 @@ pub struct Windows {
     /// were combined, `None` when no two nets shared a window. It is not
     /// an error estimate: see [Summary](#summary).
     pub asymmetry: Option<Asymmetry>,
+    /// The floating conductors a window held only in part, as
+    /// [`Floating::cut`] lists them; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cut_floating: Vec<String>,
 }
 
 /// The pairs of nets whose coupling the halo dropped: each name held once
@@ -513,6 +565,7 @@ impl Windows {
                 pairs: solve.dropped,
             },
             asymmetry,
+            cut_floating: solve.cut_floating,
         }
     }
 }
@@ -608,6 +661,8 @@ struct Report<'a> {
     port_count: usize,
     nets: &'a [NetSummary],
     reduction: Reduction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    floating: Option<&'a Floating>,
     warnings: Vec<WarningJson<'a>>,
 }
 
@@ -701,9 +756,14 @@ pub fn extract(
 ) -> Result<Extraction, Error> {
     let nets = layout.resolve(stackup).map_err(Error::Layout)?;
     check_pin_names(&nets, stackup)?;
-    let (extracted, warnings) = partition(&nets);
-    let panels =
-        capacitance::mesh(&nets.geometry(options.surface), &options.panels).map_err(Error::Mesh)?;
+    let (extracted, warnings) = partition(&nets, options.float_unnamed);
+    let mut geometry = nets.geometry(options.surface);
+    for net in nets.nets().iter() {
+        if is_floating(net, options.float_unnamed) {
+            geometry.floating.insert(net.name.clone());
+        }
+    }
+    let panels = capacitance::mesh(&geometry, &options.panels).map_err(Error::Mesh)?;
     let sheets = extracted
         .iter()
         .map(|&net| nets.conductors(net, true).map_err(Error::Layout))
@@ -787,11 +847,20 @@ fn check_pin_names(nets: &Nets<'_>, stackup: &Stackup) -> Result<(), Error> {
     Ok(())
 }
 
-/// The nets with two pins or more, and a warning for each of the others.
-fn partition(nets: &Nets<'_>) -> (Vec<usize>, Vec<Warning>) {
+/// Whether a net is floating metal under `float_unnamed`: marked so by
+/// every shape of it, or, with `float_unnamed`, given no name by them and
+/// holding no pin.
+fn is_floating(net: &Net, float_unnamed: bool) -> bool {
+    net.floating || (float_unnamed && !net.given && net.pins().count() == 0)
+}
+
+fn partition(nets: &Nets<'_>, float_unnamed: bool) -> (Vec<usize>, Vec<Warning>) {
     let mut extracted = Vec::new();
     let mut warnings = Vec::new();
     for (index, net) in nets.nets().iter().enumerate() {
+        if is_floating(net, float_unnamed) {
+            continue;
+        }
         let pins = net.pins().count();
         if pins < 2 {
             warnings.push(Warning {
@@ -813,6 +882,8 @@ struct Solved {
     panels: usize,
     /// The solve that charged them.
     solve: Solve,
+    /// The floating conductors, and those a window held only in part.
+    floating: Floating,
 }
 
 /// Joins the resistive `nets` with the charges of their panels: those of
@@ -829,9 +900,13 @@ fn join(
     stackup: &Stackup,
     dbu_um: f64,
 ) -> Result<(rc::Extraction, Solved), Error> {
-    let solved = |solve| Solved {
+    let solved = |solve, cut| Solved {
         panels: panels.panels.len(),
         solve,
+        floating: Floating {
+            conductors: panels.floating.len(),
+            cut,
+        },
     };
     if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
         let (window, control) = (&options.windows, &options.solve);
@@ -844,13 +919,14 @@ fn join(
             ),
         }
         .map_err(windowed_error)?;
+        let cut = found.solve.cut_floating.clone();
         let solve = Solve::Windowed(Windows::of(found.solve));
-        return Ok((found.extraction, solved(solve)));
+        return Ok((found.extraction, solved(solve, cut)));
     }
     let maxwell = solve(panels, dielectric, &options.solve)?;
     let joined =
         rc::extract_multilayer(nets, panels, &maxwell, stackup, dbu_um).map_err(Error::Join)?;
-    Ok((joined, solved(Solve::Dense)))
+    Ok((joined, solved(Solve::Dense, Vec::new())))
 }
 
 /// The error of a windowed join: a window above the dense limit is
@@ -1018,7 +1094,11 @@ fn summary(
         })
         .collect();
     let port_count = summaries.iter().map(|net| net.pins.len()).sum();
-    let Solved { panels, solve } = solved;
+    let Solved {
+        panels,
+        solve,
+        floating,
+    } = solved;
     Summary {
         dbu_um: nets.dbu_um(),
         panels,
@@ -1027,6 +1107,7 @@ fn summary(
         port_count,
         nets: summaries,
         reduction: reduction.report.clone(),
+        floating,
         warnings,
     }
 }

@@ -201,6 +201,7 @@ fn geometry<'a>(stackup: &'a Stackup, case: &str) -> Geometry<'a> {
         stackup,
         dbu_um: DBU_UM,
         surface: SurfaceConvention::FiniteThickness,
+        floating: Default::default(),
         shapes,
     }
 }

@@ -62,17 +62,65 @@
 //!
 //! # Floating metal
 //!
-//! The input cannot declare a conductor floating. **Every conductor in a
-//! window is held at a potential**, floating fill included: fill given its
-//! own conductor ID is a conductor with its own row and column, held at zero
-//! while others are excited, exactly as in the dense solve. It is not
-//! eliminated to the coupling it would pass on if left to float.
+//! The conductors of [`PanelMesh::floating`] are eliminated in every
+//! window as the dense solve eliminates them
+//! ([capacitance](super#floating-conductors)), by the
+//! constraint of zero net charge on the panels of each that the window
+//! holds, in place of a potential. A floating conductor has no section
+//! and is never excited: each window takes its solves for the sections
+//! it is built for and one for each floating conductor it holds, whose
+//! column is kept with the factor of the window; the charge of every
+//! panel, floating or not, is that of the section alone at one volt with
+//! the floating metal in the window left to float. [`Windowed::conductors`]
+//! names the conductors that do not float, alone, and the result has no
+//! row or column for the rest.
+//!
+//! *A piece the halo cuts.* A floating conductor that reaches past the
+//! edge of a window is eliminated through the panels the window holds of
+//! it, as a smaller piece of its own that carries no net charge there.
+//! The part beyond the halo is absent from the window as any metal
+//! outside it is: it neither couples nor screens, and the part inside
+//! takes the potential of the isolated piece, not that of the whole
+//! conductor, which the outside part would share. Every floating
+//! conductor that at least one window held only in part is named in
+//! [`Windowed::cut_floating`]; a window that holds the whole mesh, as
+//! [`Windowed::complete`] says, cuts none. The error is that of the halo
+//! and falls as the halo grows, with the rest.
+//!
+//! `cargo test --test floating -- --nocapture` prints it for a fill
+//! pattern: two thin wires of 40 by 0.5 µm at `y = 0` and `2`, twenty
+//! floating squares of 1 µm between them at a pitch of 2 µm, in cells of
+//! 0.5 µm (240 panels), `ε_r` 3.9, the ground plane at `z = 0`, the error
+//! as above against the dense solve with the fill floating.
+//!
+//! | `halo_um` | Wires whole: error, squares cut | In sections of 2.5 µm: error, squares cut |
+//! |-----------|----------------------------------|------------------------------------------|
+//! | 0.5 | 8.22e-2, 20 | 8.22e-2, 20 |
+//! | 1.0 | 8.22e-2, 0 | 8.22e-2, 6 |
+//! | 1.5 | 1.4e-17, 0 | 2.04e-2, 8 |
+//! | 2.0 | 1.4e-17, 0 | 1.02e-2, 8 |
+//! | 2.5 | 1.4e-17, 0 | 5.74e-3, 4 |
+//! | 3.5 | 1.4e-17, 0 | 3.69e-3, 6 |
+//! | 5.0 | 1.4e-17, 0 | 2.09e-3, 4 |
+//!
+//! The wires whole, a halo of 1.5 µm takes the other wire and every
+//! square into every window, and the error is roundoff. In sections the
+//! edge of a window falls inside the squares along the wire at every
+//! halo: they are cut, each eliminated through the panels the window
+//! holds of it, and the further the edge lies from the section the less
+//! they matter, so the error falls with the halo as the error of the
+//! wires' own far sections does.
+//!
+//! The default is the same as ever where nothing floats: a conductor of
+//! the input that no net holds and is not named floating is held at zero
+//! volts while others are excited, exactly as in the dense solve.
 //!
 //! # Result and order
 //!
 //! Conductor IDs must be unique so that each row and dropped pair is
-//! unambiguous. [`Windowed::conductors`] is sorted by ID, and panels are
-//! ordered by conductor and vertices before anything is summed. The same
+//! unambiguous. [`Windowed::conductors`] is sorted by ID, the conductors
+//! that float left out, and panels are ordered by conductor and vertices
+//! before anything is summed. The same
 //! shapes drawn in any order give the same result bit for bit. A [`Windowed`] holds no panel
 //! charges. [`pex::rc`](crate::rc) takes the charge of every panel of every
 //! window as it is solved, in that order, and files it at once under the
@@ -135,9 +183,9 @@ use std::f64::consts::PI;
 use std::fmt;
 
 use super::{
-    assembled, refined, stratified, substitute, validated, Boundary, Facet, Medium, PanelMesh,
-    Rules, SolveControl, SolveError, StratifiedMedium, BRANCH_FLOOR, EPSILON_0, MAX_SOLVE_PANELS,
-    MICROMETRE,
+    assembled, refined, stratified, substitute, validated, Boundary, Eliminated, Facet, Medium,
+    PanelMesh, Rules, SolveControl, SolveError, StratifiedMedium, BRANCH_FLOOR, EPSILON_0,
+    MAX_SOLVE_PANELS, MICROMETRE,
 };
 
 /// How a mesh is divided into windows.
@@ -190,6 +238,13 @@ pub struct Windowed {
     /// The largest disagreement before the two estimates of a coupling were
     /// combined; `None` when no pair of conductors shared a window.
     pub asymmetry: Option<Asymmetry>,
+    /// The floating conductors that at least one window held only in part,
+    /// by ID in byte order: each was eliminated through the panels the
+    /// window held, as a smaller piece of its own, and the part the halo
+    /// did not reach was absent from that window, as
+    /// [Floating metal](#floating-metal) says. Empty in a
+    /// [`complete`](Self::complete) solve.
+    pub cut_floating: Vec<String>,
 }
 
 impl Windowed {
@@ -212,9 +267,9 @@ pub enum WindowError {
     InvalidSection(f64),
     /// Two conductors of the input mesh have the same ID.
     DuplicateConductorId { conductor: String },
-    /// A check of the mesh or a solve failed. Panel indices are those of the
-    /// input mesh; `conductor` names the conductor whose window failed, and
-    /// is `None` for a fault of the whole mesh.
+    /// A check of the mesh or a solve failed. Panel and excitation indices
+    /// refer to the input mesh. `conductor` names the held conductor whose
+    /// section owns the window, or is `None` for a fault of the whole mesh.
     Solve {
         conductor: Option<String>,
         error: SolveError,
@@ -335,6 +390,9 @@ pub(crate) struct OrderedMesh<'a> {
     names: Vec<usize>,
     /// Matrix row of each input conductor.
     pub(crate) rank: Vec<usize>,
+    /// The row of each conductor in ID order among those that do not
+    /// float, `None` for one that floats: it has no row and no column.
+    pub(crate) held: Vec<Option<usize>>,
     /// Input panel indices in conductor and vertex order.
     pub(crate) panel_order: Vec<usize>,
 }
@@ -354,6 +412,19 @@ impl<'a> OrderedMesh<'a> {
         for (place, &conductor) in names.iter().enumerate() {
             rank[conductor] = place;
         }
+        let mut next = 0;
+        let held: Vec<Option<usize>> = names
+            .iter()
+            .map(|&conductor| {
+                if panels.floating.contains(&conductor) {
+                    None
+                } else {
+                    let row = next;
+                    next += 1;
+                    Some(row)
+                }
+            })
+            .collect();
         // Check the indices before using them to order the panels.
         for (index, panel) in panels.panels.iter().enumerate() {
             if panel.conductor >= rank.len() {
@@ -383,6 +454,7 @@ impl<'a> OrderedMesh<'a> {
             panels,
             names,
             rank,
+            held,
             panel_order,
         })
     }
@@ -500,19 +572,26 @@ struct Oversized {
     panels: usize,
 }
 
-/// A factored window: its panels, their facets, and the potential matrix
-/// with the diagonal of its factor.
-type Factored<'a> = (&'a [usize], Vec<Facet>, Vec<f64>, Vec<f64>);
+/// A factored window: its panels, their facets, the potential
+/// matrix with the diagonal of its factor, and its floating conductors,
+/// eliminated against that factor.
+struct Factored<'a> {
+    of: &'a [usize],
+    held: Vec<Facet>,
+    matrix: Vec<f64>,
+    diagonal: Vec<f64>,
+    eliminated: Option<Eliminated<f64>>,
+}
 
 /// `error` of a window, its panel indices turned into those of the input.
-fn of_input(error: SolveError, input: &[usize]) -> SolveError {
+fn of_input(error: SolveError, input_panel: impl Fn(usize) -> usize) -> SolveError {
     match error {
         SolveError::IntegralNotConverged { first, second } => SolveError::IntegralNotConverged {
-            first: input[first],
-            second: input[second],
+            first: input_panel(first),
+            second: input_panel(second),
         },
         SolveError::Singular { panel } => SolveError::Singular {
-            panel: input[panel],
+            panel: input_panel(panel),
         },
         other => other,
     }
@@ -535,8 +614,9 @@ fn windowed(
     }
     let OrderedMesh {
         panels,
-        names,
+        names: input_conductors,
         rank,
+        held: rows_of,
         panel_order: input,
     } = mesh;
     let (facets, images) =
@@ -547,10 +627,6 @@ fn windowed(
             }
         })?;
 
-    let conductors: Vec<String> = names
-        .iter()
-        .map(|&i| panels.conductors[i].clone())
-        .collect();
     let owner: Vec<usize> = input
         .iter()
         .map(|&i| rank[panels.panels[i].conductor])
@@ -561,35 +637,41 @@ fn windowed(
     } else {
         input.iter().map(|&i| images[i].clone()).collect()
     };
+    // The floating conductors, in ID order, with their panels.
+    let floating: Vec<(usize, Vec<usize>)> = (0..input_conductors.len())
+        .filter(|&r| rows_of[r].is_none())
+        .map(|r| (r, (0..ordered.len()).filter(|&p| owner[p] == r).collect()))
+        .collect();
 
-    let sections = sections(&ordered, &owner, window, MAX_SOLVE_PANELS).map_err(|over| {
-        WindowError::Solve {
-            conductor: Some(conductors[over.conductor].clone()),
-            error: SolveError::TooManyPanels {
-                panels: over.panels,
-                limit: MAX_SOLVE_PANELS,
-            },
-        }
-    })?;
+    let sections =
+        sections(&ordered, &owner, rows_of, window, MAX_SOLVE_PANELS).map_err(|over| {
+            WindowError::Solve {
+                conductor: Some(panels.conductors[input_conductors[over.conductor]].clone()),
+                error: SolveError::TooManyPanels {
+                    panels: over.panels,
+                    limit: MAX_SOLVE_PANELS,
+                },
+            }
+        })?;
 
-    let count = conductors.len();
+    let count = input_conductors.len() - floating.len();
     let rules = Rules::new();
     let mut kernel = layered.map(|medium| stratified::Kernel::lossless(medium, &ordered));
     let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
     let mut rows = vec![vec![0.0; count]; count];
     let mut shared = BTreeSet::new();
+    // The floating conductors a window held only in part.
+    let mut cut = BTreeSet::new();
     // Neighbouring sections often share a window, whose factor is kept.
     let mut last: Option<Factored<'_>> = None;
     for section in &sections {
-        let failed = |error| {
-            let input: Vec<usize> = section.window.iter().map(|&p| input[p]).collect();
-            WindowError::Solve {
-                conductor: Some(conductors[section.conductor].clone()),
-                error: of_input(error, &input),
-            }
+        let section_owner = input_conductors[section.conductor];
+        let failed = |error| WindowError::Solve {
+            conductor: Some(panels.conductors[section_owner].clone()),
+            error: of_input(error, |local| input[section.window[local]]),
         };
-        let (held, matrix, diagonal) = match last.take() {
-            Some((of, held, matrix, diagonal)) if of == section.window => (held, matrix, diagonal),
+        let factored = match last.take() {
+            Some(factored) if factored.of == section.window => factored,
             _ => {
                 let held: Vec<Facet> = section.window.iter().map(|&p| ordered[p].clone()).collect();
                 let below: Vec<Facet> = if mirrored.is_empty() {
@@ -604,33 +686,96 @@ fn windowed(
                 let (matrix, diagonal) =
                     assembled(&held, &below, ground, &mut kernel, &rules, control)
                         .map_err(failed)?;
-                (held, matrix, diagonal)
+                let areas: Vec<f64> = held.iter().map(|facet| facet.area).collect();
+                // The floating conductors of the window through the panels
+                // it holds of each; a conductor it holds in part is cut.
+                let mut groups = Vec::new();
+                let mut conductors = Vec::new();
+                for (rank, fill_panels) in &floating {
+                    let conductor = input_conductors[*rank];
+                    // The panels of the window, as positions in it.
+                    let inside: Vec<usize> = fill_panels
+                        .iter()
+                        .copied()
+                        .filter_map(|p| section.window.binary_search(&p).ok())
+                        .collect();
+                    if !inside.is_empty() && inside.len() < fill_panels.len() {
+                        cut.insert(panels.conductors[conductor].clone());
+                    }
+                    if !inside.is_empty() {
+                        groups.push(inside);
+                        conductors.push(conductor);
+                    }
+                }
+                let eliminated = if groups.is_empty() {
+                    None
+                } else {
+                    let mut solve = |rhs: Vec<f64>, excited: usize| {
+                        refined(&matrix, &held, &rhs, control, excited, None, |rhs| {
+                            substitute(&matrix, &diagonal, held.len(), rhs)
+                        })
+                    };
+                    Some(
+                        Eliminated::new(groups, conductors, &areas, scale, &mut solve)
+                            .map_err(failed)?,
+                    )
+                };
+                Factored {
+                    of: &section.window,
+                    held,
+                    matrix,
+                    diagonal,
+                    eliminated,
+                }
             }
         };
+        let row = rows_of[section.conductor].expect("a section is of a held conductor");
+        let (held, matrix, diagonal, eliminated) = (
+            &factored.held,
+            &factored.matrix,
+            &factored.diagonal,
+            &factored.eliminated,
+        );
         let mut rhs = vec![0.0; held.len()];
         for panel in &section.panels {
             if let Ok(local) = section.window.binary_search(panel) {
                 rhs[local] = held[local].area;
             }
         }
-        let density = refined(&matrix, &held, &rhs, control, section.conductor, |rhs| {
-            substitute(&matrix, &diagonal, held.len(), rhs)
-        })
+        let density = refined(
+            matrix,
+            held,
+            &rhs,
+            control,
+            section_owner,
+            eliminated.as_ref(),
+            |rhs| substitute(matrix, diagonal, held.len(), rhs),
+        )
         .map_err(failed)?;
-        for ((&panel, x), facet) in section.window.iter().zip(&density).zip(&held) {
+        for ((&panel, x), facet) in section.window.iter().zip(&density).zip(held.iter()) {
             let other = owner[panel];
             let charge = scale * x * facet.area;
-            rows[section.conductor][other] += charge;
-            if other != section.conductor {
-                shared.insert([section.conductor.min(other), section.conductor.max(other)]);
+            // A floating conductor takes the charge it takes, which no
+            // row holds; its panels still give it to the join.
+            if let Some(column) = rows_of[other] {
+                rows[row][column] += charge;
+                if column != row {
+                    shared.insert([row.min(column), row.max(column)]);
+                }
             }
-            retain(names[section.conductor], input[panel], charge);
+            retain(section_owner, input[panel], charge);
         }
-        last = Some((&section.window, held, matrix, diagonal));
+        last = Some(factored);
     }
 
     let (matrix, asymmetry) = combined(&rows, &shared);
     check(&matrix)?;
+    let conductors: Vec<String> = input_conductors
+        .iter()
+        .zip(rows_of.iter())
+        .filter(|(_, row)| row.is_some())
+        .map(|(&i, _)| panels.conductors[i].clone())
+        .collect();
     Ok(Windowed {
         dropped: (0..count)
             .flat_map(|i| (i + 1..count).map(move |j| [i, j]))
@@ -643,16 +788,18 @@ fn windowed(
         conductors,
         matrix,
         asymmetry,
+        cut_floating: cut.into_iter().collect(),
     })
 }
 
-/// The sections of every conductor, in order of conductor and tile, each
-/// with its window. The first window of more than `limit` panels ends the
-/// collection: a wide halo puts the whole mesh in every window, so the
-/// windows are not all held before they are sized.
+/// The sections of every conductor that does not float, in order of
+/// conductor and tile, each with its window. The first window of more than
+/// `limit` panels ends the collection: a wide halo puts the whole mesh in
+/// every window, so the windows are not all held before they are sized.
 fn sections(
     facets: &[Facet],
     owner: &[usize],
+    held: &[Option<usize>],
     window: &WindowControl,
     limit: usize,
 ) -> Result<Vec<Section>, Oversized> {
@@ -663,11 +810,14 @@ fn sections(
     let side = window.section_um * MICROMETRE;
     let mut tiles: BTreeMap<(usize, i64, i64), Vec<usize>> = BTreeMap::new();
     for (panel, facet) in facets.iter().enumerate() {
-        let tile = |axis: usize| ((facet.centroid[axis] - origin[axis]) / side).floor() as i64;
-        tiles
-            .entry((owner[panel], tile(0), tile(1)))
-            .or_default()
-            .push(panel);
+        // A floating conductor is never excited, so it has no section.
+        if held[owner[panel]].is_some() {
+            let tile = |axis: usize| ((facet.centroid[axis] - origin[axis]) / side).floor() as i64;
+            tiles
+                .entry((owner[panel], tile(0), tile(1)))
+                .or_default()
+                .push(panel);
+        }
     }
     // A gap equal to the halo is inside it, whatever rounding says.
     let halo = window.halo_um * MICROMETRE * (1.0 + 1e-9);
@@ -798,7 +948,8 @@ mod tests {
             halo_um: 0.75,
             section_um: 0.75,
         };
-        let sizes: Vec<usize> = sections(&facets, &owner, &window, 3)
+        let held: Vec<Option<usize>> = (0..4).map(Some).collect();
+        let sizes: Vec<usize> = sections(&facets, &owner, &held, &window, 3)
             .expect("all fit")
             .iter()
             .map(|s| s.window.len())
@@ -806,7 +957,7 @@ mod tests {
         assert_eq!(sizes, [1, 2, 3, 2]);
         // The first too large, not the largest.
         assert_eq!(
-            sections(&facets, &owner, &window, 1).err(),
+            sections(&facets, &owner, &held, &window, 1).err(),
             Some(Oversized {
                 conductor: 1,
                 panels: 2
