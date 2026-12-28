@@ -26,8 +26,8 @@ mod network;
 use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, solve_windowed, solve_windowed_stratified,
     Backside, Boundary, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
-    SolveControl, SolveError, StratifiedMedium, SurfaceConvention, WindowControl, WindowError,
-    EPSILON_0,
+    SolveControl, SolveError, StratifiedMedium, Surface, SurfaceConvention, WindowControl,
+    WindowError, EPSILON_0,
 };
 use pex::layout::{Direction, Layout, Pin, PinKind};
 use pex::pipeline::{Code, Dielectric, Options, Solve};
@@ -172,6 +172,80 @@ fn cut(geometry: &Geometry<'_>, control: &MeshControl) -> PanelMesh {
 fn solved(panels: &PanelMesh, medium: &Medium) -> Maxwell {
     solve(panels, medium, &control())
         .unwrap_or_else(|error| panic!("expected a solve, got {error}"))
+}
+
+/// Two facing square sheets of `side_um`, `gap_nm` apart, the upper one
+/// floating: one panel each.
+fn facing_panels(side_um: f64, gap_nm: f64) -> PanelMesh {
+    let (s, gap) = (side_um * 1e-6, gap_nm * 1e-9);
+    let panel = |conductor, z| Panel {
+        conductor,
+        surface: Surface::Midplane,
+        vertices: vec![[0.0, 0.0, z], [s, 0.0, z], [s, s, z], [0.0, s, z]],
+        area: s * s,
+        normal: [0.0, 0.0, 1.0],
+        centroid: [s / 2.0, s / 2.0, z],
+    };
+    PanelMesh {
+        conductors: vec!["held".to_owned(), "fill".to_owned()],
+        panels: vec![panel(0, 0.0), panel(1, gap)],
+        floating: BTreeSet::from([1]),
+    }
+}
+
+/// Eliminating a floating sheet close over a held one subtracts two
+/// nearly equal charges. A solve that succeeds holds the panel within the
+/// tolerance of its volt all the same, and one that cannot says so.
+#[test]
+fn the_elimination_meets_the_potential_tolerance_or_says_it_does_not() {
+    let medium = open();
+    let whole = WindowControl {
+        halo_um: f64::INFINITY,
+        section_um: f64::INFINITY,
+    };
+    for (side_um, gap_nm, tolerance) in [
+        (400.0, 500.0, 1e-14),
+        (36_000.0, 1.0, SolveControl::default().potential_tolerance),
+    ] {
+        let panels = facing_panels(side_um, gap_nm);
+        let control = SolveControl {
+            potential_tolerance: tolerance,
+            ..SolveControl::default()
+        };
+        // The floating sheet takes no charge on its one panel, so the
+        // held one makes its whole potential itself: its volts are its
+        // charge over that of the sheet alone at one volt.
+        let alone = PanelMesh {
+            conductors: vec!["held".to_owned()],
+            panels: panels.panels[..1].to_vec(),
+            floating: BTreeSet::new(),
+        };
+        let unit = solve(&alone, &medium, &control).unwrap().matrix[0][0];
+        let meets = |charge: f64| {
+            let error = (charge / unit - 1.0).abs();
+            assert!(
+                error <= tolerance,
+                "side {side_um} µm, gap {gap_nm} nm: {error:e} V off"
+            );
+        };
+        match solve(&panels, &medium, &control) {
+            Ok(maxwell) => meets(maxwell.matrix[0][0]),
+            Err(error) => assert!(matches!(error, SolveError::NotConverged { .. }), "{error}"),
+        }
+        match solve_windowed(&panels, &medium, &whole, &control) {
+            Ok(windowed) => meets(windowed.matrix[0][0]),
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    WindowError::Solve {
+                        error: SolveError::NotConverged { .. },
+                        ..
+                    }
+                ),
+                "{error}"
+            ),
+        }
+    }
 }
 
 /// The same mesh with no conductor floating: every conductor held.

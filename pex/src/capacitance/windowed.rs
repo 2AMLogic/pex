@@ -572,13 +572,12 @@ struct Oversized {
     panels: usize,
 }
 
-/// A factored window: its panels, their facets and areas, the potential
+/// A factored window: its panels, their facets, the potential
 /// matrix with the diagonal of its factor, and its floating conductors,
 /// eliminated against that factor.
 struct Factored<'a> {
     of: &'a [usize],
     held: Vec<Facet>,
-    areas: Vec<f64>,
     matrix: Vec<f64>,
     diagonal: Vec<f64>,
     eliminated: Option<Eliminated<f64>>,
@@ -712,7 +711,7 @@ fn windowed(
                     None
                 } else {
                     let mut solve = |rhs: Vec<f64>, excited: usize| {
-                        refined(&matrix, &held, &rhs, control, excited, |rhs| {
+                        refined(&matrix, &held, &rhs, control, excited, None, |rhs| {
                             substitute(&matrix, &diagonal, held.len(), rhs)
                         })
                     };
@@ -724,7 +723,6 @@ fn windowed(
                 Factored {
                     of: &section.window,
                     held,
-                    areas,
                     matrix,
                     diagonal,
                     eliminated,
@@ -732,9 +730,8 @@ fn windowed(
             }
         };
         let row = rows_of[section.conductor].expect("a section is of a held conductor");
-        let (held, areas, matrix, diagonal, eliminated) = (
+        let (held, matrix, diagonal, eliminated) = (
             &factored.held,
-            &factored.areas,
             &factored.matrix,
             &factored.diagonal,
             &factored.eliminated,
@@ -745,14 +742,16 @@ fn windowed(
                 rhs[local] = held[local].area;
             }
         }
-        let solved = refined(matrix, held, &rhs, control, section_owner, |rhs| {
-            substitute(matrix, diagonal, held.len(), rhs)
-        })
+        let density = refined(
+            matrix,
+            held,
+            &rhs,
+            control,
+            section_owner,
+            eliminated.as_ref(),
+            |rhs| substitute(matrix, diagonal, held.len(), rhs),
+        )
         .map_err(failed)?;
-        let density = match eliminated {
-            Some(eliminated) => eliminated.reduce(&solved, areas, scale),
-            None => solved,
-        };
         for ((&panel, x), facet) in section.window.iter().zip(&density).zip(held.iter()) {
             let other = owner[panel];
             let charge = scale * x * facet.area;

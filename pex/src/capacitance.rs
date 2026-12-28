@@ -267,6 +267,14 @@
 //! conductors are (8), and `pex::rc` joins them to a network whose net
 //! capacitances are (8) too.
 //!
+//! The subtraction of the columns can cancel most of `x₀`, so the
+//! potentials are checked after it: every panel must be within
+//! [`SolveControl::potential_tolerance`] of the potential of its held
+//! conductor, or of the `−φ_f` its floating conductor takes. Refinement
+//! corrects the densities and `φ` together and leaves the floating
+//! conductors without charge; an excitation that stays outside the
+//! tolerance is a [`SolveError::NotConverged`].
+//!
 //! (8) is a Maxwell matrix, that of the held conductors with metal in
 //! their field that they cannot charge, so the sign rule and the
 //! [`SolveError::Underresolved`] check of the dense solve stand. As a
@@ -2827,7 +2835,7 @@ fn floating_groups(panels: &PanelMesh) -> (Vec<Vec<usize>>, Vec<usize>) {
 
 /// The floating conductors of a solve over one factorisation of the
 /// potential matrix, [eliminated](self#floating-conductors) from each
-/// excitation by [`Self::reduce`].
+/// excitation by [`Self::constrain`].
 struct Eliminated<T> {
     /// The panels of each floating conductor, as positions in the solve.
     groups: Vec<Vec<usize>>,
@@ -2836,6 +2844,8 @@ struct Eliminated<T> {
     /// The upper triangle of `M` with the `L` of its `L D Lᵀ` factor
     /// below it, and `D`.
     factor: (Vec<T>, Vec<T>),
+    /// The charge of a unit density on a unit area.
+    scale: f64,
 }
 
 impl<T: stratified::Scalar> Eliminated<T> {
@@ -2878,32 +2888,36 @@ impl<T: stratified::Scalar> Eliminated<T> {
             groups,
             columns,
             factor: (matrix, factor),
+            scale,
         })
     }
 
-    /// The densities of the excitation whose right-hand side solved to
-    /// `x₀`, with the floating conductors left to float.
-    fn reduce(&self, x0: &[T], areas: &[f64], scale: f64) -> Vec<T> {
+    /// Takes the net charge off each floating conductor of the densities
+    /// `x`, by the potentials `φ = M⁻¹ q` times their columns, and adds
+    /// those potentials to `rhs` on the panels of each, so that `rhs`
+    /// stays the right-hand side `x` answers to.
+    fn constrain(&self, x: &mut [T], rhs: &mut [T], facets: &[Facet]) {
         let count = self.groups.len();
-        let rhs: Vec<T> = self
+        let charges: Vec<T> = self
             .groups
             .iter()
             .map(|panels| {
                 panels
                     .iter()
-                    .map(|&p| x0[p] * areas[p])
+                    .map(|&p| x[p] * facets[p].area)
                     .fold(T::ZERO, |sum, value| sum + value)
-                    * scale
+                    * self.scale
             })
             .collect();
-        let phi = substitute_ldl(&self.factor.0, &self.factor.1, count, &rhs);
-        let mut x = x0.to_vec();
-        for (phi, column) in phi.iter().zip(&self.columns) {
+        let phi = substitute_ldl(&self.factor.0, &self.factor.1, count, &charges);
+        for ((&phi, column), panels) in phi.iter().zip(&self.columns).zip(&self.groups) {
             for (x, &value) in x.iter_mut().zip(column) {
-                *x = *x - *phi * value;
+                *x = *x - phi * value;
+            }
+            for &p in panels {
+                rhs[p] = rhs[p] - phi * facets[p].area;
             }
         }
-        x
     }
 }
 
@@ -2933,19 +2947,30 @@ fn residual<T: stratified::Scalar>(matrix: &[T], n: usize, x: &[T], rhs: &[T]) -
 /// [`SolveControl::max_refinements`] times; then the excitation of
 /// conductor `excited` is a [`SolveError::NotConverged`] that carries the
 /// error left.
+///
+/// With `eliminated` conductors the result is that of the constrained
+/// system: every iterate leaves them no net charge, and the residual is
+/// taken against `rhs` with the potential each has taken. Checking the
+/// excitation before the elimination would not do, as the subtraction
+/// that eliminates can lose the digits the check asks for.
 fn refined<T: stratified::Scalar>(
     matrix: &[T],
     facets: &[Facet],
     rhs: &[T],
     control: &SolveControl,
     excited: usize,
+    eliminated: Option<&Eliminated<T>>,
     substitute: impl Fn(&[T]) -> Vec<T>,
 ) -> Result<Vec<T>, SolveError> {
     let n = rhs.len();
     let mut x = substitute(rhs);
+    let mut target = rhs.to_vec();
     let mut refinements = 0;
     loop {
-        let left = residual(matrix, n, &x, rhs);
+        if let Some(eliminated) = eliminated {
+            eliminated.constrain(&mut x, &mut target, facets);
+        }
+        let left = residual(matrix, n, &x, &target);
         let mut worst = 0.0_f64;
         for (error, facet) in left.iter().zip(facets) {
             let error = error.modulus() / facet.area;
@@ -3154,7 +3179,7 @@ fn solve_with(
     let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
     let areas: Vec<f64> = facets.iter().map(|facet| facet.area).collect();
     let mut solve = |rhs: Vec<f64>, excited: usize| -> Result<Vec<f64>, SolveError> {
-        refined(&matrix, &facets, &rhs, control, excited, |rhs| {
+        refined(&matrix, &facets, &rhs, control, excited, None, |rhs| {
             substitute(&matrix, &diagonal, count, rhs)
         })
     };
@@ -3187,11 +3212,15 @@ fn solve_with(
                 }
             })
             .collect();
-        let solved = solve(rhs, excited)?;
-        let density = match &eliminated {
-            Some(eliminated) => eliminated.reduce(&solved, &areas, scale),
-            None => solved,
-        };
+        let density = refined(
+            &matrix,
+            &facets,
+            &rhs,
+            control,
+            excited,
+            eliminated.as_ref(),
+            |rhs| substitute(&matrix, &diagonal, count, rhs),
+        )?;
         let column: Vec<f64> = density
             .iter()
             .zip(&facets)
@@ -3897,7 +3926,7 @@ etch_bias_um = 0.0
             calls.set(calls.get() + 1);
             vec![T::ZERO; 2]
         };
-        let error = refined(&matrix, &mixed, &rhs, &twice, 7, stuck).unwrap_err();
+        let error = refined(&matrix, &mixed, &rhs, &twice, 7, None, stuck).unwrap_err();
         assert_eq!(
             (calls.get(), error),
             (
@@ -3908,7 +3937,7 @@ etch_bias_um = 0.0
                 }
             )
         );
-        let error = refined(&matrix, &small, &rhs, &twice, 0, stuck).unwrap_err();
+        let error = refined(&matrix, &small, &rhs, &twice, 0, None, stuck).unwrap_err();
         assert_eq!(
             (calls.get(), error),
             (
@@ -3924,14 +3953,14 @@ etch_bias_um = 0.0
             potential_tolerance: 2e-9,
             ..twice
         };
-        let x = refined(&matrix, &mixed, &rhs, &lenient, 0, stuck).unwrap();
+        let x = refined(&matrix, &mixed, &rhs, &lenient, 0, None, stuck).unwrap();
         assert_eq!((calls.get(), x), (7, vec![T::ZERO; 2]));
 
         // A residual that is not a number is the largest error wherever it
         // falls: taken by `f64::max` alone, the finite error on the other
         // panel would be reported instead.
         let rhs = [value(2.0), value(f64::NAN)];
-        let error = refined(&matrix, &small, &rhs, &control, 0, stuck).unwrap_err();
+        let error = refined(&matrix, &small, &rhs, &control, 0, None, stuck).unwrap_err();
         assert!(matches!(
             error,
             SolveError::NotConverged { conductor: 0, residual } if residual.is_nan()
@@ -3950,7 +3979,7 @@ etch_bias_um = 0.0
                 right.to_vec()
             }
         };
-        let x = refined(&matrix, &small, &rhs, &control, 0, step).unwrap();
+        let x = refined(&matrix, &small, &rhs, &control, 0, None, step).unwrap();
         assert_eq!((calls.get(), x), (2, vec![value(1.0), value(2.0)]));
     }
 

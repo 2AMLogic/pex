@@ -472,7 +472,7 @@ pub fn solve_admittance(
     let scale = 4.0 * PI * EPSILON_0;
     let areas: Vec<f64> = facets.iter().map(|facet| facet.area).collect();
     let mut solve = |rhs: Vec<Complex>, excited: usize| -> Result<Vec<Complex>, SolveError> {
-        refined(&matrix, &facets, &rhs, control, excited, |rhs| {
+        refined(&matrix, &facets, &rhs, control, excited, None, |rhs| {
             substitute_ldl(&matrix, &diagonal, count, rhs)
         })
     };
@@ -503,11 +503,15 @@ pub fn solve_admittance(
                 im: 0.0,
             })
             .collect();
-        let solved = solve(rhs, excited)?;
-        let density = match &eliminated {
-            Some(eliminated) => eliminated.reduce(&solved, &areas, scale),
-            None => solved,
-        };
+        let density = refined(
+            &matrix,
+            &facets,
+            &rhs,
+            control,
+            excited,
+            eliminated.as_ref(),
+            |rhs| substitute_ldl(&matrix, &diagonal, count, rhs),
+        )?;
         let mut sums = vec![Complex::ZERO; conductors];
         for ((panel, facet), &x) in panels.panels.iter().zip(&facets).zip(&density) {
             sums[panel.conductor] = sums[panel.conductor] + x * (scale * facet.area);
