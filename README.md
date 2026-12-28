@@ -164,8 +164,23 @@ controls, one uniform dielectric for the stratified pair and the layers'
 heights exchanged for the crossing wires, are refused. The table and how
 each error is derived are in the documentation of
 [`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates, the stackups of a real process, resistance,
-and Magic reference runs.
+solver: conductive substrates, the stackups of a real process, and Magic
+reference runs.
+
+`cargo test --test geode_conduction -- --nocapture` compares the
+two-terminal resistance of `pex::resistance`, on one sheet and through one
+via cut, with `geode-fem` direct-current field solutions for an L bend, a
+slotted plate and two sheets joined by one via. The reference was solved
+with `geode` on tetrahedral meshes outside the test suite and is committed
+in `pex/tests/fixtures/geode-conduction.json`, with the script that
+regenerates it, `scripts/geode-conduction-reference.py`; the test calls
+neither program. The reference method reads a straight bar to `R_sq L / W`
+within 1e-9, and each case is held to `abs(R_pex - R_ref) <= error_pex +
+error_ref` in ohms, both errors derived from the solvers' own refinement
+series and neither from their difference. `pex` is 0.009 to 0.19 % above the
+reference, within the sum of the two errors. The table, the model of the
+via and the negative controls are in the documentation of
+[`pex::resistance`](pex/src/resistance.rs).
 
 `cargo test --test resistance -- spice subckt subcircuit json ngspice` checks
 the writers of `pex::spice`: the resistor cards of a written subcircuit
