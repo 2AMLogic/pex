@@ -522,7 +522,8 @@ pub enum Error {
     InvalidDatabaseUnit(f64),
     /// `maxwell` is not a solve of the panel mesh: its conductors differ,
     /// a matrix row or a charge column has another length, an entry is
-    /// not finite, or the vertices of a panel of a net make no facet.
+    /// not finite, the mesh names a floating conductor beyond its list, or
+    /// the vertices of a panel of a net make no facet.
     SolveMismatch,
     /// Net `0` names the conductor `1`, which is no conductor of the panel
     /// mesh.
@@ -1037,6 +1038,16 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
 ) -> Result<Extraction, Error> {
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
+    }
+    // No solve takes a mesh that names a floating conductor it lacks, and
+    // the rows below would pass over the index without a trace.
+    if panels
+        .floating
+        .range(panels.conductors.len()..)
+        .next()
+        .is_some()
+    {
+        return Err(Error::SolveMismatch);
     }
     // The conductors that float have no row, no column and no column of
     // charges in the solve; the rest are its rows in their order.

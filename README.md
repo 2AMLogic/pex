@@ -209,11 +209,16 @@ same shapes in another order give the same network bit for bit; and a bus
 of 8320 panels above the dense limit gives a network.
 
 `cargo test --test floating -- --nocapture` checks floating conductors,
-from the solve to the files. A floating plate between two plates gives
-the series capacitance: 52.58 fF between the outer plates of the
-`parallel-plates` case of `pex::benchmarks` with a thin plate 0.1 µm over
-the lower one, 0.8 % under Palmer's published 52.988 fF and within its
-1 % band, where the plate held at zero volts leaves 1.70 fF. A floating
+from the solve to the files. Two geometries put a floating plate between
+the two plates of the `parallel-plates` case of `pex::benchmarks`. With the
+thin plate off centre, 0.1 µm over the lower one, the outer plates see
+52.58 fF, 5.7 % over the area term of their 0.25 µm, where the plate held at
+zero volts leaves 1.70 fF. With it half-way, the published value applies:
+under equal and opposite potentials the mid-plane of two identical plates in
+an open homogeneous medium is an equipotential, so a neutral sheet of no
+thickness there changes nothing; the result is that of the two plates alone
+within 1e-10, and 0.8 % under Palmer's published 52.988 fF, within its 1 %
+band. A floating
 strip 10 µm from a wire moves the wire's capacitance by 7e-10 of it, the
 strip held at zero by 1.1e-7. Every result is the Schur complement
 `C_gg − C_gf C_ff⁻¹ C_fg` of the same mesh with every conductor held,

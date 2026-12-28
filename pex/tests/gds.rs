@@ -1195,6 +1195,48 @@ fn a_text_over_fill_names_it_and_it_floats_no_more() {
 }
 
 #[test]
+fn a_text_names_fill_on_a_gds_layer_that_no_conductor_is_drawn_on() {
+    use gds::*;
+    // Fill of M1 on GDS layer 80, which the stackup draws nothing on, and
+    // a text of a label layer of that number over it.
+    let outline = square(0, 0, 1000, 1000);
+    let stream = named(
+        b"apart",
+        &[(
+            "TOP",
+            &[r#box(80, 21, &outline), text(80, 5, "SENSE", (500, 500))],
+        )],
+    );
+    let library = Library::from_bytes(&stream).unwrap();
+    let fill = |layer: &str, gds_datatype: u32| FillMap {
+        gds_layer: 80,
+        gds_datatype,
+        layer: layer.to_owned(),
+    };
+    let mut map = fill_map();
+    map.pins.clear();
+    map.labels[0].gds_layer = 80;
+    let stackup = stackup();
+    // One fill pair, or two of the same conductor layer.
+    for fills in [vec![fill("M1", 21)], vec![fill("M1", 21), fill("M1", 22)]] {
+        map.fill = fills;
+        let read = library.read(&stackup, &map).unwrap();
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        let nets = read.layout.resolve(&stackup).unwrap();
+        assert_eq!(nets.nets().len(), 1);
+        let named = nets.net("SENSE").unwrap();
+        assert!(named.given && !named.floating);
+        assert_eq!(named.pins().count(), 1);
+    }
+    // Fill of two conductor layers on one GDS layer: the text names two.
+    map.fill = vec![fill("M1", 21), fill("M2", 22)];
+    assert_eq!(
+        library.read(&stackup, &map).unwrap_err(),
+        Error::AmbiguousLabelLayer { gds_layer: 80 }
+    );
+}
+
+#[test]
 fn a_fill_layer_that_cannot_be_read_is_refused_by_name() {
     use gds::*;
     let stream = named(

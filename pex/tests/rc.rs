@@ -1048,6 +1048,15 @@ fn faults_are_refused() {
         Error::SolveMismatch
     );
 
+    // A mesh that no solve takes: it names a floating conductor beyond
+    // its list.
+    let mut other = panels.clone();
+    other.floating.insert(99);
+    assert_eq!(
+        extract(&nets, &other, &maxwell, DBU_UM).unwrap_err(),
+        Error::SolveMismatch
+    );
+
     // A sheet shorter than its shape, and a drawing unit that is not the
     // one the panels were cut in: the panels are off the sheet.
     let short = net("a", 0.0, 90.0, 10.0);

@@ -76,6 +76,10 @@ const SCHUR_RTOL: f64 = 1e-10;
 /// mesh, against the largest diagonal entry.
 const WINDOWED_RTOL: f64 = 1e-9;
 
+/// The capacitance of two plates with and without a floating sheet in
+/// their mid-plane, relative: the rounding of the two solves.
+const SYMMETRY_RTOL: f64 = 1e-10;
+
 /// Three thin layers for the plate tests, `LOW`, `MID` and `HIGH`, their
 /// mid-planes at 0.55, 0.65 and 0.80 µm: 0.1 and 0.15 µm apart.
 const PLATES_STACKUP: &str = "dielectrics = []\nvias = []\n\n\
@@ -410,17 +414,21 @@ fn a_floating_plate_between_two_plates_gives_the_series_capacitance() {
 fn a_floating_plate_between_two_plates_meets_the_published_value() {
     // The `parallel-plates` case of `pex::benchmarks`: two thin 12 by
     // 30 µm plates 0.25 µm apart in a dielectric of 3.9, open on every
-    // side, with a third thin plate between them, 0.1 µm over the lower
-    // one and floating. A floating sheet changes no capacitance (the
-    // series combination of the two gaps is the one gap), so the
-    // published value of the case is the reference here too: Palmer's
+    // side, with a third thin plate half-way between them, floating. Under
+    // equal and opposite potentials the two plates and their open medium
+    // are antisymmetric about that mid-plane, so it is an equipotential and
+    // a neutral sheet of no thickness laid in it carries no charge: the
+    // capacitance is that of the two plates, fringing included, and the
+    // published value of the case is the reference. Off the mid-plane the
+    // sheet keeps the area term alone, the test above. The value: Palmer's
     // rectangular edge factor (H. E. Palmer, *The capacitance of a
     // parallel-plate capacitor by the Schwartz-Christoffel
     // transformation*, Trans. AIEE 56 (1937) 363,
     // doi:10.1109/T-AIEE.1937.5057547, as given by
     // doi:10.1186/s43067-020-00022-7, Eq. 2), 52.988 fF within its 1 %
-    // band. The setup: the stackup, the mesh and the medium of the test
-    // above, the default `SolveControl`.
+    // band. The setup: the meshes and the medium of the test above, `MID`
+    // moved from 0.65 to 0.675 µm and thinned to 0.02 µm to stay clear of
+    // its neighbours, the default `SolveControl`.
     let cases = pex::benchmarks::suite().unwrap();
     let case = cases.iter().find(|c| c.id == "parallel-plates").unwrap();
     let (width_um, length_um, gap_um, epsilon_r) = match &case.inputs {
@@ -440,7 +448,12 @@ fn a_floating_plate_between_two_plates_meets_the_published_value() {
     let pex::benchmarks::Tolerance::Relative(band) = finite.tolerance else {
         panic!("the finite-plate band is relative");
     };
-    let stackup = plates_stackup();
+    let halfway = PLATES_STACKUP.replace(
+        "z_bottom_um = 0.61\nthickness_um = 0.08",
+        "z_bottom_um = 0.665\nthickness_um = 0.02",
+    );
+    assert_ne!(halfway, PLATES_STACKUP);
+    let stackup = Stackup::from_toml(&halfway).unwrap();
     assert_eq!(gap_um, 0.25);
     let outline = rect(0.0, 0.0, width_um, length_um);
     let geometry = geometry(
@@ -465,7 +478,17 @@ fn a_floating_plate_between_two_plates_meets_the_published_value() {
         let panels = cut(&geometry, &cells(6.0, levels));
         let reduced = solved(&panels, &medium);
         check(&panels, &reduced, "the floating plate, published value");
-        series.push((panels.panels.len(), between(&reduced.matrix) * 1e15));
+        let value = between(&reduced.matrix) * 1e15;
+        // The same mesh without the middle sheet: the two plates alone.
+        let mut outer = geometry.clone();
+        outer.shapes.retain(|shape| shape.conductor != "fill");
+        outer.floating.clear();
+        let alone = between(&solved(&cut(&outer, &cells(6.0, levels)), &medium).matrix) * 1e15;
+        assert!(
+            (value / alone - 1.0).abs() < SYMMETRY_RTOL,
+            "{value} against {alone} fF alone"
+        );
+        series.push((panels.panels.len(), value));
     }
     let error = (series[3].1 / finite.value - 1.0).abs();
     eprintln!(

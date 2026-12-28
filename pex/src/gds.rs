@@ -28,8 +28,10 @@
 //! datatype; so is a text.
 //!
 //! A text on a pair the map names a label layer names the net under it:
-//! the conductor layer of the same GDS layer, and the shapes of it that
-//! hold the point of the text. The first text of a name binds a port of
+//! the conductor layer drawn or filled on the same GDS layer, and the
+//! shapes of it that hold the point of the text. A GDS layer that two
+//! conductor layers are drawn or filled on leaves the text ambiguous, and
+//! it is refused. The first text of a name binds a port of
 //! that name there, a square of `pin_patch_um` micrometres about the
 //! point, which adds no metal. A one-DBU patch uses a quadrant that
 //! lands on the region of the labelled metal and on no other. A later text of the same
@@ -1116,14 +1118,12 @@ impl Library {
             }
         }
         // The conductor layers a text of GDS layer `l` can name: those
-        // drawn on `l`, whatever their datatype.
+        // drawn or filled on `l`, whatever the datatype, each once.
         let mut text_layers: HashMap<u32, Vec<&str>> = HashMap::new();
-        for &(gds_layer, _) in conductors.keys() {
+        for (&(gds_layer, _), &name) in conductors.iter().chain(&fills) {
             let names = text_layers.entry(gds_layer).or_default();
-            for (&(layer, _), &name) in conductors.iter() {
-                if layer == gds_layer && !names.contains(&name) {
-                    names.push(name);
-                }
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         let window = match map.window_um {
