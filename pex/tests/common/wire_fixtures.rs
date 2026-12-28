@@ -7,15 +7,14 @@
 //! multilayer suites, and a run of a net on one of its layers, are in
 //! [`multilayer`].
 //!
-//! [`check`] hands the network to [`check_invariants`] of the `network`
-//! module, which the two crates declare by path as well.
+//! [`check`] is that of the `network` module, which the two crates declare
+//! by path as well.
 
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use super::network::check_invariants;
+pub use super::network::check;
 use pex::capacitance::Shape;
-use pex::reduce::{Kind, Network};
 use pex::resistance::{Conductor, Point, Terminal};
 use pex::stackup::Stackup;
 
@@ -34,25 +33,6 @@ pub fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
         Point::new(dbu(x1), dbu(y1)),
         Point::new(dbu(x0), dbu(y1)),
     ]
-}
-
-/// Tolerances of [`check_invariants`] from the scale of `network`: its
-/// largest element of each kind, times `1e-12`.
-pub fn check(network: &Network) {
-    let scale = |conductance: bool| {
-        network
-            .elements()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    (conductance, e.kind),
-                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
-                )
-            })
-            .map(|e| e.kind.value())
-            .fold(0.0, f64::max)
-    };
-    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
 }
 
 /// The three-metal process of the multilayer suites, `M1` under `M2`

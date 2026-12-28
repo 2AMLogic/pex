@@ -22,16 +22,18 @@
 //! from the stream is run.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 mod common;
 
+#[path = "common/acceptance.rs"]
+mod acceptance;
 #[path = "common/network.rs"]
 mod network;
 
+use acceptance::{close, options, schur, Directory};
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
-use network::{capacitance, check_invariants, conductance, solve_dense};
+use network::{capacitance, check_invariants};
 use pex::capacitance::{Boundary, Medium};
 use pex::gds::{Error, FillMap, LabelMap, LayerMap, Library, Read, ViaMap, Warning};
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
@@ -252,22 +254,6 @@ fn wires() -> Layout {
 }
 
 // The pipeline.
-
-/// Finite-thickness surfaces, panels and cells of at most 1 µm, no
-/// reduction.
-fn options() -> Options {
-    Options {
-        panels: pex::capacitance::MeshControl {
-            max_edge_um: 1.0,
-            edge_grading: 0,
-        },
-        sheets: pex::resistance::MeshControl {
-            max_cell: 1000.0,
-            regions: Vec::new(),
-        },
-        ..Options::default()
-    }
-}
 
 fn dielectric() -> Dielectric {
     Dielectric::Homogeneous(Medium {
@@ -1537,34 +1523,6 @@ fn the_crossing_wires_read_from_a_stream_agree_with_geode_fem() {
 
 // ngspice.
 
-/// The direct-current conductance matrix among the `ports` of
-/// `network`, by node index: the Schur complement of its nodal
-/// conductance matrix over every other node.
-fn schur(network: &pex::reduce::Network, ports: &[usize]) -> Vec<Vec<f64>> {
-    let g = conductance(network);
-    let internal: Vec<usize> = (0..network.nodes().len())
-        .filter(|k| !ports.contains(k))
-        .collect();
-    let matrix: Vec<Vec<f64>> = internal
-        .iter()
-        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
-        .collect();
-    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
-    for (c, &p) in ports.iter().enumerate() {
-        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
-        let x = solve_dense(&matrix, &rhs);
-        for (r, &q) in ports.iter().enumerate() {
-            result[r][c] = g[q][p]
-                - internal
-                    .iter()
-                    .zip(&x)
-                    .map(|(&i, &v)| g[q][i] * v)
-                    .sum::<f64>();
-        }
-    }
-    result
-}
-
 /// The ports of a written subcircuit, in the order of its header.
 fn ports(subckt: &str) -> Vec<String> {
     let header = subckt
@@ -1612,10 +1570,6 @@ fn ngspice_currents(
     let text = ngspice_raw(|raw| deck(subckt, ports, volts, frequency, raw));
     let points = parse_raw(&text).points;
     points[0][1..].iter().map(|[re, im]| [-re, -im]).collect()
-}
-
-fn close(actual: f64, expected: f64, relative: f64) -> bool {
-    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
 }
 
 #[test]
@@ -2606,11 +2560,8 @@ fn what_is_left_out_is_listed() {
 
 // The command.
 
-/// A private directory under the system temporary directory with the
-/// fixture, its stackup and its map, removed when dropped.
-struct Directory(PathBuf);
-
 impl Directory {
+    /// A directory with the fixture, its stackup and its map.
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("pex-gds-cli-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2639,32 +2590,6 @@ impl Directory {
         )
         .unwrap();
         Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.path(name).exists()
-    }
-
-    fn pex(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
