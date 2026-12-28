@@ -25,6 +25,8 @@ struct RawShape {
     layer: String,
     #[serde(default)]
     net: Option<String>,
+    #[serde(default)]
+    floating: bool,
     outline: Vec<Coord>,
     #[serde(default)]
     holes: Vec<Vec<Coord>>,
@@ -109,6 +111,7 @@ pub(super) fn read(text: &str) -> Result<Layout, serde_json::Error> {
             .map(|shape| Shape {
                 layer: shape.layer,
                 net: shape.net,
+                floating: shape.floating,
                 outline: shape.outline.into_iter().map(Point::from).collect(),
                 holes: shape
                     .holes

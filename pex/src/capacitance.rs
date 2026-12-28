@@ -9,7 +9,9 @@
 //! integer vertices and edges of any slope, exactly as `pex::resistance`
 //! accepts, placed on a named layer that fixes its height and tagged with
 //! the ID of its electrical conductor. Shapes that share an ID are one
-//! equipotential whatever layer they lie on. [`mesh`] moves every shape
+//! equipotential whatever layer they lie on; an ID of
+//! [`Geometry::floating`] is one nothing holds, which floats. [`mesh`]
+//! moves every shape
 //! by the etch bias of its layer, cuts it into panels and returns them in
 //! a deterministic order, each with its conductor. It validates geometry
 //! alone and solves no field. [`solve`] takes the panels and a [`Medium`]
@@ -112,8 +114,9 @@
 //! # Contacts
 //!
 //! A conductor's panels are its equipotential contact with the field: the
-//! solver holds every panel of one [`Panel::conductor`] at one potential
-//! and maps its charges back through that index, whatever layers the
+//! solver holds every panel of one [`Panel::conductor`] at one potential,
+//! unless the conductor [floats](#floating-conductors), and maps its
+//! charges back through that index, whatever layers the
 //! conductor's shapes lie on. Via cuts between layers are not drawn here;
 //! shapes of one conductor on layers apart in height are joined by their
 //! ID alone.
@@ -130,7 +133,9 @@
 //! from the ring's lowest vertex, the leftmost of those, bottom to top
 //! along each edge. Rings are oriented and turned to that vertex on
 //! input, so a shape meshes exactly the same whatever orientation and
-//! first vertex its rings were drawn with.
+//! first vertex its rings were drawn with. A floating conductor is meshed
+//! and numbered like any other: what sets it apart is kept apart, in
+//! [`PanelMesh::floating`].
 //!
 //! # Overlap policy
 //!
@@ -222,6 +227,67 @@
 //! positive definite as `P` is. The capacitance between conductors `i`
 //! and `j` is `−C[i][j]`, and the sum of row `i` is the capacitance of
 //! conductor `i` to the ground plane, or to infinity when there is none.
+//!
+//! # Floating conductors
+//!
+//! [`Geometry::floating`] names the conductors nothing holds, dummy metal
+//! fill before all: [`mesh`] keeps them as [`PanelMesh::floating`], and
+//! every solve, dense, stratified, windowed and of the admittance, gives
+//! each the constraint its isolation imposes, zero net charge, in place of
+//! a potential. A floating conductor has no row and no column: the result
+//! is over the conductors that remain, in their order, and is that of the
+//! metal with the floating pieces left to take the potential that makes
+//! their charge vanish, which passes coupling on where a piece held at
+//! zero volts would screen it. With the floating set `f` and the rest
+//! `g`, it is the Schur complement of the matrix with every conductor
+//! held,
+//!
+//! ```text
+//!   Ĉ = C_gg − C_gf C_ff⁻¹ C_fg,                                         (8)
+//! ```
+//!
+//! and the panel charges are a combination of the columns of that solve:
+//! the excitation of `j` in `g` with `f` floating is its excitation with
+//! everything held, less `Σ_f (C_ff⁻¹ C_fg)[f][j]` times the excitation of
+//! `f` with everything held. The solve forms (8) directly, and no matrix
+//! over the floating conductors is filled whole: for each floating
+//! conductor `f`, once per factorisation, the panel densities of its own
+//! excitation `x_f = P⁻¹ D s_f` are solved as any excitation is, `D` the
+//! panel areas and `s_f` the indicator of its panels; each excitation
+//! `x₀` of a held conductor is then corrected to `x₀ − Σ_f φ_f x_f` with
+//! `φ` the solution of `M φ = b`, where `M[f′][f]` is the charge on `f′`
+//! per volt on `f` and `b[f′]` that on `f′]` per volt on the excited
+//! conductor, both read off those columns. `M` is the `C_ff` of (8),
+//! positive definite as a principal submatrix of a positive definite
+//! matrix; a pivot of its `L D Lᵀ` factorisation at or below
+//! `PIVOT_FLOOR` of its diagonal entry is a
+//! [`SolveError::FloatingSingular`], a mesh too coarse to eliminate. The
+//! charge on each floating conductor is zero to the roundoff of
+//! `M φ = b`, so the sums of the corrected charges over the held
+//! conductors are (8), and `pex::rc` joins them to a network whose net
+//! capacitances are (8) too.
+//!
+//! The subtraction of the columns can cancel most of `x₀`, so the
+//! potentials and the charges are checked after it: every panel must be within
+//! [`SolveControl::potential_tolerance`] of the potential of its held
+//! conductor, or of the `−φ_f` its floating conductor takes, and the net
+//! charge left on each floating conductor must be within the same
+//! tolerance as a fraction of the charge on the excited panels.
+//! Refinement corrects the densities and `φ` together; an excitation that
+//! stays outside either condition is a [`SolveError::NotConverged`].
+//!
+//! (8) is a Maxwell matrix, that of the held conductors with metal in
+//! their field that they cannot charge, so the sign rule and the
+//! [`SolveError::Underresolved`] check of the dense solve stand. As a
+//! Schur complement of a positive definite matrix it is positive
+//! definite, and each of its diagonal entries is at most that of the
+//! matrix with every conductor held: metal set floating lowers the
+//! capacitance of every conductor to the reference. A floating conductor
+//! far from every other changes little: the correction `C_gf C_ff⁻¹ C_fg`
+//! is of the order of the square of its coupling over its own capacitance
+//! to the reference. `cargo test --test floating -- --nocapture` holds all
+//! of this, the known answers and the published value of
+//! [`pex::benchmarks`](crate::benchmarks) included.
 //!
 //! The true charge stores the least energy of all charges that put the
 //! same total on each conductor (Thomson's theorem), and (3) finds the
@@ -510,6 +576,7 @@
 //! };
 //! use pex::resistance::Point;
 //! use pex::stackup::Stackup;
+//! use std::collections::BTreeSet;
 //!
 //! let stackup = Stackup::from_toml(r#"
 //! [[dielectrics]]
@@ -560,6 +627,7 @@
 //!         Shape { layer: "M1".into(), conductor: "bottom".into(), outline: square(), holes: Vec::new() },
 //!         Shape { layer: "M2".into(), conductor: "top".into(), outline: square(), holes: Vec::new() },
 //!     ],
+//!     floating: BTreeSet::new(),
 //! };
 //! let panels = mesh(&geometry, &MeshControl { max_edge_um: 5.0, edge_grading: 0 }).unwrap();
 //! assert_eq!(panels.conductors, ["bottom", "top"]);
@@ -678,6 +746,12 @@ pub struct Geometry<'a> {
     pub surface: SurfaceConvention,
     /// The shapes, in the order their panels follow.
     pub shapes: Vec<Shape>,
+    /// The conductors that float, by ID: connected to nothing, they carry
+    /// no net charge and a solve gives them no row or column, as
+    /// [Floating conductors](#floating-conductors) says. A conductor of
+    /// the shapes named here floats, whatever its shapes; an ID that no
+    /// shape carries is an [`Error::UnknownFloating`].
+    pub floating: BTreeSet<String>,
 }
 
 /// Panel refinement.
@@ -735,6 +809,42 @@ pub struct PanelMesh {
     pub conductors: Vec<String>,
     /// Every panel, in the order the module documentation gives.
     pub panels: Vec<Panel>,
+    /// The conductors that [float](self#floating-conductors), as indices
+    /// into `conductors`, ascending: those of [`Geometry::floating`].
+    pub floating: BTreeSet<usize>,
+}
+
+impl PanelMesh {
+    /// Whether conductor `conductor` floats.
+    ///
+    /// # Panics
+    ///
+    /// When `conductor` is not below the number of conductors.
+    pub fn is_floating(&self, conductor: usize) -> bool {
+        assert!(
+            conductor < self.conductors.len(),
+            "no conductor {conductor}"
+        );
+        self.floating.contains(&conductor)
+    }
+
+    /// The row of each conductor in the [`Maxwell`](solve) matrix of a
+    /// solve of this mesh: its place among the conductors that do not
+    /// float, and `None` for one that does, which has no row or column.
+    pub fn rows(&self) -> Vec<Option<usize>> {
+        let mut next = 0;
+        (0..self.conductors.len())
+            .map(|conductor| {
+                if self.floating.contains(&conductor) {
+                    None
+                } else {
+                    let row = next;
+                    next += 1;
+                    Some(row)
+                }
+            })
+            .collect()
+    }
 }
 
 /// Why a geometry was not meshed.
@@ -790,6 +900,9 @@ pub enum Error {
     /// that is not a whole number of database units, or one that would
     /// leave the shape another shape than the one drawn.
     EtchBias { shape: usize, source: bias::Error },
+    /// [`Geometry::floating`] names the conductor `conductor`, which no
+    /// shape carries.
+    UnknownFloating { conductor: String },
     /// The exact geometry of an edge or a panel of the shape is lost in
     /// the output arithmetic: a panel of positive area collapses to a
     /// line. The mesh is refused, not rounded.
@@ -861,6 +974,10 @@ impl fmt::Display for Error {
             Self::EtchBias { shape, source } => {
                 write!(f, "etch bias of shape {shape} cannot be applied: {source}")
             }
+            Self::UnknownFloating { conductor } => write!(
+                f,
+                "conductor {conductor:?} is named floating and no shape carries it"
+            ),
             Self::GeometryOverflow { shape } => write!(
                 f,
                 "a panel of shape {shape} is too small for the floating-point arithmetic"
@@ -1676,9 +1793,23 @@ fn mesh_within(
     for shape in &shapes {
         meshing.shape(shape, &mut panels)?;
     }
+    let floating = geometry
+        .floating
+        .iter()
+        .map(|conductor| {
+            conductors
+                .by_name
+                .get(conductor)
+                .copied()
+                .ok_or_else(|| Error::UnknownFloating {
+                    conductor: conductor.clone(),
+                })
+        })
+        .collect::<Result<BTreeSet<usize>, Error>>()?;
     Ok(PanelMesh {
         conductors: conductors.names,
         panels,
+        floating,
     })
 }
 
@@ -1771,17 +1902,63 @@ impl Default for SolveControl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Maxwell {
     /// Conductor IDs in the order of [`PanelMesh::conductors`], which is
-    /// the order of the rows and columns of `matrix`.
+    /// the order of the rows and columns of `matrix`, without the
+    /// conductors that float: they have no row, no column and no column
+    /// of `charges`. [`PanelMesh::rows`] gives the row of each conductor.
     pub conductors: Vec<String>,
     /// Maxwell capacitance matrix in farads: `matrix[i][j]` is the charge
     /// on conductor `i` in coulombs with conductor `j` at one volt and
-    /// every other conductor, and the reference, at zero.
+    /// every other conductor, and the reference, at zero, the floating
+    /// conductors left to float.
     pub matrix: Vec<Vec<f64>>,
     /// Panel charges in coulombs: `charges[j][p]` is the charge on panel
     /// `p` of the mesh with conductor `j` at one volt and every other
-    /// conductor at zero. Row `i` of column `j` of `matrix` is their sum
-    /// over the panels of conductor `i`.
+    /// conductor at zero, the floating conductors left to float. Row `i`
+    /// of column `j` of `matrix` is their sum over the panels of
+    /// conductor `i`; summed over the panels of a floating conductor they
+    /// are zero. One column per conductor that does not float, in their
+    /// order.
     pub charges: Vec<Vec<f64>>,
+    /// The ordered solve inputs that index the charge columns.
+    charge_mesh: Option<ChargeMesh>,
+}
+
+/// Only the mesh data read by the solve. Panel areas, normals and
+/// centroids are derived from the vertices.
+#[derive(Debug, Clone, PartialEq)]
+struct ChargeMesh {
+    conductors: Vec<String>,
+    floating: BTreeSet<usize>,
+    panels: Vec<(usize, Vec<[f64; 3]>)>,
+}
+
+impl Maxwell {
+    /// Construct a port matrix without panel charges, for example for
+    /// [SPICE output](crate::spice::write_rc_subckt). Distributed RC
+    /// extraction requires the panel charges returned by a mesh solve.
+    pub fn from_matrix(conductors: Vec<String>, matrix: Vec<Vec<f64>>) -> Self {
+        Self {
+            conductors,
+            matrix,
+            charges: Vec::new(),
+            charge_mesh: None,
+        }
+    }
+
+    pub(crate) fn charges_match_mesh(&self, mesh: &PanelMesh) -> bool {
+        self.charge_mesh.as_ref().is_some_and(|source| {
+            source.conductors == mesh.conductors
+                && source.floating == mesh.floating
+                && source.panels.len() == mesh.panels.len()
+                && source
+                    .panels
+                    .iter()
+                    .zip(&mesh.panels)
+                    .all(|((owner, vertices), panel)| {
+                        *owner == panel.conductor && *vertices == panel.vertices
+                    })
+        })
+    }
 }
 
 /// Why a mesh was not solved.
@@ -1819,6 +1996,15 @@ pub enum SolveError {
     UnknownConductor { panel: usize, conductor: usize },
     /// Conductor `conductor` has no panel, so it carries no charge.
     EmptyConductor { conductor: usize },
+    /// [`PanelMesh::floating`] names conductor `conductor`, beyond the
+    /// list of conductors.
+    UnknownFloating { conductor: usize },
+    /// The capacitance matrix of the floating conductors, each held at one
+    /// volt in turn as it is eliminated, is singular or not positive
+    /// definite at floating conductor `conductor`, its index in
+    /// [`PanelMesh::conductors`]: the mesh is too coarse for the metal to
+    /// be eliminated, or two floating conductors are all but touching.
+    FloatingSingular { conductor: usize },
     /// Panel `panel` touches the ground plane or lies below it.
     PanelNotAboveGround { panel: usize },
     /// Panels `first` and `second` belong to different conductors and
@@ -1831,9 +2017,11 @@ pub enum SolveError {
     /// working precision: the potential of panel `panel` is fixed by the
     /// panels before it. Coincident panels do this.
     Singular { panel: usize },
-    /// The excitation of conductor `conductor` left a potential error of
-    /// `residual` volts per volt on some panel, above
-    /// `potential_tolerance`, after `max_refinements` refinements.
+    /// The excitation of conductor `conductor` left an error of
+    /// `residual`, above `potential_tolerance`, after `max_refinements`
+    /// refinements: a potential error in volts per volt on some panel or,
+    /// with floating conductors, a net charge left on one of them as a
+    /// fraction of the charge on the excited panels.
     NotConverged { conductor: usize, residual: f64 },
     /// The mesh is too coarse for the solved network to be physical, and
     /// needs refining. For `row` other than `column`, `value` is the
@@ -1905,6 +2093,15 @@ impl fmt::Display for SolveError {
             Self::EmptyConductor { conductor } => {
                 write!(f, "conductor {conductor} has no panel")
             }
+            Self::UnknownFloating { conductor } => write!(
+                f,
+                "conductor {conductor} is named floating, beyond the list of conductors"
+            ),
+            Self::FloatingSingular { conductor } => write!(
+                f,
+                "the capacitance matrix of the floating conductors is singular or not \
+                 positive definite at floating conductor {conductor}; refine the mesh"
+            ),
             Self::PanelNotAboveGround { panel } => {
                 write!(f, "panel {panel} touches or lies below the ground plane")
             }
@@ -1951,8 +2148,8 @@ impl fmt::Display for SolveError {
                 residual,
             } => write!(
                 f,
-                "the excitation of conductor {conductor} left a potential error of {residual} \
-                 volts per volt"
+                "the excitation of conductor {conductor} left a relative error of {residual} \
+                 in potential or floating charge"
             ),
         }
     }
@@ -2560,6 +2757,199 @@ fn substitute(matrix: &[f64], diagonal: &[f64], n: usize, rhs: &[f64]) -> Vec<f6
     x
 }
 
+/// Factors the symmetric matrix of either scalar a potential matrix
+/// takes, whose upper triangle `matrix` holds, row by row with `n`
+/// entries a row, as `L D Lᵀ` with `L` unit lower triangular and no
+/// conjugation anywhere. `L` is written below the diagonal and `D` is
+/// returned; the upper triangle, diagonal included, is left as it was.
+/// `Err` names the first row whose pivot is not a finite number or has a
+/// real part at or below [`PIVOT_FLOOR`] of that of its diagonal entry.
+fn factor_ldl<T: stratified::Scalar>(matrix: &mut [T], n: usize) -> Result<Vec<T>, usize> {
+    let mut diagonal = vec![T::ZERO; n];
+    for i in 0..n {
+        let (above, rest) = matrix.split_at_mut(i * n);
+        let row = &mut rest[..n];
+        // First `l_ij d_j`, which the rows above need no division for.
+        for j in 0..i {
+            let other = &above[j * n..j * n + j];
+            let sum = row[..j]
+                .iter()
+                .zip(other)
+                .fold(T::ZERO, |sum, (&a, &b)| sum + a * b);
+            row[j] = above[j * n + i] - sum;
+        }
+        let mut pivot = row[i];
+        for j in 0..i {
+            let scaled = row[j] / diagonal[j];
+            pivot = pivot - row[j] * scaled;
+            row[j] = scaled;
+        }
+        if !pivot.modulus().is_finite() || pivot.real() <= PIVOT_FLOOR * row[i].real() {
+            return Err(i);
+        }
+        diagonal[i] = pivot;
+    }
+    Ok(diagonal)
+}
+
+/// Solves `L D Lᵀ x = rhs` with the factor [`factor_ldl`] left in `matrix`.
+fn substitute_ldl<T: stratified::Scalar>(
+    matrix: &[T],
+    diagonal: &[T],
+    n: usize,
+    rhs: &[T],
+) -> Vec<T> {
+    let mut x = rhs.to_vec();
+    for i in 0..n {
+        let sum = matrix[i * n..i * n + i]
+            .iter()
+            .zip(&x[..i])
+            .fold(T::ZERO, |sum, (&l, &y)| sum + l * y);
+        x[i] = x[i] - sum;
+    }
+    for (value, &pivot) in x.iter_mut().zip(diagonal) {
+        *value = *value / pivot;
+    }
+    for i in (0..n).rev() {
+        let value = x[i];
+        for (y, &l) in x[..i].iter_mut().zip(&matrix[i * n..i * n + i]) {
+            *y = *y - l * value;
+        }
+    }
+    x
+}
+
+/// One excitation solved for its densities, as the floating conductors'
+/// columns are.
+type Densities<T> = Result<Vec<T>, SolveError>;
+
+/// The floating conductors of a mesh as a solve eliminates them: the
+/// panels of each, in order of conductor, and the conductors.
+fn floating_groups(panels: &PanelMesh) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let conductors: Vec<usize> = panels.floating.iter().copied().collect();
+    let mut groups = vec![Vec::new(); conductors.len()];
+    for (p, panel) in panels.panels.iter().enumerate() {
+        if let Ok(k) = conductors.binary_search(&panel.conductor) {
+            groups[k].push(p);
+        }
+    }
+    (groups, conductors)
+}
+
+/// The floating conductors of a solve over one factorisation of the
+/// potential matrix, [eliminated](self#floating-conductors) from each
+/// excitation by [`Self::constrain`].
+struct Eliminated<T> {
+    /// The panels of each floating conductor, as positions in the solve.
+    groups: Vec<Vec<usize>>,
+    /// The densities `x_f` of each floating conductor alone at one volt.
+    columns: Vec<Vec<T>>,
+    /// The upper triangle of `M` with the `L` of its `L D Lᵀ` factor
+    /// below it, and `D`.
+    factor: (Vec<T>, Vec<T>),
+    /// The charge of a unit density on a unit area.
+    scale: f64,
+}
+
+impl<T: stratified::Scalar> Eliminated<T> {
+    /// Solves the column of each floating conductor with `solve`, which
+    /// takes the right-hand side of an excitation and the conductor an
+    /// error of it names, and factors their matrix `M`. `areas` are the
+    /// panel areas of the solve and `scale` the charge of a unit density
+    /// on a unit area.
+    fn new(
+        groups: Vec<Vec<usize>>,
+        conductors: Vec<usize>,
+        areas: &[f64],
+        scale: f64,
+        solve: &mut impl FnMut(Vec<T>, usize) -> Densities<T>,
+    ) -> Result<Self, SolveError> {
+        let count = groups.len();
+        let mut columns = Vec::with_capacity(count);
+        for (panels, &conductor) in groups.iter().zip(&conductors) {
+            let mut rhs = vec![T::ZERO; areas.len()];
+            for &p in panels {
+                rhs[p] = T::ONE * areas[p];
+            }
+            columns.push(solve(rhs, conductor)?);
+        }
+        // Entry (i, j) is the charge on floating conductor `i` per volt
+        // on `j`, the sum over the panels of `i` of the column of `j`.
+        let mut matrix = vec![T::ZERO; count * count];
+        for (i, panels) in groups.iter().enumerate() {
+            for j in i..count {
+                let sum = panels
+                    .iter()
+                    .map(|&p| columns[j][p] * areas[p])
+                    .fold(T::ZERO, |sum, value| sum + value);
+                matrix[i * count + j] = sum * scale;
+            }
+        }
+        let singular = |conductor| SolveError::FloatingSingular { conductor };
+        let factor = factor_ldl(&mut matrix, count).map_err(|row| singular(conductors[row]))?;
+        Ok(Self {
+            groups,
+            columns,
+            factor: (matrix, factor),
+            scale,
+        })
+    }
+
+    /// The charge of the densities `x` on the panels of `panels`.
+    fn charge(&self, panels: &[usize], x: &[T], facets: &[Facet]) -> T {
+        panels
+            .iter()
+            .map(|&p| x[p] * facets[p].area)
+            .fold(T::ZERO, |sum, value| sum + value)
+            * self.scale
+    }
+
+    /// The largest net charge `x` leaves on a floating conductor, as a
+    /// fraction of its charge on the excited panels, those `rhs` holds off
+    /// zero volts. A charge that is not a number is the largest.
+    fn imbalance(&self, x: &[T], rhs: &[T], facets: &[Facet]) -> f64 {
+        let excited: Vec<usize> = (0..rhs.len())
+            .filter(|&p| rhs[p].modulus() != 0.0)
+            .collect();
+        let own = self.charge(&excited, x, facets).modulus();
+        let mut worst = 0.0_f64;
+        for panels in &self.groups {
+            let left = self.charge(panels, x, facets).modulus();
+            if left == 0.0 {
+                continue;
+            }
+            let fraction = left / own;
+            if fraction.is_nan() {
+                return fraction;
+            }
+            worst = worst.max(fraction);
+        }
+        worst
+    }
+
+    /// Takes the net charge off each floating conductor of the densities
+    /// `x`, by the potentials `φ = M⁻¹ q` times their columns, and adds
+    /// those potentials to `rhs` on the panels of each, so that `rhs`
+    /// stays the right-hand side `x` answers to.
+    fn constrain(&self, x: &mut [T], rhs: &mut [T], facets: &[Facet]) {
+        let count = self.groups.len();
+        let charges: Vec<T> = self
+            .groups
+            .iter()
+            .map(|panels| self.charge(panels, x, facets))
+            .collect();
+        let phi = substitute_ldl(&self.factor.0, &self.factor.1, count, &charges);
+        for ((&phi, column), panels) in phi.iter().zip(&self.columns).zip(&self.groups) {
+            for (x, &value) in x.iter_mut().zip(column) {
+                *x = *x - phi * value;
+            }
+            for &p in panels {
+                rhs[p] = rhs[p] - phi * facets[p].area;
+            }
+        }
+    }
+}
+
 /// `rhs − A x` for the symmetric `A` in the upper triangle of `matrix`,
 /// on either scalar a potential matrix takes.
 fn residual<T: stratified::Scalar>(matrix: &[T], n: usize, x: &[T], rhs: &[T]) -> Vec<T> {
@@ -2586,19 +2976,32 @@ fn residual<T: stratified::Scalar>(matrix: &[T], n: usize, x: &[T], rhs: &[T]) -
 /// [`SolveControl::max_refinements`] times; then the excitation of
 /// conductor `excited` is a [`SolveError::NotConverged`] that carries the
 /// error left.
+///
+/// With `eliminated` conductors the result is that of the constrained
+/// system: the charge is taken off them from every iterate, and the
+/// residual is taken against `rhs` with the potential each has taken. The
+/// subtraction that eliminates can lose the digits either condition asks
+/// for, so both are checked on its result: the potentials as above, and
+/// the net charge left on each floating conductor, which must be within
+/// the same tolerance as a fraction of the charge on the excited panels.
 fn refined<T: stratified::Scalar>(
     matrix: &[T],
     facets: &[Facet],
     rhs: &[T],
     control: &SolveControl,
     excited: usize,
+    eliminated: Option<&Eliminated<T>>,
     substitute: impl Fn(&[T]) -> Vec<T>,
 ) -> Result<Vec<T>, SolveError> {
     let n = rhs.len();
     let mut x = substitute(rhs);
+    let mut target = rhs.to_vec();
     let mut refinements = 0;
     loop {
-        let left = residual(matrix, n, &x, rhs);
+        if let Some(eliminated) = eliminated {
+            eliminated.constrain(&mut x, &mut target, facets);
+        }
+        let left = residual(matrix, n, &x, &target);
         let mut worst = 0.0_f64;
         for (error, facet) in left.iter().zip(facets) {
             let error = error.modulus() / facet.area;
@@ -2607,6 +3010,12 @@ fn refined<T: stratified::Scalar>(
                 break;
             }
             worst = worst.max(error);
+        }
+        if let Some(eliminated) = eliminated {
+            let imbalance = eliminated.imbalance(&x, rhs, facets);
+            if imbalance.is_nan() || imbalance > worst {
+                worst = imbalance;
+            }
         }
         if worst <= control.potential_tolerance {
             return Ok(x);
@@ -2631,19 +3040,25 @@ fn refined<T: stratified::Scalar>(
 /// Each conductor in turn is held at one volt with every other at zero,
 /// the panel charges that do so are solved, and the charges are summed
 /// conductor by conductor into one column of the matrix, in the order of
-/// [`PanelMesh::conductors`]. The solve reads the vertices and the
-/// conductor of each panel; it derives area, normal and centroid from the
-/// vertices. A mesh of no conductor solves to an empty matrix.
+/// [`PanelMesh::conductors`]. A conductor of [`PanelMesh::floating`] is
+/// not held: it carries no net charge and has no row or column, and the
+/// result is over the other conductors, as
+/// [Floating conductors](self#floating-conductors) says. The solve reads
+/// the vertices and the conductor of each panel; it derives area, normal
+/// and centroid from the vertices. A mesh of no conductor, or of floating
+/// conductors alone, solves to an empty matrix.
 ///
 /// # Errors
 ///
 /// A medium, a setting or a panel that is not valid, a conductor without
-/// a panel, a panel on or below the ground plane, panels of two
-/// conductors that touch, a mesh above the size of a dense solve, an edge
-/// integral or an excitation that does not converge, a singular potential
-/// matrix, and a mesh too coarse for every coupling and every capacitance
-/// to the reference to come out non-negative are each a [`SolveError`];
-/// nothing is returned for a mesh that was not solved.
+/// a panel, a floating conductor beyond the list of conductors, a panel
+/// on or below the ground plane, panels of two conductors that touch, a
+/// mesh above the size of a dense solve, an edge integral or an
+/// excitation that does not converge, a singular potential matrix, a
+/// matrix of floating conductors that does not factor, and a mesh too
+/// coarse for every coupling and every capacitance to the reference to
+/// come out non-negative are each a [`SolveError`]; nothing is returned
+/// for a mesh that was not solved.
 pub fn solve(
     panels: &PanelMesh,
     medium: &Medium,
@@ -2684,6 +3099,9 @@ fn validated(
         });
     }
     let conductors = panels.conductors.len();
+    if let Some(&conductor) = panels.floating.range(conductors..).next() {
+        return Err(SolveError::UnknownFloating { conductor });
+    }
     let mut facets = Vec::with_capacity(count);
     let mut images = Vec::new();
     let mut occupied = vec![false; conductors];
@@ -2796,9 +3214,27 @@ fn solve_with(
     let (matrix, diagonal) = assembled(&facets, &images, ground, &mut kernel, &rules, control)?;
 
     let scale = 4.0 * PI * EPSILON_0 * epsilon_scale;
-    let mut columns = Vec::with_capacity(conductors);
-    let mut charges = Vec::with_capacity(conductors);
-    for excited in 0..conductors {
+    let areas: Vec<f64> = facets.iter().map(|facet| facet.area).collect();
+    let mut solve = |rhs: Vec<f64>, excited: usize| -> Result<Vec<f64>, SolveError> {
+        refined(&matrix, &facets, &rhs, control, excited, None, |rhs| {
+            substitute(&matrix, &diagonal, count, rhs)
+        })
+    };
+    // The floating conductors are eliminated from every excitation, their
+    // columns solved once against this factorisation.
+    let eliminated = if panels.floating.is_empty() {
+        None
+    } else {
+        let (groups, conductors) = floating_groups(panels);
+        Some(Eliminated::new(
+            groups, conductors, &areas, scale, &mut solve,
+        )?)
+    };
+    let rows = panels.rows();
+    let held: Vec<usize> = (0..conductors).filter(|&c| rows[c].is_some()).collect();
+    let mut columns = Vec::with_capacity(held.len());
+    let mut charges = Vec::with_capacity(held.len());
+    for &excited in &held {
         // Row `i` of the system is the potential of panel `i` times its
         // area; the unknown is the charge density over `4π ε`.
         let rhs: Vec<f64> = panels
@@ -2813,9 +3249,15 @@ fn solve_with(
                 }
             })
             .collect();
-        let density = refined(&matrix, &facets, &rhs, control, excited, |rhs| {
-            substitute(&matrix, &diagonal, count, rhs)
-        })?;
+        let density = refined(
+            &matrix,
+            &facets,
+            &rhs,
+            control,
+            excited,
+            eliminated.as_ref(),
+            |rhs| substitute(&matrix, &diagonal, count, rhs),
+        )?;
         let column: Vec<f64> = density
             .iter()
             .zip(&facets)
@@ -2828,13 +3270,14 @@ fn solve_with(
         columns.push(sums);
         charges.push(column);
     }
-    let matrix: Vec<Vec<f64>> = (0..conductors)
-        .map(|row| columns.iter().map(|column| column[row]).collect())
+    let ports = held.len();
+    let matrix: Vec<Vec<f64>> = (0..ports)
+        .map(|i| columns.iter().map(|column| column[held[i]]).collect())
         .collect();
     // The exact matrix has no positive entry off its diagonal and no
     // negative row sum. Constant charge on panels too coarse for the
     // field between close conductors can break either.
-    let floor = BRANCH_FLOOR * (0..conductors).map(|i| matrix[i][i]).fold(0.0, f64::max);
+    let floor = BRANCH_FLOOR * (0..ports).map(|i| matrix[i][i]).fold(0.0, f64::max);
     for (row, row_entries) in matrix.iter().enumerate() {
         let value: f64 = row_entries.iter().sum();
         if value < -floor {
@@ -2852,9 +3295,18 @@ fn solve_with(
         }
     }
     Ok(Maxwell {
-        conductors: panels.conductors.clone(),
+        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
         matrix,
         charges,
+        charge_mesh: Some(ChargeMesh {
+            conductors: panels.conductors.clone(),
+            floating: panels.floating.clone(),
+            panels: panels
+                .panels
+                .iter()
+                .map(|p| (p.conductor, p.vertices.clone()))
+                .collect(),
+        }),
     })
 }
 
@@ -2918,6 +3370,7 @@ etch_bias_um = 0.0
             stackup: &stackup,
             dbu_um: 0.001,
             surface,
+            floating: BTreeSet::new(),
             shapes,
         };
         mesh_within(
@@ -3510,7 +3963,7 @@ etch_bias_um = 0.0
             calls.set(calls.get() + 1);
             vec![T::ZERO; 2]
         };
-        let error = refined(&matrix, &mixed, &rhs, &twice, 7, stuck).unwrap_err();
+        let error = refined(&matrix, &mixed, &rhs, &twice, 7, None, stuck).unwrap_err();
         assert_eq!(
             (calls.get(), error),
             (
@@ -3521,7 +3974,7 @@ etch_bias_um = 0.0
                 }
             )
         );
-        let error = refined(&matrix, &small, &rhs, &twice, 0, stuck).unwrap_err();
+        let error = refined(&matrix, &small, &rhs, &twice, 0, None, stuck).unwrap_err();
         assert_eq!(
             (calls.get(), error),
             (
@@ -3537,14 +3990,14 @@ etch_bias_um = 0.0
             potential_tolerance: 2e-9,
             ..twice
         };
-        let x = refined(&matrix, &mixed, &rhs, &lenient, 0, stuck).unwrap();
+        let x = refined(&matrix, &mixed, &rhs, &lenient, 0, None, stuck).unwrap();
         assert_eq!((calls.get(), x), (7, vec![T::ZERO; 2]));
 
         // A residual that is not a number is the largest error wherever it
         // falls: taken by `f64::max` alone, the finite error on the other
         // panel would be reported instead.
         let rhs = [value(2.0), value(f64::NAN)];
-        let error = refined(&matrix, &small, &rhs, &control, 0, stuck).unwrap_err();
+        let error = refined(&matrix, &small, &rhs, &control, 0, None, stuck).unwrap_err();
         assert!(matches!(
             error,
             SolveError::NotConverged { conductor: 0, residual } if residual.is_nan()
@@ -3563,7 +4016,7 @@ etch_bias_um = 0.0
                 right.to_vec()
             }
         };
-        let x = refined(&matrix, &small, &rhs, &control, 0, step).unwrap();
+        let x = refined(&matrix, &small, &rhs, &control, 0, None, step).unwrap();
         assert_eq!((calls.get(), x), (2, vec![value(1.0), value(2.0)]));
     }
 

@@ -11,7 +11,7 @@
 //! A [`Layout`] is drawn in integer database units of `dbu_um`
 //! micrometres, against the [`Stackup`] named to [`Layout::resolve`]. A
 //! [`Shape`] is one polygon with holes on a conductor layer, carrying the
-//! name of its net or none. A [`Cut`] is one square of a via layer about a
+//! name of its net or none, and marked floating or not. A [`Cut`] is one square of a via layer about a
 //! database point. A [`Pin`] names a terminal and gives the rectangle of
 //! its patch on a conductor layer; the patch adds no metal and is the
 //! rectangle terminal [`resistance`] holds at one potential. A pin is a
@@ -71,6 +71,24 @@
 //! for a disconnected entry. [`resistance::extract_multilayer`] solves for
 //! the terminals and can succeed with an unjoined entry.
 //!
+//! # Floating metal
+//!
+//! A shape with [`Shape::floating`] set is dummy fill: metal connected to
+//! nothing. A connected group of shapes, joined through cuts as any net
+//! is, is floating metal when every shape of it is marked and none gave a
+//! name: it is a [`Net`] with [`floating`](Net::floating) set, which no
+//! net holds, so the capacitance solve gives it no net charge and no row
+//! or column ([`capacitance`](crate::capacitance#floating-conductors)).
+//! A marked shape that touches a named net, overlaps it, or is joined to
+//! it by a cut, is part of that net and floats with it never: the group
+//! has a name, or an unmarked shape, and the mark on the one shape is
+//! spent. The same holds of a marked shape that carries a `net` of its
+//! own. A pin on floating metal is an [`Error::PinOnFloating`]: no node
+//! names the metal, so it cannot be a terminal. [`Nets::floating`] gives
+//! the conductors that float, for [`capacitance::Geometry::floating`].
+//! A group that is not marked is a net as before, named or derived, held
+//! at zero volts in the capacitance solve when no pin gives it a network.
+//!
 //! # Pins and landings
 //!
 //! A pin needs a unique, nonblank [`node_name`](Pin::node_name): its name
@@ -96,7 +114,8 @@
 //!   "dbu_um": 0.001,
 //!   "shapes": [
 //!     { "layer": "M1", "net": "a", "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]],
-//!       "holes": [] }
+//!       "holes": [] },
+//!     { "layer": "M1", "floating": true, "outline": [[2000, 3000], [3000, 3000], [3000, 3500], [2000, 3500]] }
 //!   ],
 //!   "cuts": [ { "via": 0, "centre": [9000, 1000] } ],
 //!   "pins": [
@@ -109,7 +128,8 @@
 //! ```
 //!
 //! `dbu_um` is required; `shapes`, `cuts` and `pins` are empty when left
-//! out, and so are `holes` and `net`. A coordinate is a pair `[x, y]` of
+//! out, and so are `holes` and `net`; `floating` is false when left out,
+//! and [marks the shape](#floating-metal) when true. A coordinate is a pair `[x, y]` of
 //! integers or an object `{ "x": …, "y": … }`. A `net` of `null` derives
 //! the net from connectivity. A pin's `kind` is `"port"`, or `"instance"`
 //! with a `path`, one level per entry; its `direction` is `"input"`,
@@ -185,9 +205,9 @@
 //! let layout = Layout {
 //!     dbu_um: 0.001,
 //!     shapes: vec![
-//!         Shape { layer: "M1".into(), net: None, outline: rect(0, 0, 1000, 500), holes: vec![] },
-//!         Shape { layer: "M1".into(), net: None, outline: rect(0, 500, 500, 1000), holes: vec![] },
-//!         Shape { layer: "M2".into(), net: None, outline: rect(200, 200, 800, 800), holes: vec![] },
+//!         Shape { layer: "M1".into(), net: None, floating: false, outline: rect(0, 0, 1000, 500), holes: vec![] },
+//!         Shape { layer: "M1".into(), net: None, floating: false, outline: rect(0, 500, 500, 1000), holes: vec![] },
+//!         Shape { layer: "M2".into(), net: None, floating: false, outline: rect(200, 200, 800, 800), holes: vec![] },
 //!     ],
 //!     cuts: vec![Cut { via: 0, centre: Point::new(500, 250) }],
 //!     pins: vec![
@@ -214,6 +234,7 @@
 //! assert_eq!(nets.nets().len(), 1);
 //! let net = &nets.nets()[0];
 //! assert_eq!(net.name, "net0");
+//! assert!(!net.given && !net.floating);
 //! assert_eq!(
 //!     net.pins().map(|pin| format!("{} -> {}", pin.name, pin.node_name())).collect::<Vec<_>>(),
 //!     ["in -> in", "Z -> U1:Z"]
@@ -278,6 +299,12 @@ pub struct Shape {
     /// Name of the net the shape belongs to; `None` derives the net from
     /// connectivity.
     pub net: Option<String>,
+    /// The shape is [floating metal](#floating-metal), dummy fill that no
+    /// net holds: the connected group it is part of floats in the
+    /// capacitance solve if every shape of it floats and none names a
+    /// net, as [Floating metal](#floating-metal) says. False by default:
+    /// an unmarked shape belongs to a net, derived or named.
+    pub floating: bool,
     /// Closed simple ring of integer vertices, either orientation.
     pub outline: Vec<Point>,
     /// Simple rings strictly inside the outline, apart from each other
@@ -410,6 +437,13 @@ pub struct NetCut {
 pub struct Net {
     /// Name of the net, given or derived.
     pub name: String,
+    /// Whether a shape of the net gave its name; otherwise it was derived.
+    pub given: bool,
+    /// Whether the net is floating metal: every shape of it is marked
+    /// [`Shape::floating`] and none gave a name, so no net holds the
+    /// conductor and the capacitance solve gives it no row or column.
+    /// Such a net has no pin; it is in no file and is no warning.
+    pub floating: bool,
     /// By layer name, then outline.
     pub regions: Vec<NetRegion>,
     /// By via layer, then centre.
@@ -508,6 +542,9 @@ pub enum Error {
     PinOffMetal { pin: usize },
     /// The pin's patch lies on more than one region of its layer.
     AmbiguousPin { pin: usize },
+    /// The pin's patch lies on floating metal, which no net holds and no
+    /// node names.
+    PinOnFloating { pin: usize },
     /// Two shapes of different given names connect.
     Short { first: String, second: String },
     /// The etch bias could not be applied to a sheet, as
@@ -605,6 +642,11 @@ impl fmt::Display for Error {
             Self::AmbiguousPin { pin } => {
                 write!(f, "pin {pin} lies on more than one region of its layer")
             }
+            Self::PinOnFloating { pin } => write!(
+                f,
+                "pin {pin} lies on floating metal, which no net holds and no node names: unmark \
+                 the metal or move the pin"
+            ),
             Self::Short { first, second } => {
                 write!(f, "nets `{first}` and `{second}` are connected: a short")
             }
@@ -790,8 +832,8 @@ impl Layout {
             debug_assert!(region.is_some(), "every shape lies on a region: {shape}");
         }
 
-        // Each pin on one region of its layer.
-        let mut pins_of: Vec<Vec<NetPin>> = vec![Vec::new(); regions.len()];
+        // Each pin on one region of its layer, with the index of the pin.
+        let mut pins_of: Vec<Vec<(usize, NetPin)>> = vec![Vec::new(); regions.len()];
         let mut names: HashSet<String> = HashSet::new();
         for (index, pin) in self.pins.iter().enumerate() {
             if pin.name.trim().is_empty() {
@@ -833,13 +875,16 @@ impl Layout {
                 .collect();
             match on.as_slice() {
                 [] => return Err(Error::PinOffMetal { pin: index }),
-                [one] => pins_of[*one].push(NetPin {
-                    name: pin.name.clone(),
-                    kind: pin.kind.clone(),
-                    direction: pin.direction,
-                    min,
-                    max,
-                }),
+                [one] => pins_of[*one].push((
+                    index,
+                    NetPin {
+                        name: pin.name.clone(),
+                        kind: pin.kind.clone(),
+                        direction: pin.direction,
+                        min,
+                        max,
+                    },
+                )),
                 _ => return Err(Error::AmbiguousPin { pin: index }),
             }
         }
@@ -919,6 +964,17 @@ impl Layout {
             }
         }
         let reserved: HashSet<&str> = given.values().flatten().copied().collect();
+        // A group floats when every shape of it is marked floating and
+        // none gave a name: a marked shape that touches a named net, or
+        // one that carries a name itself, joins that net.
+        let mut unmarked: HashSet<usize> = HashSet::new();
+        for (index, shape) in self.shapes.iter().enumerate() {
+            if !shape.floating {
+                unmarked
+                    .insert(groups.root(region_of[index].expect("every shape lies on a region")));
+            }
+        }
+        let floating_of = |root: usize| !given.contains_key(&root) && !unmarked.contains(&root);
         let mut name_of: HashMap<usize, String> = HashMap::new();
         let mut derived = 0_usize;
         for region in 0..regions.len() {
@@ -937,6 +993,11 @@ impl Layout {
                 },
             };
             name_of.insert(root, name);
+        }
+        for (region, pins) in pins_of.iter().enumerate() {
+            if let Some(&(pin, _)) = pins.first().filter(|_| floating_of(groups.root(region))) {
+                return Err(Error::PinOnFloating { pin });
+            }
         }
         // Two regions that meet at a point alone: one net, a pinch; two
         // nets, a corner contact.
@@ -957,18 +1018,22 @@ impl Layout {
         let mut nets: BTreeMap<String, Net> = BTreeMap::new();
         let mut position: Vec<usize> = vec![0; regions.len()];
         for (region, (merged, mut pins)) in regions.into_iter().zip(pins_of).enumerate() {
-            let name = name_of[&groups.root(region)].clone();
+            let root = groups.root(region);
+            let name = name_of[&root].clone();
+            let (given, floating) = (given.contains_key(&root), floating_of(root));
             let net = nets.entry(name.clone()).or_insert_with(|| Net {
                 name,
+                given,
+                floating,
                 regions: Vec::new(),
                 cuts: Vec::new(),
             });
             position[region] = net.regions.len();
-            pins.sort_by_key(|pin| pin.node_name());
+            pins.sort_by_key(|(_, pin)| pin.node_name());
             net.regions.push(NetRegion {
                 layer: merged.layer,
                 region: merged.region,
-                pins,
+                pins: pins.into_iter().map(|(_, pin)| pin).collect(),
             });
         }
         for &(index, lower, upper) in &cuts {
@@ -1037,14 +1102,27 @@ impl<'a> Nets<'a> {
             .collect()
     }
 
+    /// The conductors that float in a capacitance solve of this layout:
+    /// the names of its [`floating`](Net::floating) nets, for
+    /// [`capacitance::Geometry::floating`].
+    pub fn floating(&self) -> BTreeSet<String> {
+        self.nets
+            .iter()
+            .filter(|net| net.floating)
+            .map(|net| net.name.clone())
+            .collect()
+    }
+
     /// The geometry of the whole layout for [`capacitance::mesh`], against
-    /// the stackup it was resolved with.
+    /// the stackup it was resolved with: every net's regions as shapes,
+    /// and the floating nets as the conductors that float.
     pub fn geometry(&self, surface: SurfaceConvention) -> capacitance::Geometry<'a> {
         capacitance::Geometry {
             stackup: self.stackup,
             dbu_um: self.dbu_um,
             surface,
             shapes: self.shapes(),
+            floating: self.floating(),
         }
     }
 

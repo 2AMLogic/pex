@@ -115,6 +115,7 @@ fn stackup(bias: f64) -> Stackup {
 fn shape(layer: &str, net: Option<&str>, outline: Vec<Point>) -> Shape {
     Shape {
         layer: layer.into(),
+        floating: false,
         net: net.map(str::to_owned),
         outline,
         holes: Vec::new(),

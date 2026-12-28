@@ -64,6 +64,16 @@ Above that limit it solves window by window, with a default halo of 5 µm
 run the windowed solver below the limit too. The JSON summary records
 which solver ran and what the windowed solve dropped.
 
+A shape marked `"floating": true` in the JSON layout, or drawn on a pair
+the layer map names a fill layer (`"fill": [{ "gds_layer": 68,
+"gds_datatype": 21, "layer": "M1" }]`), is dummy metal: the solve gives
+it no net charge and no row or column, it has no node in any file, and
+the summary counts it under `floating`, naming the pieces a window cut.
+`--float-unnamed` lets every conductor that no net names and no pin
+bounds float as well. Without either, such metal is held at zero volts as
+before. A layout without floating shapes produces the same SPEF, SPICE and
+JSON files byte for byte.
+
 ## Why build this
 
 Post-layout sign-off on analog, mixed-signal, and standard-cell designs lives or
@@ -107,8 +117,9 @@ geometry, dielectric stackup descriptions, and
    capacitance between lossless slabs, and frequency-dependent admittance once
    a slab conducts. A windowed solve takes a lossless Maxwell matrix past the
    dense panel limit, dropping and reporting coupling beyond a halo; it holds
-   every conductor, shield or fill, at a potential. Floating-fill awareness
-   remains planned.
+   every conductor at a potential unless it is marked floating: dummy fill
+   carries no net charge instead, every solve eliminates it, in a window
+   through the panels the window holds, and it has no row or column.
 5. **RC network reduction (TICER, implemented).** `pex::rc` joins a
    resistance mesh per net, on one layer or across layers through vias, with
    the panel charges of one capacitance solve, dense or windowed over a mesh
@@ -197,6 +208,52 @@ the windowed matrix of the result within `1e-9` of its largest diagonal
 entry; a pair the halo dropped is named by conductor and has no branch; the
 same shapes in another order give the same network bit for bit; and a bus
 of 8320 panels above the dense limit gives a network.
+
+`cargo test --test floating -- --nocapture` checks floating conductors,
+from the solve to the files. Two geometries put a floating plate between
+the two plates of the `parallel-plates` case of `pex::benchmarks`. With the
+thin plate off centre, 0.1 µm over the lower one, the outer plates see
+52.58 fF, 5.7 % over the area term of their 0.25 µm, where the plate held at
+zero volts leaves 1.70 fF. With it half-way, the published value applies:
+under equal and opposite potentials the mid-plane of two identical plates in
+an open homogeneous medium is an equipotential, so a neutral sheet of no
+thickness there changes nothing; the result is that of the two plates alone
+within 1e-10, and 0.8 % under Palmer's published 52.988 fF, within its 1 %
+band. A floating strip 10 µm from a wire moves the wire's capacitance by
+7e-10 of it, the strip held at zero by 1.1e-7.
+
+For a complete solve, the held ports see the Schur complement
+`C_gg − C_gf C_ff⁻¹ C_fg` of the all-held matrix. The homogeneous and
+stratified tests check each entry within 1e-10 of the largest all-held
+diagonal and the residual charge on each floating conductor within 1e-12
+of the largest reduced diagonal for a one-volt excitation. Over a
+conductive substrate the same identity holds for the complex admittance
+`Y`. The single-fill test checks each entry within 1e-10 of `|Y_ff|`
+and reciprocity within 1e-12 of `sqrt(|Y_ii| |Y_jj|)`. It also checks
+that the reduced capacitance is positive definite and the conductance
+is positive semidefinite within the test's numerical tolerance.
+
+A solve with fill succeeds only if, after the elimination, every panel
+potential and the net charge of every floating conductor are within
+`potential_tolerance` (the charge as a fraction of that on the excited
+panels); otherwise it reports that it did not converge.
+
+When every window contains the whole mesh, the windowed test checks
+agreement with the reduced dense matrix within 1e-9, relative to the
+geometric mean of the corresponding dense diagonal entries. A truncated
+window imposes zero net charge only on the panels of each floating
+conductor inside it. Fill beyond the halo contributes no coupling or
+screening in that window, so the assembled matrix can differ from the
+global Schur complement. On the 240-panel fill pattern with 2.5 µm
+sections, the test bounds the error against dense by 3e-2, 1e-2 and
+3e-3 at halos of 1.5, 2.5 and 5 µm.
+
+The network of a layout with fill sums to the reduced matrix in both
+dense and windowed extraction. The SPEF, SPICE and JSON files contain no
+node for the fill. The GDS fixture `pex/tests/fixtures/fill.gds` checks
+floating fill drawn on its own datatype. For a layout without floating
+shapes, `pex/tests/fixtures/golden/` holds the three files from each
+solver for byte-for-byte comparison.
 
 `cargo test --test bias -- --nocapture` checks the etch bias. A shape
 biased on its layer meshes and solves as the same shape drawn at its final
