@@ -13,7 +13,8 @@ The steps, each also a command of its own:
   an li1 plate (`over`, `plate`) and a net through li1, mcon, met1, via and
   met2 (`stk`). Every net has two pins. It needs nothing but Python.
 * `magic` runs Magic on that file, as an external program, with the
-  technology file of the open sky130A PDK found under `$PDK_ROOT`.
+  technology file of the open sky130A PDK found under `$PDK_ROOT`. Its
+  `SOURCES` or `.config/nodeinfo.json` identifies the open_pdks commit.
 * `pex` runs the `pex` command on the same file with
   `pex/tests/fixtures/sky130-stackup.toml`, whose header cites the public
   source of every value.
@@ -198,28 +199,29 @@ def output(command, **kwargs):
     return done.stdout + done.stderr
 
 
-def run_magic(work):
-    pdk_root = pathlib.Path(os.environ.get("PDK_ROOT", pathlib.Path.home() / ".ciel"))
-    pdk = pdk_root / "sky130A"
-    rcfile = pdk / "libs.tech/magic/sky130A.magicrc"
-    work.mkdir(parents=True, exist_ok=True)
-    if any(work.iterdir()):
-        sys.exit(f"{work} is not empty")
-    (work / GDS.name).write_bytes(GDS.read_bytes())
-    command = ["magic", "-dnull", "-noconsole", "-rcfile", str(rcfile)]
-    env = dict(os.environ, PDK_ROOT=str(pdk_root), PDKPATH=str(pdk))
-    log = output(command, input=TCL, cwd=work, env=env, timeout=600)
-    (work / "magic.log").write_text(log)
-    technology = re.search(r'Using technology "sky130A", version (\S+)', log).group(1)
-    commit = re.search(r"/versions/([0-9a-f]{40})/", str(pdk.resolve()))
+def open_pdks_commit(pdk):
+    sources = pdk / "SOURCES"
+    if sources.is_file():
+        for line in sources.read_text().splitlines():
+            match = re.fullmatch(r"open_pdks\s+([0-9a-fA-F]{40})", line.strip())
+            if match:
+                return match.group(1).lower()
+    nodeinfo = pdk / ".config/nodeinfo.json"
+    if nodeinfo.is_file():
+        commit = json.loads(nodeinfo.read_text()).get("commit", {}).get("open_pdks")
+        if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            return commit.lower()
+    raise ValueError(f"missing open_pdks commit in {sources} or {nodeinfo}")
 
+
+def magic_numbers(ext, spice):
     # Capacitances from the `.ext` file of `extract all`, in attofarads: a
     # `node` line holds a net's capacitance to the substrate, a `cap` line
     # one coupling. (With `extresist` on, the SPICE file's node capacitances
     # hold the couplings a second time, so they are not used.)
-    ext = (work / "COMPARE.ext").read_text()
-    scale = re.search(r"^scale \S+ (\S+) ", ext, re.M).group(1)
-    assert scale == "1", f"capacitance scale {scale}"
+    scale = re.search(r"^scale \S+ (\S+) ", ext, re.M)
+    if not scale or scale.group(1) != "1":
+        raise ValueError("expected a Magic capacitance scale of 1 aF")
     ground, coupling = {}, {}
     for name, value in re.findall(r'^node "([^"]+)" \S+ (\S+)', ext, re.M):
         ground[net_of(name)] = float(value)
@@ -230,20 +232,24 @@ def run_magic(work):
     # Resistances from the SPICE file with `extresist` on. Magic 8.3.683
     # writes the resistor of a two-port net once from each port: identical
     # cards are counted once.
-    cards = re.findall(r"^R\d+ (\S+) (\S+) (\S+)$", (work / "r.spice").read_text(), re.M)
+    cards = [line.split()[1:] for line in spice.splitlines() if line.startswith("R")]
     resistance = {}
     for a, b, value in cards:
         net = net_of(a)
-        assert {a, b} == {net + "_a", net + "_b"}, f"an internal node: {a} {b}"
-        assert resistance.setdefault(net, float(value)) == float(value), net
-    assert set(resistance) == set(ground), "a net without a resistance"
+        if {a, b} != {net + "_a", net + "_b"}:
+            raise ValueError(f"unexpected resistor ports {a} and {b}")
+        ohm = float(value)
+        if net in resistance and resistance[net] != ohm:
+            raise ValueError(f"conflicting resistances for {net}: {resistance[net]} and {ohm}")
+        resistance[net] = ohm
+    expected = {net_of(name) for name, _, _ in PINS}
+    for quantity, values in [("ground capacitance", ground), ("resistance", resistance)]:
+        if values.keys() != expected:
+            raise ValueError(f"unexpected net coverage for {quantity}: "
+                             f"missing {sorted(expected - values.keys())}, "
+                             f"extra {sorted(values.keys() - expected)}")
 
     return {
-        "magic_version": output(["magic", "--version"]).strip(),
-        "technology": "sky130A.tech of open_pdks, version " + technology,
-        "open_pdks_commit": commit.group(1) if commit else None,
-        "command": "magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc",
-        "settings_tcl": TCL.splitlines(),
         "resistor_cards": [" ".join(card) for card in cards],
         "ground_capacitance_af": dict(sorted(ground.items())),
         "coupling_capacitance_af": dict(sorted(coupling.items())),
@@ -251,8 +257,55 @@ def run_magic(work):
     }
 
 
+def run_magic(work):
+    pdk_root = pathlib.Path(os.environ.get("PDK_ROOT", pathlib.Path.home() / ".ciel")).resolve()
+    pdk = pdk_root / "sky130A"
+    rcfile = pdk / "libs.tech/magic/sky130A.magicrc"
+    commit = open_pdks_commit(pdk)
+    work.mkdir(parents=True, exist_ok=True)
+    if any(work.iterdir()):
+        sys.exit(f"{work} is not empty")
+    (work / GDS.name).write_bytes(GDS.read_bytes())
+    command = ["magic", "-dnull", "-noconsole", "-rcfile", str(rcfile)]
+    env = dict(os.environ, PDK_ROOT=str(pdk_root), PDKPATH=str(pdk))
+    log = output(command, input=TCL, cwd=work, env=env, timeout=600)
+    (work / "magic.log").write_text(log)
+    technology = re.search(r'Using technology "sky130A", version (\S+)', log).group(1)
+    return {
+        "magic_version": output(["magic", "--version"]).strip(),
+        "technology": "sky130A.tech of open_pdks, version " + technology,
+        "open_pdks_commit": commit,
+        "command": "magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc",
+        "settings_tcl": TCL.splitlines(),
+        **magic_numbers((work / "COMPARE.ext").read_text(), (work / "r.spice").read_text()),
+    }
+
+
 def relative(path):
     return str(path.relative_to(ROOT))
+
+
+def pex_numbers(summary):
+    nets = {net["name"]: net for net in summary["nets"]}
+    ground, coupling, resistance = {}, {}, {}
+    for name, net in nets.items():
+        measurement = net["resistance_ohm"][0]
+        this = net_of(measurement["a"])
+        ground[this] = net["ground_capacitance_f"] * 1e18
+        resistance[this] = measurement["ohm"]
+        for other, farads in net["coupling_capacitance_f"].items():
+            reverse = nets[other]["coupling_capacitance_f"].get(name)
+            if reverse is None or reverse != farads:
+                raise ValueError(f"nonreciprocal coupling {name} / {other}: {farads} and {reverse}")
+            if name <= other:
+                other_net = net_of(nets[other]["resistance_ohm"][0]["a"])
+                coupling[pair(this, other_net)] = farads * 1e18
+    return {
+        "panels": summary["panels"],
+        "ground_capacitance_af": dict(sorted(ground.items())),
+        "coupling_capacitance_af": dict(sorted(coupling.items())),
+        "resistance_ohm": dict(sorted(resistance.items())),
+    }
 
 
 def run_pex(binary, work):
@@ -263,23 +316,9 @@ def run_pex(binary, work):
         options = options + COMMON
         output([str(binary), "--layout", str(GDS), "--layer-map", str(MAP),
                 "--stackup", str(STACKUP), "--json", str(summary)] + options)
-        summary = json.loads(summary.read_text())
-        names = {
-            net["name"]: net_of(net["resistance_ohm"][0]["a"]) for net in summary["nets"]
-        }
-        ground, coupling, resistance = {}, {}, {}
-        for net in summary["nets"]:
-            this = names[net["name"]]
-            ground[this] = net["ground_capacitance_f"] * 1e18
-            resistance[this] = net["resistance_ohm"][0]["ohm"]
-            for other, value in net["coupling_capacitance_f"].items():
-                coupling[pair(this, names[other])] = value * 1e18
         runs[name] = {
             "options": " ".join(options),
-            "panels": summary["panels"],
-            "ground_capacitance_af": dict(sorted(ground.items())),
-            "coupling_capacitance_af": dict(sorted(coupling.items())),
-            "resistance_ohm": dict(sorted(resistance.items())),
+            **pex_numbers(json.loads(summary.read_text())),
         }
     return {
         "command": f"pex --layout {relative(GDS)} --layer-map {relative(MAP)} "

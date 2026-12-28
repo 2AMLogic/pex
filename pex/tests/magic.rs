@@ -54,7 +54,8 @@
 //! *Couplings below 10 aF, many reported by `pex` alone, the rest many
 //! times Magic's: range.* The dense solve gives every pair of conductors a
 //! coupling, at any distance; Magic's fitted rules reach only so far.
-//! Every pair that `pex` alone reports is more than 9 µm apart. The pairs
+//! The closest pair that `pex` alone reports is `plate`–`stk` at 8.0 µm
+//! edge to edge, followed by `over`–`stk` at 8.9 µm. The pairs
 //! between `xb` and `cpa`, `cpb`, `over` and `plate`, 4.5 to 5.8 µm apart,
 //! are 0.03 to 0.8 aF in Magic and 4 to 5.7 aF in `pex`. Each is below
 //! 1 % of either net's total.
@@ -146,30 +147,37 @@ impl Numbers {
     /// The summary of the `pex` command; a net is the name of its pins
     /// without their `_a` or `_b`.
     fn summary(value: &Value) -> Self {
-        let nets = value["nets"].as_array().unwrap();
-        let names: BTreeMap<&str, &str> = nets
+        fn pin_net(net: &Value) -> &str {
+            let pin = net["resistance_ohm"][0]["a"].as_str().unwrap();
+            pin.rsplit_once('_').unwrap().0
+        }
+        let nets: BTreeMap<_, _> = value["nets"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|net| {
-                let pin = net["resistance_ohm"][0]["a"].as_str().unwrap();
-                (
-                    net["name"].as_str().unwrap(),
-                    pin.rsplit_once('_').unwrap().0,
-                )
-            })
+            .map(|net| (net["name"].as_str().unwrap(), net))
             .collect();
         let mut numbers = Self::default();
-        for net in nets {
-            let name = names[net["name"].as_str().unwrap()];
+        for (&id, &net) in &nets {
+            let name = pin_net(net);
             let farads = net["ground_capacitance_f"].as_f64().unwrap();
             numbers.ground.insert(name.into(), farads * 1e18);
             let ohm = net["resistance_ohm"][0]["ohm"].as_f64().unwrap();
             numbers.resistance.insert(name.into(), ohm);
             for (other, farads) in net["coupling_capacitance_f"].as_object().unwrap() {
-                let mut pair = [name, names[other.as_str()]];
-                pair.sort_unstable();
-                numbers
-                    .coupling
-                    .insert(pair.join("-"), farads.as_f64().unwrap() * 1e18);
+                let neighbor = nets[other.as_str()];
+                let other_name = pin_net(neighbor);
+                let farads = farads.as_f64().unwrap();
+                assert_eq!(
+                    neighbor["coupling_capacitance_f"][id].as_f64(),
+                    Some(farads),
+                    "nonreciprocal coupling {name} / {other_name}"
+                );
+                if name <= other_name {
+                    numbers
+                        .coupling
+                        .insert(format!("{name}-{other_name}"), farads * 1e18);
+                }
             }
         }
         numbers
@@ -226,6 +234,33 @@ impl Numbers {
             })
             .collect()
     }
+}
+
+fn two_net_summary(forward: Value, reverse: Value) -> Value {
+    serde_json::json!({"nets": [
+        {"name": "n1", "resistance_ohm": [{"a": "cpa_a", "ohm": 1.0}],
+         "ground_capacitance_f": 0.0, "coupling_capacitance_f": forward},
+        {"name": "n2", "resistance_ohm": [{"a": "cpb_a", "ohm": 1.0}],
+         "ground_capacitance_f": 0.0, "coupling_capacitance_f": reverse}
+    ]})
+}
+
+#[test]
+#[should_panic(expected = "nonreciprocal coupling")]
+fn one_sided_coupling_fails_the_comparison() {
+    Numbers::summary(&two_net_summary(
+        serde_json::json!({}),
+        serde_json::json!({"n1": 1e-18}),
+    ));
+}
+
+#[test]
+#[should_panic(expected = "nonreciprocal coupling")]
+fn unequal_couplings_fail_the_comparison() {
+    Numbers::summary(&two_net_summary(
+        serde_json::json!({"n2": 2e-18}),
+        serde_json::json!({"n1": 1e-18}),
+    ));
 }
 
 fn fixture(name: &str) -> PathBuf {
