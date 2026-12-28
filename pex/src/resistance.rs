@@ -137,9 +137,10 @@
 //! `cargo test --test geode_conduction -- --nocapture` holds the two-terminal
 //! resistance of [`extract`] and of [`extract_multilayer`] to the
 //! direct-current field solutions of `geode-fem` for the shapes the closed
-//! forms above do not settle: an L bend, a slotted plate and two sheets
-//! joined by one via. The reference is
-//! `pex/tests/fixtures/geode-conduction.json`: a straight bar and the three
+//! forms above do not settle: an L bend, a slotted plate, the taper, an
+//! oblique jog, and two sheets joined by one via or by an array of six cuts.
+//! The reference is
+//! `pex/tests/fixtures/geode-conduction.json`: a straight bar and the six
 //! cases solved with `geode` 0.10.0 (`c41377e32136`) outside the test
 //! suite, each on five meshes of linear tetrahedra, 1 to 1/16 µm in the
 //! plane of a sheet 0.5 µm thick and one element through it, at `R_sq` 0.03
@@ -148,7 +149,9 @@
 //! program and derives the reference and its error from the committed
 //! series. Lengths are micrometres and resistances ohms; every terminal is a
 //! full-thickness end contact at its potential and every other boundary is
-//! insulating. The straight bar reads `R_sq L / W` on every mesh within
+//! insulating. The meshes of the taper and the jog are mapped onto the
+//! trace, so their nodes lie on the slanted edges: no edge is meshed as
+//! steps. The straight bar reads `R_sq L / W` on every mesh within
 //! 1e-9, relative.
 //!
 //! | Case | Geometry (µm) | Cells | `pex` | `geode-fem` | Difference | `pex` error | Reference error |
@@ -156,18 +159,36 @@
 //! | Bend | legs 60 by 10 | 1100, 4400, 17600, 70400 | 0.3167914 | 0.3167615 | +0.0094 % | 0.029 % | 0.0030 % |
 //! | Slotted | 40 by 10, two 20 by 1 slots | 360, 1440, 5760, 23040 | 0.1357818 | 0.1357421 | +0.029 % | 0.090 % | 0.014 % |
 //! | Via | two strips 10 wide, one cut of 4 by 4 and 0.1 ohm | 800, 3200, 12800, 51200 | 0.2722028 | 0.2716950 | +0.19 % | 0.36 % | 0.0060 % |
+//! | Via array | 2 by 3 cuts of 2 by 2 and 0.05 ohm, lower strip 16 by 10, upper sheet 12 by 16 | 1408, 5632, 22528, 90112 | 0.0436507 | 0.0433219 | +0.76 % | 1.45 % | 0.066 % |
+//! | Taper | 24 long, 4 to 10 wide | 192, 720, 2784, 10944 | 0.1104490 | 0.1104891 | -0.036 % | 0.067 % | 0.0003 % |
+//! | Oblique jog | 5 tall, 10 lead, 20 by 15 slant (36.87°), 10 lead | 230, 860, 3320, 13040 | 0.3016454 | 0.3032650 | -0.53 % | 1.03 % | 0.0035 % |
 //!
 //! Every case is held to the sum of the two errors, `abs(R_pex - R_ref) <=
 //! error_pex + error_ref` in ohms, and neither error is read off the
-//! difference. On cells of 1, 1/2, 1/4 and 1/8 µm, each resistance drop
-//! must be at least 1.5 times the next. If this rate continues, the remaining
-//! geometric tail is at most twice the last drop, the reported `pex` error.
+//! difference. On cells of 1, 1/2, 1/4 and 1/8 µm (1/2 to 1/16 µm for the
+//! array), each resistance change must have the same sign as, and be at
+//! least 1.5 times, the next. If this rate continues, the remaining
+//! geometric tail is at most twice the last change, the reported `pex` error.
 //! The reference extrapolates the finest three meshes at their observed
-//! order, 1.2 to 1.4. Its error is the distance that extrapolation travelled
+//! order, 1.2 to 1.4, and 1.7 to 1.8 on the taper and the jog. Its error is the distance that extrapolation travelled
 //! plus the change of the extrapolated value under
-//! one more step. As found, `pex` lies above the reference in every case,
-//! within the sum: at 30 % of its bound on the bend, 28 % on the slotted
-//! plate and 51 % on the via.
+//! one more step. As found, every case is within the sum. `pex` lies above
+//! the reference at 30 % of its bound on the bend, 28 % on the slotted
+//! plate, 51 % on the via and 50 % on the array, and below it at 54 % on
+//! the taper and 52 % on the jog, where it converges from below as on the
+//! rotated bars.
+//!
+//! The six cuts of the array carry unequal shares of the current, and each
+//! share is held to the sum of its own two errors, both taken as for a
+//! resistance. The `pex` error uses the three finest meshes: with the 1/2 µm
+//! mesh the changes of the last cut shrink by only 1.35 at the first step.
+//!
+//! | Cut centre (µm) | (24, 3) | (28, 3) | (32, 3) | (24, 7) | (28, 7) | (32, 7) |
+//! |-----------------|---------|---------|---------|---------|---------|---------|
+//! | `pex` share | 0.1989036 | 0.1304946 | 0.1036062 | 0.2451621 | 0.1746909 | 0.1471427 |
+//! | `geode-fem` share | 0.1984908 | 0.1313155 | 0.1047667 | 0.2436158 | 0.1744924 | 0.1473188 |
+//! | Difference | +0.0004127 | -0.0008209 | -0.0011605 | +0.0015463 | +0.0001985 | -0.0001761 |
+//! | Bound | 0.0007735 | 0.0016070 | 0.0022498 | 0.0030058 | 0.0003957 | 0.0003205 |
 //!
 //! The via is solved as the three two-terminal problems the landing model
 //! of [`extract_multilayer`] is made of: each sheet from its terminal to the
@@ -179,9 +200,13 @@
 //! footprint walls on the same 1/8 µm mesh changes the path by 0.000469 ohm.
 //! The wall-contact path has a refinement error of 0.000120 ohm. The test
 //! requires their sum to fit the stitched path's 0.000984 ohm mesh estimate.
-//! Three negative controls exercise the comparison using the slotted plate
-//! with its slots filled in, and the via with a cut of half the width and
-//! with the barrel at twice its resistance. The method is documented in
+//! Each cut of the array has its own landings, and the oracle solves its
+//! sheets with each footprint's walls as a separate terminal.
+//! Six negative controls are refused: the slotted plate with its slots
+//! filled in, the via with a cut of half the width and with the barrel at
+//! twice its resistance, the array with every barrel at twice its resistance
+//! (its cut shares too), a straight bar of the taper's length and mean
+//! width, and the jog rising 12 µm instead of 15. The method is documented in
 //! `pex/tests/geode_conduction.rs`.
 //!
 //! # Resolution
