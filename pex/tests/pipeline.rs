@@ -37,19 +37,21 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::Instant;
 
 mod common;
 
+#[path = "common/acceptance.rs"]
+mod acceptance;
 #[path = "common/network.rs"]
 mod network;
 #[path = "common/openroad.rs"]
 mod openroad;
 
+use acceptance::{close, options, schur, Directory};
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
-use network::{capacitance, check_invariants, conductance, index, solve_dense};
+use network::{capacitance, check, index};
 use openroad::{liberty, openroad_output, openroad_version, LEF};
 use pex::capacitance::{
     mesh as cut_panels, solve_windowed, Boundary, Medium, SolveControl, SurfaceConvention,
@@ -263,22 +265,6 @@ const STACKUP_JSON: &str = r#"{ "dielectrics": [], "conductors": [
     "vias": [ { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 2.0, "cut_width_um": 1.0 } ]
   }"#;
 
-/// Finite-thickness surfaces, panels and cells of at most 1 µm, the design
-/// `top`, no reduction.
-fn options() -> Options {
-    Options {
-        panels: pex::capacitance::MeshControl {
-            max_edge_um: 1.0,
-            edge_grading: 0,
-        },
-        sheets: pex::resistance::MeshControl {
-            max_cell: 1000.0,
-            regions: Vec::new(),
-        },
-        ..Options::default()
-    }
-}
-
 fn dielectric() -> Dielectric {
     Dielectric::Homogeneous(Medium {
         epsilon_r: EPSILON_R,
@@ -297,34 +283,6 @@ fn model() -> Extraction {
 
 // The oracles.
 
-/// The direct-current conductance matrix among the `pins` of `network`,
-/// by node index: the Schur complement of its nodal conductance matrix
-/// over every other node, ground neither a pin nor eliminated.
-fn schur(network: &Network, ports: &[usize]) -> Vec<Vec<f64>> {
-    let g = conductance(network);
-    let internal: Vec<usize> = (0..network.nodes().len())
-        .filter(|k| !ports.contains(k))
-        .collect();
-    let matrix: Vec<Vec<f64>> = internal
-        .iter()
-        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
-        .collect();
-    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
-    for (c, &p) in ports.iter().enumerate() {
-        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
-        let x = solve_dense(&matrix, &rhs);
-        for (r, &q) in ports.iter().enumerate() {
-            result[r][c] = g[q][p]
-                - internal
-                    .iter()
-                    .zip(&x)
-                    .map(|(&i, &v)| g[q][i] * v)
-                    .sum::<f64>();
-        }
-    }
-    result
-}
-
 /// The indices of the `names` in `network`.
 fn pin_indices(network: &Network, names: &[&str]) -> Vec<usize> {
     names.iter().map(|name| index(network, name)).collect()
@@ -333,29 +291,6 @@ fn pin_indices(network: &Network, names: &[&str]) -> Vec<usize> {
 /// The largest absolute entry of `matrix`.
 fn largest(matrix: &[Vec<f64>]) -> f64 {
     matrix.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
-}
-
-/// Checks a network against the invariants within `1e-12` of its largest
-/// element of each kind.
-fn check(network: &Network) {
-    let scale = |conductance: bool| {
-        network
-            .elements()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    (conductance, e.kind),
-                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
-                )
-            })
-            .map(|e| e.kind.value())
-            .fold(0.0, f64::max)
-    };
-    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
-}
-
-fn close(actual: f64, expected: f64, relative: f64) -> bool {
-    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
 }
 
 /// The net of the summary by name.
@@ -2236,11 +2171,9 @@ fn opensta_reads_one_pin_nets_without_a_warning() {
 
 // The command.
 
-/// A private directory under the system temporary directory, holding the
-/// model and the stackup in their JSON forms, removed when dropped.
-struct Directory(PathBuf);
-
 impl Directory {
+    /// A directory holding the model and the stackup in their JSON forms,
+    /// among others.
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pex-cli-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2250,34 +2183,6 @@ impl Directory {
         fs::write(dir.join("stratified.json"), stratified_stackup()).unwrap();
         fs::write(dir.join("stackup.txt"), STACKUP_JSON).unwrap();
         Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.path(name).exists()
-    }
-
-    /// Runs the command with `args` in the directory and returns its
-    /// status and its standard error.
-    fn pex(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
