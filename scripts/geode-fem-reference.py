@@ -14,6 +14,12 @@ of the box grounded and once with them left natural.  Lengths are
 micrometres, capacitances farads.  `--oracle-check` refuses a `geode` that
 is not the commit the fixture was made with; `--cases`, `--only` and
 `--keep` serve a partial run and are not used for the committed fixture.
+
+The first three cases are drawn against hand-written stacks.  The `sky130`
+cases are drawn against the committed stackup `pex/tests/fixtures/sky130-
+stackup.toml`: their dielectrics are read from that file, and the heights
+of their wires from its conductor layers, so that `pex` and `geode` solve
+one stack.  The open half-space above the top slab of the file is air.
 """
 
 import argparse
@@ -24,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 
 OXIDE = 3.9
 AIR = 1.0
@@ -62,6 +69,74 @@ CASES = [
     },
 ]
 
+# The SKY130 stackup the `sky130` cases are drawn against, read with the
+# standard library alone so that the fixture and `pex` load one file.
+STACKUP = "pex/tests/fixtures/sky130-stackup.toml"
+
+
+def sky130():
+    """The stackup file: its conductor layers by name and its dielectrics
+    as `[z_bottom, z_top, eps_r]`, closed at the top of the last slab, with
+    air above it as the slab that reaches the top of the box."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, STACKUP), "rb") as handle:
+        stackup = tomllib.load(handle)
+    layers = {layer["name"]: layer for layer in stackup["conductors"]}
+    slabs = sorted(stackup["dielectrics"], key=lambda slab: slab["z_bottom_um"])
+    dielectrics = [[slab["z_bottom_um"], slab["z_bottom_um"] + slab["thickness_um"],
+                    slab["epsilon_r"]] for slab in slabs]
+    dielectrics.append([dielectrics[-1][1], None, AIR])
+    return layers, dielectrics
+
+
+# The boxes and meshes of the sky130 cases.  Their wires are 1 um wide and
+# 0.36 thick, so a mesh needs to be twice as fine as on the 1 um thick wires
+# above to resolve the same fraction of a width, and their wires are 3 um
+# long to keep the finest mesh near the count of degrees of freedom of the
+# committed ones.  The stack reaches 11.8834 um and must stay below the top
+# wall, so the near box is taller.
+SKY130_BOXES = [
+    {"name": "near", "margin": 5.0, "top": 13.0},
+    {"name": "far", "margin": 20.0, "top": 20.0},
+]
+SKY130_MESHES = [
+    {"name": "coarse", "size": 0.2, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+    {"name": "medium", "size": 0.1, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+    {"name": "fine", "size": 0.05, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+]
+
+
+def sky130_cases():
+    """Three cases drawn on the conductor layers of the stackup file, each
+    wire taking its heights from its layer: two met1 wires side by side, a
+    met2 wire crossing a met1 wire, and a met1 wire between two neighbours.
+    Every wire is 1 um wide and 3 um long."""
+    layers, dielectrics = sky130()
+
+    def wire(layer, x0, y0, x1, y1):
+        bottom = layers[layer]["z_bottom_um"]
+        return [float(x0), float(y0), float(x1), float(y1),
+                bottom, bottom + layers[layer]["thickness_um"]]
+
+    common = {"stackup": STACKUP, "dielectrics": dielectrics,
+              "boxes": SKY130_BOXES, "meshes": SKY130_MESHES}
+    return [
+        dict(common,
+             name="sky130-parallel-met1",
+             description="two met1 wires 1 um wide, 1 um apart and 3 um long on the SKY130 stack",
+             wires={"left": wire("met1", 0, 0, 3, 1), "right": wire("met1", 0, 2, 3, 3)}),
+        dict(common,
+             name="sky130-crossing-met1-met2",
+             description="a met1 wire and a met2 wire, 1 um wide and 3 um long, crossing at right angles",
+             wires={"along_x": wire("met1", 0, 2, 3, 3), "along_y": wire("met2", 1, 0, 2, 3)}),
+        dict(common,
+             name="sky130-neighbours-met1",
+             description="a met1 wire between two met1 neighbours, 1 um wide, 1 um apart and 3 um long",
+             wires={"left": wire("met1", 0, 0, 3, 1), "middle": wire("met1", 0, 2, 3, 3),
+                    "right": wire("met1", 0, 4, 3, 5)}),
+    ]
+
+
 # The outer box: `margin` is the lateral distance from the wires to the
 # side walls, `top` the height of the top wall over the ground plane.
 BOXES = [
@@ -70,14 +145,13 @@ BOXES = [
 ]
 
 # The meshes, coarse to fine: `size` is the target on the wires and within
-# `near` of them, `size_max` the size reached at `far` from every conductor.
+# `near_distance` of them, `size_max` the size reached at `far_distance`
+# from every conductor.
 MESHES = [
-    {"name": "coarse", "size": 0.4, "size_max": 4.0},
-    {"name": "medium", "size": 0.2, "size_max": 4.0},
-    {"name": "fine", "size": 0.1, "size_max": 4.0},
+    {"name": "coarse", "size": 0.4, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+    {"name": "medium", "size": 0.2, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+    {"name": "fine", "size": 0.1, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
 ]
-NEAR = 1.0
-FAR = 3.0
 
 # The ground plane of the natural-walls box is a zero-thickness sheet at
 # `z = 0` over a dead dielectric of thickness `UNDER`, ending `GAP` short of
@@ -118,7 +192,7 @@ def layout(case, box, mesh, walls):
         # The ground plane is a sheet of its own: the outer walls, the
         # bottom one included, are left out of `ground`.
         dielectrics.append({"name": "under", "z_bottom": -UNDER,
-                            "thickness": UNDER, "eps_r": [OXIDE, 0.0]})
+                            "thickness": UNDER, "eps_r": [case["dielectrics"][0][2], 0.0]})
         margin = GAP
         conductors.append({
             "name": "gnd",
@@ -155,16 +229,16 @@ def layout(case, box, mesh, walls):
         "ground": ground,
         "margin": margin,
         "mesh": {"size_max": mesh["size_max"], "size_conductor": mesh["size"],
-                 "near_distance": NEAR, "far_distance": FAR},
+                 "near_distance": mesh["near_distance"], "far_distance": mesh["far_distance"]},
     }
 
 
 def solve_case(case, geode, gmsh, work, threads, only=None, keep=False):
     """Every run of one case: box, walls and mesh."""
     runs = []
-    for box in BOXES:
+    for box in case.get("boxes", BOXES):
         for walls in ("grounded", "natural"):
-            for mesh in MESHES:
+            for mesh in case.get("meshes", MESHES):
                 stem = f"{case['name']}-{box['name']}-{walls}-{mesh['name']}"
                 if only and stem not in only:
                     continue
@@ -242,15 +316,15 @@ def main():
         "oracle": dict(ORACLE, git_sha=match, version_reported=version,
                        mesher_version=gmsh_version.stdout.strip()),
         "units": {"length": "um", "capacitance": "F"},
-        "boxes": BOXES,
-        "meshes": [dict(m, near_distance=NEAR, far_distance=FAR) for m in MESHES],
         "natural_walls": {"under": UNDER, "gap": GAP},
         "cases": [],
     }
-    for case in CASES:
+    for case in CASES + sky130_cases():
         if args.cases and case["name"] not in args.cases:
             continue
         record = {k: v for k, v in case.items()}
+        record.setdefault("boxes", BOXES)
+        record.setdefault("meshes", MESHES)
         record["runs"] = solve_case(case, args.geode, args.gmsh, args.work,
                                     args.threads, args.only, args.keep)
         fixture["cases"].append(record)

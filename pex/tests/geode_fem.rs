@@ -79,29 +79,91 @@ use pex::resistance::Point;
 use pex::stackup::Stackup;
 use serde::Deserialize;
 
-/// Relative permittivity of the oxide that embeds the wires of every
-/// case and, in all but the stratified case, fills the half-space over
-/// the ground plane.
+/// Relative permittivity of the oxide that embeds the wires of the first
+/// three cases and, in all but the stratified one, fills the half-space
+/// over the ground plane.
 const OXIDE: f64 = 3.9;
 
-/// Relative permittivity of the open half-space above the oxide of the
-/// stratified case.
+/// Relative permittivity of the open half-space above the top slab of
+/// the stratified cases: air over the oxide, air over the polyimide.
 const AIR: f64 = 1.0;
 
 /// The factor the last change of a panel refinement series is multiplied
 /// by to bound what is left of its convergence.
 const PANEL_SAFETY: f64 = 2.0;
 
-/// Integral tolerance of the stratified solve.
+/// Integral tolerance of the stratified solve of the two-dielectric case.
 const STRATIFIED_TOLERANCE: f64 = 1e-4;
+
+/// Integral tolerance of the stratified solve of the SKY130 cases, whose
+/// ten slabs take the spectral quadrature to `k = 48 / 0.175` per micrometre
+/// and make each panel pair several times as costly.
+const SKY130_TOLERANCE: f64 = 1e-3;
 
 /// Length of a database unit in micrometres.
 const DBU_UM: f64 = 0.001;
 
+/// The committed stackup the SKY130 cases are drawn against, relative to
+/// the root of the repository, as the fixture names it.
+const SKY130_STACKUP: &str = "pex/tests/fixtures/sky130-stackup.toml";
+
+/// The SKY130 cases: the conductor layer of the stackup each wire is drawn
+/// on, its terminal and its rectangle `[x0, y0, x1, y1]` in micrometres.
+fn sky130(case: &str) -> Option<Vec<(&'static str, &'static str, [f64; 4])>> {
+    let wire = |layer, terminal, x0, y0, x1, y1| (layer, terminal, [x0, y0, x1, y1]);
+    match case {
+        "sky130-parallel-met1" => Some(vec![
+            wire("met1", "left", 0.0, 0.0, 3.0, 1.0),
+            wire("met1", "right", 0.0, 2.0, 3.0, 3.0),
+        ]),
+        "sky130-crossing-met1-met2" => Some(vec![
+            wire("met1", "along_x", 0.0, 2.0, 3.0, 3.0),
+            wire("met2", "along_y", 1.0, 0.0, 2.0, 3.0),
+        ]),
+        "sky130-neighbours-met1" => Some(vec![
+            wire("met1", "left", 0.0, 0.0, 3.0, 1.0),
+            wire("met1", "middle", 0.0, 2.0, 3.0, 3.0),
+            wire("met1", "right", 0.0, 4.0, 3.0, 5.0),
+        ]),
+        _ => None,
+    }
+}
+
+fn sky130_stackup() -> Stackup {
+    Stackup::from_toml(include_str!("fixtures/sky130-stackup.toml")).unwrap()
+}
+
 /// The wires of a case in micrometres, `(name, [x0, y0, x1, y1, z_bottom,
 /// z_top])`, over the ground plane at `z = 0`: the numbers the fixture
-/// records, which [`the_fixture_draws_the_cases_of_this_file`] holds.
+/// records, which [`the_fixture_draws_the_cases_of_this_file`] holds. The
+/// SKY130 wires take their heights from the conductor layers of the
+/// committed stackup.
 fn wires(case: &str) -> Vec<(&'static str, [f64; 6])> {
+    if let Some(wires) = sky130(case) {
+        let stackup = sky130_stackup();
+        return wires
+            .into_iter()
+            .map(|(layer, name, [a, b, c, d])| {
+                let conductor = stackup
+                    .conductors
+                    .iter()
+                    .find(|conductor| conductor.name == layer)
+                    .unwrap();
+                let bottom = conductor.z_bottom_um;
+                (
+                    name,
+                    [
+                        a,
+                        b,
+                        c,
+                        d,
+                        bottom,
+                        bottom + conductor.thickness_um,
+                    ],
+                )
+            })
+            .collect();
+    }
     match case {
         "parallel" | "parallel-dielectric" => vec![
             ("left", [0.0, 0.0, 10.0, 1.0, 0.5, 1.0]),
@@ -116,9 +178,26 @@ fn wires(case: &str) -> Vec<(&'static str, [f64; 6])> {
 }
 
 /// The dielectric slabs of a case above the ground plane, `(z_bottom,
-/// z_top, epsilon_r)`; the oxide fills the half-space where there is
-/// none.
+/// z_top, epsilon_r)`, closed at their top; the air of the stratified
+/// cases above them is the open half-space. The SKY130 slabs are the
+/// dielectrics of the committed stackup, in increasing height.
 fn dielectrics(case: &str) -> Vec<(f64, f64, f64)> {
+    if sky130(case).is_some() {
+        let stackup = sky130_stackup();
+        let mut slabs: Vec<_> = stackup
+            .dielectrics
+            .iter()
+            .map(|slab| {
+                (
+                    slab.z_bottom_um,
+                    slab.z_bottom_um + slab.thickness_um,
+                    slab.epsilon_r,
+                )
+            })
+            .collect();
+        slabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return slabs;
+    }
     match case {
         "parallel" | "crossing" => Vec::new(),
         "parallel-dielectric" => vec![(0.0, 1.0, OXIDE)],
@@ -142,10 +221,48 @@ fn model(case: &str) -> Model {
     }
 }
 
+/// The integral tolerance of a case's stratified solve.
+fn tolerance(case: &str) -> f64 {
+    if sky130(case).is_some() {
+        SKY130_TOLERANCE
+    } else {
+        STRATIFIED_TOLERANCE
+    }
+}
+
 /// The stackup of the wires of a case, one conductor layer each, and of
 /// its dielectric slabs. With `exchange`, the two conductor layers swap
-/// their heights, each keeping its thickness.
+/// their heights, each keeping its thickness. The SKY130 cases take the
+/// committed stackup as it is, `exchange` apart.
 fn stackup(case: &str, exchange: bool) -> Stackup {
+    if sky130(case).is_some() {
+        let mut stackup = sky130_stackup();
+        if exchange {
+            let (first, second) = {
+                let mut layers = stackup
+                    .conductors
+                    .iter()
+                    .filter(|conductor| {
+                        sky130(case)
+                            .unwrap()
+                            .iter()
+                            .any(|(layer, _, _)| *layer == conductor.name)
+                    })
+                    .map(|conductor| conductor.z_bottom_um)
+                    .collect::<Vec<_>>();
+                layers.sort_by(f64::total_cmp);
+                (layers[0], layers[layers.len() - 1])
+            };
+            for conductor in &mut stackup.conductors {
+                if (conductor.z_bottom_um - first).abs() < 1e-9 {
+                    conductor.z_bottom_um = second;
+                } else if (conductor.z_bottom_um - second).abs() < 1e-9 {
+                    conductor.z_bottom_um = first;
+                }
+            }
+        }
+        return stackup;
+    }
     let wires = wires(case);
     // The keys of the root table come before any `[[table]]` of it.
     let mut text = String::from("vias = []\n");
@@ -183,10 +300,14 @@ fn dbu(um: f64) -> i64 {
 }
 
 fn geometry<'a>(stackup: &'a Stackup, case: &str) -> Geometry<'a> {
+    let layers: Vec<&str> = sky130(case)
+        .map(|wires| wires.iter().map(|(layer, _, _)| *layer).collect())
+        .unwrap_or_else(|| wires(case).iter().map(|(name, _)| *name).collect());
     let shapes = wires(case)
         .into_iter()
-        .map(|(name, [x0, y0, x1, y1, _, _])| Shape {
-            layer: name.to_owned(),
+        .zip(layers)
+        .map(|((name, [x0, y0, x1, y1, _, _]), layer)| Shape {
+            layer: layer.to_owned(),
             conductor: name.to_owned(),
             outline: vec![
                 Point::new(dbu(x0), dbu(y0)),
@@ -208,9 +329,10 @@ fn geometry<'a>(stackup: &'a Stackup, case: &str) -> Geometry<'a> {
 
 /// The panel refinement series of a case, coarse to fine: the largest
 /// panel edge in micrometres and the grading of the cells next to every
-/// conductor edge. The stratified case stops at 84 panels, since its
-/// wall panels are integrated pair by pair and a finer mesh takes
-/// minutes.
+/// conductor edge. The stratified cases stop early, since their wall
+/// panels are integrated pair by pair and take minutes: the pair under
+/// air at 84 panels, the SKY130 cases, whose ten slabs make a pair several
+/// times as costly, at even cells of 1.5 and 1 µm on wires 3 µm long.
 fn series(case: &str) -> Vec<MeshControl> {
     let graded = |max_edge_um, edge_grading| MeshControl {
         max_edge_um,
@@ -219,6 +341,7 @@ fn series(case: &str) -> Vec<MeshControl> {
     match case {
         "parallel" | "crossing" => vec![graded(0.5, 1), graded(0.5, 2), graded(0.5, 3)],
         "parallel-dielectric" => vec![graded(2.0, 0), graded(1.0, 0)],
+        _ if sky130(case).is_some() => vec![graded(1.5, 0), graded(1.0, 0)],
         _ => panic!("no case {case}"),
     }
 }
@@ -234,7 +357,7 @@ fn stratified(stackup: &Stackup) -> StratifiedMedium {
 fn solved(case: &str, panels: &PanelMesh, stackup: &Stackup) -> Maxwell {
     let integral_tolerance = match model(case) {
         Model::Homogeneous => 1e-9,
-        Model::Stratified => STRATIFIED_TOLERANCE,
+        Model::Stratified => tolerance(case),
     };
     let control = SolveControl {
         integral_tolerance,
@@ -315,6 +438,9 @@ struct Oracle {
 #[derive(Deserialize)]
 struct Case {
     name: String,
+    /// The committed stackup a SKY130 case is drawn against, which fixes
+    /// the heights of its wires and its dielectrics; absent otherwise.
+    stackup: Option<String>,
     wires: BTreeMap<String, [f64; 6]>,
     /// `[z_bottom, z_top, epsilon_r]`; the top of the slab that reaches
     /// the top of the box is absent.
@@ -594,13 +720,11 @@ fn measure(case: &str) -> Measured {
     }
     for (index, (count, maxwell)) in runs.iter().enumerate() {
         let c = &maxwell.matrix;
-        eprintln!(
-            "  pex mesh {index}, {count} panels: {:.6} {:.6} / {:.6} {:.6} fF",
-            c[0][0] * 1e15,
-            c[0][1] * 1e15,
-            c[1][0] * 1e15,
-            c[1][1] * 1e15
-        );
+        let cells: Vec<String> = c
+            .iter()
+            .flat_map(|row| row.iter().map(|value| format!("{:.6}", value * 1e15)))
+            .collect();
+        eprintln!("  pex mesh {index}, {count} panels: {} fF", cells.join(" "));
     }
     Measured { runs, rows }
 }
@@ -661,8 +785,17 @@ fn the_fixture_draws_the_cases_of_this_file() {
     assert_eq!(fixture.oracle.mesher_version, "5.0.0");
     assert_eq!(fixture.oracle.git_sha.len(), 12);
     assert_eq!(fixture.oracle.commit.len(), 40);
-    assert_eq!(fixture.cases.len(), 3);
+    assert_eq!(fixture.cases.len(), 6);
     for case in &fixture.cases {
+        assert_eq!(
+            case.stackup.is_some(),
+            sky130(&case.name).is_some(),
+            "{}",
+            case.name
+        );
+        if let Some(stackup) = &case.stackup {
+            assert_eq!(stackup, SKY130_STACKUP, "{}", case.name);
+        }
         let wires = wires(&case.name);
         assert_eq!(case.wires.len(), wires.len(), "{}", case.name);
         for (name, wire) in &wires {
@@ -774,4 +907,166 @@ fn stratified_case_is_independent_of_the_integral_tolerance() {
             "{loose:e} against {tight:e} F"
         );
     }
+}
+
+/// The committed SKY130 stackup loads and is the stack the cases solve:
+/// its conductors from li1 to met5 with the cuts between them, its slabs
+/// contiguous from the ground plane to the top of the polyimide, every
+/// conductor inside one slab, and the stratified medium resolves.
+#[test]
+fn the_sky130_stackup_loads() {
+    let stackup = sky130_stackup();
+    let names: Vec<&str> = stackup
+        .conductors
+        .iter()
+        .map(|conductor| conductor.name.as_str())
+        .collect();
+    assert_eq!(names, ["li1", "met1", "met2", "met3", "met4", "met5"]);
+    assert_eq!(stackup.vias.len(), 5);
+    assert_eq!(stackup.dielectrics.len(), 10);
+    for (conductor, gds) in stackup.conductors.iter().zip([
+        (67, 20),
+        (68, 20),
+        (69, 20),
+        (70, 20),
+        (71, 20),
+        (72, 20),
+    ]) {
+        assert_eq!(
+            (conductor.gds_layer, conductor.gds_datatype),
+            gds,
+            "{}",
+            conductor.name
+        );
+        assert!(conductor.sheet_resistance_ohm_per_sq > 0.0);
+    }
+    let met1 = stackup
+        .conductors
+        .iter()
+        .find(|conductor| conductor.name == "met1")
+        .unwrap();
+    assert_eq!(met1.z_bottom_um, 1.3761);
+    assert_eq!(met1.thickness_um, 0.36);
+    let mut slabs: Vec<_> = stackup.dielectrics.iter().collect();
+    slabs.sort_by(|a, b| a.z_bottom_um.total_cmp(&b.z_bottom_um));
+    assert_eq!(slabs[0].z_bottom_um, 0.0);
+    for pair in slabs.windows(2) {
+        assert_eq!(
+            pair[0].z_bottom_um + pair[0].thickness_um,
+            pair[1].z_bottom_um
+        );
+    }
+    for conductor in &stackup.conductors {
+        let top = conductor.z_bottom_um + conductor.thickness_um;
+        assert!(
+            slabs.iter().any(|slab| {
+                slab.z_bottom_um <= conductor.z_bottom_um
+                    && top <= slab.z_bottom_um + slab.thickness_um + 1e-12
+            }),
+            "{} is not inside one slab",
+            conductor.name
+        );
+    }
+    for via in &stackup.vias {
+        let lower = stackup
+            .conductors
+            .iter()
+            .find(|conductor| conductor.name == via.lower)
+            .unwrap();
+        let upper = stackup
+            .conductors
+            .iter()
+            .find(|conductor| conductor.name == via.upper)
+            .unwrap();
+        assert!(lower.z_bottom_um < upper.z_bottom_um, "{}", via.lower);
+    }
+    stratified(&stackup);
+}
+
+/// The SKY130 stratified solve at [`SKY130_TOLERANCE`] against
+/// [`STRATIFIED_TOLERANCE`]. Ignored by default: the tighter tolerance
+/// takes about a minute on this stack for 28 panels.
+#[test]
+#[ignore = "the tighter integral tolerance takes a minute on this stack"]
+fn sky130_stratified_solve_is_independent_of_the_integral_tolerance() {
+    let case = "sky130-parallel-met1";
+    let stackup = stackup(case, false);
+    let panels = mesh(&geometry(&stackup, case), &series(case)[1]).unwrap();
+    let medium = stratified(&stackup);
+    let loose = solve_stratified(
+        &panels,
+        &medium,
+        &SolveControl {
+            integral_tolerance: SKY130_TOLERANCE,
+            ..SolveControl::default()
+        },
+    )
+    .unwrap();
+    let tight = solve_stratified(
+        &panels,
+        &medium,
+        &SolveControl {
+            integral_tolerance: STRATIFIED_TOLERANCE,
+            ..SolveControl::default()
+        },
+    )
+    .unwrap();
+    for (loose, tight) in loose
+        .matrix
+        .iter()
+        .flatten()
+        .zip(tight.matrix.iter().flatten())
+    {
+        eprintln!("{loose:e} against {tight:e} F");
+        assert!(
+            (loose - tight).abs() <= 1e-4 * tight.abs(),
+            "{loose:e} against {tight:e} F"
+        );
+    }
+}
+
+#[test]
+fn sky130_met1_wires_side_by_side_agree_with_geode_fem() {
+    let case = "sky130-parallel-met1";
+    let measured = measure(case);
+    assert_agrees(case, &measured.rows);
+
+    // Negative control: the same wires as if one dielectric of 3.9 filled
+    // the stack, the value the interlevel oxides are quoted at.
+    let reference = reference(fixture().case(case));
+    let stackup = stackup(case, false);
+    let panels = mesh(&geometry(&stackup, case), &series(case)[1]).unwrap();
+    let uniform = solve(
+        &panels,
+        &Medium {
+            epsilon_r: OXIDE,
+            boundary: Boundary::GroundPlane { z_um: 0.0 },
+        },
+        &SolveControl::default(),
+    )
+    .unwrap();
+    let rows = compare(&uniform.matrix, &panel_errors(&measured.runs), &reference);
+    assert_refused(case, "one dielectric of 3.9", &rows);
+}
+
+#[test]
+fn sky130_met1_wire_between_neighbours_agrees_with_geode_fem() {
+    let case = "sky130-neighbours-met1";
+    let measured = measure(case);
+    assert_agrees(case, &measured.rows);
+}
+
+#[test]
+fn sky130_met1_met2_crossing_agrees_with_geode_fem() {
+    let case = "sky130-crossing-met1-met2";
+    let measured = measure(case);
+    assert_agrees(case, &measured.rows);
+
+    // Negative control: the heights of the two layers exchanged.
+    let reference = reference(fixture().case(case));
+    let stackup = stackup(case, true);
+    let panels = mesh(&geometry(&stackup, case), &series(case)[1]).unwrap();
+    let exchanged = solved(case, &panels, &stackup).matrix;
+    let rows = compare(&exchanged, &panel_errors(&measured.runs), &reference);
+    assert_refused(case, "the layers' heights exchanged", &rows);
 }
