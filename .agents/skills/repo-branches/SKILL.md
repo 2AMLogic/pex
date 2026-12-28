@@ -229,9 +229,15 @@ printf '%s %s\n' "$branch_sha" "$default_sha"
 separate shell, replace `<branch-sha>` with the first printed ID and
 `<default-sha>` with the second. For every SAFE result, keep the branch name,
 its `<branch-sha>` and its tag together through the report and confirmation.
-For a local check (5a or 5b arms 1–3), also record the full `<default-ref>`
-(`refs/heads/$default` used above) and `<default-sha>`. Use those recorded
-values at deletion.
+For a local check (5a or 5b arms 1–3), also record `<default-sha>` and the
+shell-quoted assignment this prints for the default ref (run it after the
+`default=` assignment from step 1):
+
+```bash
+git for-each-ref --shell --format='default_ref=%(refname)' "refs/heads/$default"
+```
+
+Use those recorded values at deletion.
 
 If either lookup fails, stop checking this candidate. That is **5c**: tag it
 `unverifiable: cannot resolve refs/heads/<name>` and KEEP it; 5a and every arm

@@ -34,9 +34,10 @@ establish this scope.
 Run this in one call per SAFE record, with its step 1 branch assignment, its
 original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
 `no unique commits`, `-D` for a `landed` tag). Set `<proof-source>` to
-`local` for step 5a or step 5b arms 1–3 and fill in the original
-`<default-ref>` and `<default-sha>` from the SAFE record. For a merged-PR
-verdict (arms 4 and 4b), use `forge` and leave the default placeholders alone.
+`local` for step 5a or step 5b arms 1–3, prepend the SAFE record's
+`default_ref=` assignment verbatim (like the branch assignment; never retype
+the name inside quotes) and fill in its original `<default-sha>`. For a
+merged-PR verdict (arms 4 and 4b), use `forge`; neither default value is read.
 
 ```bash
 (
@@ -57,7 +58,7 @@ verdict (arms 4 and 4b), use `forge` and leave the default placeholders alone.
   delete_flag='<delete-flag>'
   branch_sha='<branch-sha>'
   proof_source='<proof-source>'
-  default_ref='<default-ref>'
+  default_ref=${default_ref-}
   default_sha='<default-sha>'
   case $delete_flag in
     -d|-D) ;;

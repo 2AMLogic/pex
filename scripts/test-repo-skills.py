@@ -1,16 +1,20 @@
-"""Test the installed Repo Skills branch deletion and startup hooks."""
+"""Test the installed Repo Skills branch deletion, update landing and startup hooks."""
 
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DELETION = ROOT / ".claude/skills/repo/references/branches-deletion.md"
 BRANCHES = ROOT / ".claude/commands/repo/branches.md"
+LANDING = ROOT / ".claude/skills/repo/references/update-tools-landing.md"
 DEFAULT_REF = "refs/heads/main"
 TOPIC_REF = "refs/heads/topic"
 
@@ -79,9 +83,11 @@ class RepoSkillsTest(unittest.TestCase):
 
     def prune(self, topic_sha, default_sha, *, flag="-D", source="local", setup=""):
         block = bash_block(DELETION)
+        if source == "local":
+            record = bash_block(BRANCHES, "For a local check (5a or 5b arms 1–3)")
+            block = self.run_command("bash", input_text=record).stdout + block
         for name, value in {
             "branch-sha": topic_sha,
-            "default-ref": DEFAULT_REF if source == "local" else "<default-ref>",
             "default-sha": default_sha,
             "delete-flag": flag,
             "proof-source": source,
@@ -139,6 +145,69 @@ class RepoSkillsTest(unittest.TestCase):
         result = self.prune(topic_sha, "<default-sha>", source="forge")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("DELETED topic", result.stdout)
+
+    def test_default_name_with_an_apostrophe(self):
+        self.git("commit", "-qm", "Base", "--allow-empty")
+        self.git("branch", "-m", "team's-main")
+        self.git("branch", "topic")
+        self.env["default"] = "team's-main"
+        topic_sha, default_sha = self.reviewed_tips()
+        result = self.prune(topic_sha, default_sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DELETED topic", result.stdout)
+
+    def landing_run(self):
+        """One update invocation: its own checkout and private snapshot directory."""
+        land = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.git("-C", str(land), "init", "-q", "--initial-branch=main", "--template=")
+        self.git("-C", str(land), "commit", "-qm", "Base", "--allow-empty")
+        creator = self.landing_source("mktemp -d")
+        snapshot = self.run_command("bash", input_text=creator).stdout.strip()
+        self.addCleanup(shutil.rmtree, snapshot)
+        self.env.update(LAND=str(land), APPLY=str(land), DEFAULT="main", LAND_SHAPE="default", MSG="Update")
+        return land, snapshot
+
+    def landing_source(self, marker):
+        blocks = re.findall(r"```bash\n(.*?)\n *```", LANDING.read_text(encoding="utf-8"), re.S)
+        (block,) = [block for block in blocks if marker in block]
+        return textwrap.dedent(block)
+
+    def landing_block(self, snapshot, marker):
+        block = self.landing_source(marker).replace("<snapshot-dir>", snapshot)
+        return self.run_command("bash", input_text=block, check=False)
+
+    def test_overlapping_updates_keep_private_footprints(self):
+        runs = []
+        for files in (["shared-helper", "release-metadata"], ["shared-helper"]):
+            land, snapshot = self.landing_run()
+            self.landing_block(snapshot, "/pre.txt'\n")
+            for name in files:
+                (land / name).write_text("Update\n")
+            runs.append((land, snapshot, files))
+        self.assertNotEqual(runs[0][1], runs[1][1])
+        # B writes its lists between A's snapshot and A's commit.
+        for land, snapshot, _ in runs:
+            self.env.update(LAND=str(land), APPLY=str(land))
+            self.landing_block(snapshot, "comm -13").check_returncode()
+        for land, snapshot, files in runs:
+            self.env.update(LAND=str(land), APPLY=str(land))
+            self.landing_block(snapshot, 'LAND_SHAPE" = "default"').check_returncode()
+            committed = self.git("-C", str(land), "show", "--format=", "--name-only", "main")
+            self.assertEqual(sorted(committed.split()), sorted(files))
+
+    def test_landing_refuses_a_commit_that_differs_from_the_footprint(self):
+        for shape in ("default", "feature", "tooling"):
+            with self.subTest(shape=shape):
+                land, snapshot = self.landing_run()
+                base = self.git("-C", str(land), "rev-parse", "main")
+                (land / "shared-helper").write_text("Update\n")
+                self.git("-C", str(land), "add", "shared-helper")
+                Path(snapshot, "changed.txt").write_text("release-metadata\nshared-helper\n")
+                self.env["LAND_SHAPE"] = shape
+                result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("nothing was committed", result.stderr)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
 
     def session_start(self):
         config = json.loads((ROOT / ".agents/hooks.json").read_text())

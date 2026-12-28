@@ -5,21 +5,29 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
    *before* running the installer so a pre-existing dirty tree is never folded
    into the update commit (a direct update's rule; Loom's staged form needs no
-   snapshot — see below). **Use a literal, spelled-out scratch path — never a
+   snapshot — see below). **Each run of this recipe needs a private scratch
+   directory:** another update on the same host must not be able to rewrite
+   these lists. **Use its literal, spelled-out path — never a
    `$(mktemp)`-assigned shell variable — as the `>` redirect target.** In a
    Loom-managed repo the destructive-write guard denies a write whose target
    is an unexpanded shell variable outright, because it cannot statically
    resolve where the write lands (fail-closed, #4921/#4178); a literal path
    sidesteps that ambiguity entirely, so do not "clean this back up" into
-   `$pre`/`$post`/`$changed` variables for readability. Prefer the session's
-   own scratchpad directory when the agent has one; otherwise spell out a
-   `/tmp/...` path directly:
+   `$pre`/`$post`/`$changed` variables for readability.
 
-   In step 4, after confirmation and before applying each tool's update, run:
+   In step 4, after confirmation and before applying each tool's update, create
+   that tool's directory (on both the direct and the staged path):
+
+   ```bash
+   mktemp -d /tmp/update-tools.XXXXXXXX
+   ```
+
+   Replace `<snapshot-dir>` in every block below with the path it printed, and
+   keep that value through this tool's commit. Then run:
 
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
-     git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
+     git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > '<snapshot-dir>/pre.txt'
    fi
    ```
 
@@ -47,19 +55,19 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    ```bash
    if [ "$APPLY" != "$LAND" ]; then
      # Staged Loom: a fresh checkout, so its own status is the whole footprint.
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-changed.txt
+     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > '<snapshot-dir>/changed.txt'
    else
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-post.txt
+     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > '<snapshot-dir>/post.txt'
      # Paths the installer actually changed = post minus pre:
-     comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
+     comm -13 '<snapshot-dir>/pre.txt' '<snapshot-dir>/post.txt' > '<snapshot-dir>/changed.txt'
    fi
    # Stage ONLY those paths — never `git add -A`:
-   git -C "$APPLY" add -- $(cat /tmp/update-tools-changed.txt) \
+   git -C "$APPLY" add -- $(cat '<snapshot-dir>/changed.txt') \
      || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
    ```
 
    Stage **only** those paths — the block's last line — never
-   `git add -A`. If `/tmp/update-tools-changed.txt` is empty the installer was
+   `git add -A`. If `<snapshot-dir>/changed.txt` is empty the installer was
    a no-op: report "already current" and skip the commit for that tool — the
    tooling block below does both itself, and on Loom's staged path also drops
    the now-idle staging worktree with a plain `worktree remove`, which
@@ -77,10 +85,10 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    touched:
 
    ```bash
-   git -C "$APPLY" diff --stat --cached -- $(cat /tmp/update-tools-changed.txt)
+   git -C "$APPLY" diff --stat --cached -- $(cat '<snapshot-dir>/changed.txt')
    # Net line delta per changed file (added - removed), most-negative first —
    # a resync that dropped a local patch shows up as a large negative number:
-   git -C "$APPLY" diff --numstat --cached -- $(cat /tmp/update-tools-changed.txt) \
+   git -C "$APPLY" diff --numstat --cached -- $(cat '<snapshot-dir>/changed.txt') \
      | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
    ```
 
@@ -105,7 +113,9 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    (the resync warns when it sees such paths, and its own printed `git add`
    leaves them out). Unstage it before the commit (`git -C "$APPLY"
    restore --staged -- <path>`); never let it ride along in the update commit,
-   and never widen the staging to `git add -A`.
+   and never widen the staging to `git add -A`. Delete that path's line from
+   `<snapshot-dir>/changed.txt` too: each commit block below refuses a staged
+   set that differs from the list.
 
 3. **Commit + land on the checkout step 4 selected — without ever committing
    straight to the default branch.**
@@ -160,6 +170,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      # On the default branch, and it takes a plain push: commit on a
      # short-lived branch, then fast-forward merge it in — lands on the
      # default branch without a straight-to-main commit.
+     git -C "$LAND" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+       || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
      tmp="tooling/update-<tool>-<new>"
      git -C "$LAND" checkout -b "$tmp"
      git -C "$LAND" commit -m "$MSG"
@@ -175,6 +187,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    if [ "$LAND_SHAPE" = "feature" ]; then
      # Commit here and report where it landed — do NOT switch branches
      # mid-session and disturb the user's working state.
+     git -C "$LAND" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+       || { echo "ERROR: the staged paths in $LAND are not this update's footprint — nothing was committed; inspect git -C $LAND status." >&2; exit 1; }
      git -C "$LAND" commit -m "$MSG"
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
@@ -194,7 +208,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
      # remove's own clean check honours the operator's `no` setting, and would
      # delete an untracked file it no longer lists (repo#1616).
-     if [ ! -s /tmp/update-tools-changed.txt ]; then
+     if [ ! -s '<snapshot-dir>/changed.txt' ]; then
        if [ "$APPLY" != "$LAND" ]; then
          git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
            || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
@@ -202,6 +216,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        fi
        echo "already current — the updater changed nothing in $APPLY; nothing to commit."
      else
+       git -C "$APPLY" diff --cached --name-only --no-renames | sort | cmp -s - '<snapshot-dir>/changed.txt' \
+         || { echo "ERROR: the staged paths in $APPLY are not this update's footprint — nothing was committed or removed; inspect git -C $APPLY status." >&2; exit 1; }
        # $APPLY, not $LAND: Loom's update was written into its --output staging
        # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
        # A refused commit STOPS the run (repo#1614): the update is intact in
