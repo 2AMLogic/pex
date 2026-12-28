@@ -564,8 +564,8 @@
 //! self entry 4.8 times and a coupling entry 8.0 times its bound, and the
 //! crossing wires with the heights of their layers exchanged 8.5 and 2.0
 //! times. Not compared with a field solver: conductive substrates, the
-//! stackups of a real process, resistance, and thin sheets, which the
-//! closed forms and the published strip values cover.
+//! stackups of a real process, and thin sheets, which the closed forms and
+//! the published strip values cover.
 //!
 //! # Example
 //!

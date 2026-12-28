@@ -132,6 +132,58 @@
 //! Each mesh halving leaves 0.61, 0.54, 0.52 and 0.51 of the previous
 //! error on the 3:4 bar, and 0.53, 0.52 and 0.51 on the 45 degree bar.
 //!
+//! # Field-solver reference
+//!
+//! `cargo test --test geode_conduction -- --nocapture` holds the two-terminal
+//! resistance of [`extract`] and of [`extract_multilayer`] to the
+//! direct-current field solutions of `geode-fem` for the shapes the closed
+//! forms above do not settle: an L bend, a slotted plate and two sheets
+//! joined by one via. The reference is
+//! `pex/tests/fixtures/geode-conduction.json`: a straight bar and the three
+//! cases solved with `geode` 0.10.0 (`c41377e32136`) outside the test
+//! suite, each on five meshes of linear tetrahedra, 1 to 1/16 µm in the
+//! plane of a sheet 0.5 µm thick and one element through it, at `R_sq` 0.03
+//! ohm per square. `scripts/geode-conduction-reference.py` writes the meshes
+//! and the specs, solves them and regenerates the fixture; the test calls no
+//! program and derives the reference and its error from the committed
+//! series. Lengths are micrometres and resistances ohms; every terminal is a
+//! full-thickness end contact at its potential and every other boundary is
+//! insulating. The straight bar reads `R_sq L / W` on every mesh within
+//! 1e-9, relative.
+//!
+//! | Case | Geometry (µm) | Cells | `pex` | `geode-fem` | Difference | `pex` error | Reference error |
+//! |------|---------------|-------|-------|-------------|------------|-------------|-----------------|
+//! | Bend | legs 60 by 10 | 1100, 4400, 17600, 70400 | 0.3167914 | 0.3167615 | +0.0094 % | 0.029 % | 0.0030 % |
+//! | Slotted | 40 by 10, two 20 by 1 slots | 360, 1440, 5760, 23040 | 0.1357818 | 0.1357421 | +0.029 % | 0.090 % | 0.014 % |
+//! | Via | two strips 10 wide, one cut of 4 by 4 and 0.1 ohm | 800, 3200, 12800, 51200 | 0.2722028 | 0.2716950 | +0.19 % | 0.36 % | 0.0060 % |
+//!
+//! Every case is held to the sum of the two errors, `abs(R_pex - R_ref) <=
+//! error_pex + error_ref` in ohms, and neither error is read off the
+//! difference. On cells of 1, 1/2, 1/4 and 1/8 µm, each resistance drop
+//! must be at least 1.5 times the next. If this rate continues, the remaining
+//! geometric tail is at most twice the last drop, the reported `pex` error.
+//! The reference extrapolates the finest three meshes at their observed
+//! order, 1.2 to 1.4. Its error is the distance that extrapolation travelled
+//! plus the change of the extrapolated value under
+//! one more step. As found, `pex` lies above the reference in every case,
+//! within the sum: at 30 % of its bound on the bend, 28 % on the slotted
+//! plate and 51 % on the via.
+//!
+//! The via is solved as the three two-terminal problems the landing model
+//! of [`extract_multilayer`] is made of: each sheet from its terminal to the
+//! walls of the cut footprint, cut out of the oracle's sheet so that the
+//! spreading into the landing is solved once in each sheet, and the barrel
+//! between equipotential ends, `H / (sigma_v w^2)`, chosen from its own
+//! geometry and material. At finite mesh size the stitcher imposes the
+//! landing voltage at cell centres inside the cut. Applying it at the
+//! footprint walls on the same 1/8 µm mesh changes the path by 0.000469 ohm.
+//! The wall-contact path has a refinement error of 0.000120 ohm. The test
+//! requires their sum to fit the stitched path's 0.000984 ohm mesh estimate.
+//! Three negative controls exercise the comparison using the slotted plate
+//! with its slots filled in, and the via with a cut of half the width and
+//! with the barrel at twice its resistance. The method is documented in
+//! `pex/tests/geode_conduction.rs`.
+//!
 //! # Resolution
 //!
 //! Conjugate gradient stops at a relative residual taken against the
