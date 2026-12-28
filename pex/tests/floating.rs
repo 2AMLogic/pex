@@ -248,6 +248,71 @@ fn the_elimination_meets_the_potential_tolerance_or_says_it_does_not() {
     }
 }
 
+/// Three floating sheets stacked 2 nm apart over a wide held one: each is
+/// one panel, so each takes no charge and the held sheet's capacitance is
+/// that of the sheet alone. The potentials can be met with charge left on
+/// the floating sheets, which a solve that succeeds must not do.
+#[test]
+fn the_elimination_leaves_no_charge_or_says_it_cannot() {
+    let medium = open();
+    let control = SolveControl::default();
+    let tolerance = control.potential_tolerance;
+    let s = 36_000.0 * 1e-6;
+    let panels = PanelMesh {
+        conductors: ["held", "f1", "f2", "f3"].map(str::to_owned).to_vec(),
+        panels: (0..4)
+            .map(|i| {
+                let z = (i as f64 * 2.0) * 1e-9;
+                Panel {
+                    conductor: i,
+                    surface: Surface::Midplane,
+                    vertices: vec![[0.0, 0.0, z], [s, 0.0, z], [s, s, z], [0.0, s, z]],
+                    area: s * s,
+                    normal: [0.0, 0.0, 1.0],
+                    centroid: [s / 2.0, s / 2.0, z],
+                }
+            })
+            .collect(),
+        floating: BTreeSet::from([1, 2, 3]),
+    };
+    let alone = PanelMesh {
+        conductors: vec!["held".to_owned()],
+        panels: panels.panels[..1].to_vec(),
+        floating: BTreeSet::new(),
+    };
+    let unit = solve(&alone, &medium, &control).unwrap().matrix[0][0];
+    let meets = |capacitance: f64| {
+        let error = (capacitance / unit - 1.0).abs();
+        assert!(error <= 4.0 * tolerance, "{capacitance:e} F, {error:e} off");
+    };
+    match solve(&panels, &medium, &control) {
+        Ok(maxwell) => {
+            meets(maxwell.matrix[0][0]);
+            for &charge in &maxwell.charges[0][1..] {
+                assert!(charge.abs() <= tolerance * unit, "{charge:e} C left");
+            }
+        }
+        Err(error) => assert!(matches!(error, SolveError::NotConverged { .. }), "{error}"),
+    }
+    let whole = WindowControl {
+        halo_um: f64::INFINITY,
+        section_um: f64::INFINITY,
+    };
+    match solve_windowed(&panels, &medium, &whole, &control) {
+        Ok(windowed) => meets(windowed.matrix[0][0]),
+        Err(error) => assert!(
+            matches!(
+                error,
+                WindowError::Solve {
+                    error: SolveError::NotConverged { .. },
+                    ..
+                }
+            ),
+            "{error}"
+        ),
+    }
+}
+
 /// The same mesh with no conductor floating: every conductor held.
 fn held(panels: &PanelMesh) -> PanelMesh {
     PanelMesh {

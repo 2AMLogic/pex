@@ -268,12 +268,13 @@
 //! capacitances are (8) too.
 //!
 //! The subtraction of the columns can cancel most of `x₀`, so the
-//! potentials are checked after it: every panel must be within
+//! potentials and the charges are checked after it: every panel must be within
 //! [`SolveControl::potential_tolerance`] of the potential of its held
-//! conductor, or of the `−φ_f` its floating conductor takes. Refinement
-//! corrects the densities and `φ` together and leaves the floating
-//! conductors without charge; an excitation that stays outside the
-//! tolerance is a [`SolveError::NotConverged`].
+//! conductor, or of the `−φ_f` its floating conductor takes, and the net
+//! charge left on each floating conductor must be within the same
+//! tolerance as a fraction of the charge on the excited panels.
+//! Refinement corrects the densities and `φ` together; an excitation that
+//! stays outside either condition is a [`SolveError::NotConverged`].
 //!
 //! (8) is a Maxwell matrix, that of the held conductors with metal in
 //! their field that they cannot charge, so the sign rule and the
@@ -2016,9 +2017,11 @@ pub enum SolveError {
     /// working precision: the potential of panel `panel` is fixed by the
     /// panels before it. Coincident panels do this.
     Singular { panel: usize },
-    /// The excitation of conductor `conductor` left a potential error of
-    /// `residual` volts per volt on some panel, above
-    /// `potential_tolerance`, after `max_refinements` refinements.
+    /// The excitation of conductor `conductor` left an error of
+    /// `residual`, above `potential_tolerance`, after `max_refinements`
+    /// refinements: a potential error in volts per volt on some panel or,
+    /// with floating conductors, a net charge left on one of them as a
+    /// fraction of the charge on the excited panels.
     NotConverged { conductor: usize, residual: f64 },
     /// The mesh is too coarse for the solved network to be physical, and
     /// needs refining. For `row` other than `column`, `value` is the
@@ -2145,8 +2148,8 @@ impl fmt::Display for SolveError {
                 residual,
             } => write!(
                 f,
-                "the excitation of conductor {conductor} left a potential error of {residual} \
-                 volts per volt"
+                "the excitation of conductor {conductor} left a relative error of {residual} \
+                 in potential or floating charge"
             ),
         }
     }
@@ -2892,6 +2895,38 @@ impl<T: stratified::Scalar> Eliminated<T> {
         })
     }
 
+    /// The charge of the densities `x` on the panels of `panels`.
+    fn charge(&self, panels: &[usize], x: &[T], facets: &[Facet]) -> T {
+        panels
+            .iter()
+            .map(|&p| x[p] * facets[p].area)
+            .fold(T::ZERO, |sum, value| sum + value)
+            * self.scale
+    }
+
+    /// The largest net charge `x` leaves on a floating conductor, as a
+    /// fraction of its charge on the excited panels, those `rhs` holds off
+    /// zero volts. A charge that is not a number is the largest.
+    fn imbalance(&self, x: &[T], rhs: &[T], facets: &[Facet]) -> f64 {
+        let excited: Vec<usize> = (0..rhs.len())
+            .filter(|&p| rhs[p].modulus() != 0.0)
+            .collect();
+        let own = self.charge(&excited, x, facets).modulus();
+        let mut worst = 0.0_f64;
+        for panels in &self.groups {
+            let left = self.charge(panels, x, facets).modulus();
+            if left == 0.0 {
+                continue;
+            }
+            let fraction = left / own;
+            if fraction.is_nan() {
+                return fraction;
+            }
+            worst = worst.max(fraction);
+        }
+        worst
+    }
+
     /// Takes the net charge off each floating conductor of the densities
     /// `x`, by the potentials `φ = M⁻¹ q` times their columns, and adds
     /// those potentials to `rhs` on the panels of each, so that `rhs`
@@ -2901,13 +2936,7 @@ impl<T: stratified::Scalar> Eliminated<T> {
         let charges: Vec<T> = self
             .groups
             .iter()
-            .map(|panels| {
-                panels
-                    .iter()
-                    .map(|&p| x[p] * facets[p].area)
-                    .fold(T::ZERO, |sum, value| sum + value)
-                    * self.scale
-            })
+            .map(|panels| self.charge(panels, x, facets))
             .collect();
         let phi = substitute_ldl(&self.factor.0, &self.factor.1, count, &charges);
         for ((&phi, column), panels) in phi.iter().zip(&self.columns).zip(&self.groups) {
@@ -2949,10 +2978,12 @@ fn residual<T: stratified::Scalar>(matrix: &[T], n: usize, x: &[T], rhs: &[T]) -
 /// error left.
 ///
 /// With `eliminated` conductors the result is that of the constrained
-/// system: every iterate leaves them no net charge, and the residual is
-/// taken against `rhs` with the potential each has taken. Checking the
-/// excitation before the elimination would not do, as the subtraction
-/// that eliminates can lose the digits the check asks for.
+/// system: the charge is taken off them from every iterate, and the
+/// residual is taken against `rhs` with the potential each has taken. The
+/// subtraction that eliminates can lose the digits either condition asks
+/// for, so both are checked on its result: the potentials as above, and
+/// the net charge left on each floating conductor, which must be within
+/// the same tolerance as a fraction of the charge on the excited panels.
 fn refined<T: stratified::Scalar>(
     matrix: &[T],
     facets: &[Facet],
@@ -2979,6 +3010,12 @@ fn refined<T: stratified::Scalar>(
                 break;
             }
             worst = worst.max(error);
+        }
+        if let Some(eliminated) = eliminated {
+            let imbalance = eliminated.imbalance(&x, rhs, facets);
+            if imbalance.is_nan() || imbalance > worst {
+                worst = imbalance;
+            }
         }
         if worst <= control.potential_tolerance {
             return Ok(x);

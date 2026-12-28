@@ -233,6 +233,11 @@ and reciprocity within 1e-12 of `sqrt(|Y_ii| |Y_jj|)`. It also checks
 that the reduced capacitance is positive definite and the conductance
 is positive semidefinite within the test's numerical tolerance.
 
+A solve with fill succeeds only if, after the elimination, every panel
+potential and the net charge of every floating conductor are within
+`potential_tolerance` (the charge as a fraction of that on the excited
+panels); otherwise it reports that it did not converge.
+
 When every window contains the whole mesh, the windowed test checks
 agreement with the reduced dense matrix within 1e-9, relative to the
 geometric mean of the corresponding dense diagonal entries. A truncated
