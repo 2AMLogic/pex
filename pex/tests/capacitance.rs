@@ -128,6 +128,7 @@ fn layout<'a>(
         stackup,
         dbu_um: DBU_UM,
         surface,
+        floating: Default::default(),
         shapes,
     }
 }
@@ -1126,6 +1127,7 @@ fn the_database_unit_scales_the_panels() {
             stackup: stackup(),
             dbu_um,
             surface: SurfaceConvention::FiniteThickness,
+            floating: Default::default(),
             shapes: vec![shape(
                 "M1",
                 "a",
@@ -1892,6 +1894,7 @@ fn named(conductors: &[&str], panels: Vec<Panel>) -> PanelMesh {
     PanelMesh {
         conductors: conductors.iter().map(|&name| name.to_owned()).collect(),
         panels,
+        floating: BTreeSet::new(),
     }
 }
 

@@ -1,0 +1,79 @@
+{
+  "schema": "pex-layout-extraction",
+  "schema_version": 2,
+  "pex_version": "0.0.0",
+  "design": "top",
+  "dbu_um": 0.001,
+  "panels": 59,
+  "solve": {
+    "path": "dense"
+  },
+  "net_count": 2,
+  "port_count": 5,
+  "nets": [
+    {
+      "name": "a",
+      "pins": [
+        "a0",
+        "a1",
+        "U1:Z"
+      ],
+      "nodes": 44,
+      "ground_capacitance_f": 2.0321506922836545e-15,
+      "coupling_capacitance_f": {
+        "b": 1.0561894306256546e-16
+      },
+      "resistance_ohm": [
+        {
+          "a": "a0",
+          "b": "a1",
+          "ohm": 0.32112998445086727
+        },
+        {
+          "a": "a0",
+          "b": "U1:Z",
+          "ohm": 5.217439803686025
+        },
+        {
+          "a": "a1",
+          "b": "U1:Z",
+          "ohm": 5.16730793640176
+        }
+      ]
+    },
+    {
+      "name": "b",
+      "pins": [
+        "b0",
+        "b1"
+      ],
+      "nodes": 30,
+      "ground_capacitance_f": 1.846255994574585e-15,
+      "coupling_capacitance_f": {
+        "a": 1.0561894306256546e-16
+      },
+      "resistance_ohm": [
+        {
+          "a": "b0",
+          "b": "b1",
+          "ohm": 0.4212230490285419
+        }
+      ]
+    }
+  ],
+  "reduction": {
+    "threshold_s": 0.0,
+    "nodes_before": 74,
+    "nodes_after": 74,
+    "elements_before": 746,
+    "elements_after": 746
+  },
+  "warnings": [
+    {
+      "code": "too_few_pins",
+      "net": "net0",
+      "pins": 0,
+      "message": "net `net0` has 0 pins and no network: at least two are needed. Its metal is held at zero volts in the capacitance solve, so its capacitance counts as its neighbours' to ground and its pin has none"
+    }
+  ]
+}

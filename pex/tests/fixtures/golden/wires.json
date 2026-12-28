@@ -1,0 +1,16 @@
+{ "dbu_um": 0.001,
+  "shapes": [
+    { "layer": "M1", "net": "a", "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
+    { "layer": "M1", "net": "b", "outline": [[0, 4000], [10000, 4000], [10000, 6000], [0, 6000]] },
+    { "layer": "M1", "outline": [[0, 8000], [10000, 8000], [10000, 9000], [0, 9000]] },
+    { "layer": "M2", "outline": [[3000, 0], [6000, 0], [6000, 3000], [3000, 3000]] }
+  ],
+  "cuts": [ { "via": 0, "centre": [4500, 500] } ],
+  "pins": [
+    { "name": "a0", "kind": "port", "direction": "inout", "layer": "M1", "min": [0, 500], "max": [1000, 1500] },
+    { "name": "a1", "kind": "port", "direction": "inout", "layer": "M1", "min": [7000, 500], "max": [8000, 1500] },
+    { "name": "b0", "kind": "port", "direction": "inout", "layer": "M1", "min": [0, 4500], "max": [1000, 5500] },
+    { "name": "b1", "kind": "port", "direction": "inout", "layer": "M1", "min": [9000, 4500], "max": [10000, 5500] },
+    { "name": "Z", "kind": "instance", "path": ["U1"], "direction": "output", "layer": "M2", "min": [3500, 1500], "max": [4500, 2500] }
+  ]
+}

@@ -93,6 +93,7 @@ fn layout<'a>(
         stackup,
         dbu_um: DBU_UM,
         surface,
+        floating: Default::default(),
         shapes,
     }
 }

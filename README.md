@@ -64,6 +64,15 @@ Above that limit it solves window by window, with a default halo of 5 µm
 run the windowed solver below the limit too. The JSON summary records
 which solver ran and what the windowed solve dropped.
 
+A shape marked `"floating": true` in the JSON layout, or drawn on a pair
+the layer map names a fill layer (`"fill": [{ "gds_layer": 68,
+"gds_datatype": 21, "layer": "M1" }]`), is dummy metal: the solve gives
+it no net charge and no row or column, it has no node in any file, and
+the summary counts it under `floating`, naming the pieces a window cut.
+`--float-unnamed` lets every conductor that no net names and no pin
+bounds float as well. Without either, such metal is held at zero volts as
+before, and a layout without floating shapes gives the same bytes.
+
 ## Why build this
 
 Post-layout sign-off on analog, mixed-signal, and standard-cell designs lives or
@@ -107,8 +116,9 @@ geometry, dielectric stackup descriptions, and
    capacitance between lossless slabs, and frequency-dependent admittance once
    a slab conducts. A windowed solve takes a lossless Maxwell matrix past the
    dense panel limit, dropping and reporting coupling beyond a halo; it holds
-   every conductor, shield or fill, at a potential. Floating-fill awareness
-   remains planned.
+   every conductor at a potential unless it is marked floating: dummy fill
+   carries no net charge instead, every solve eliminates it, in a window
+   through the panels the window holds, and it has no row or column.
 5. **RC network reduction (TICER, implemented).** `pex::rc` joins a
    resistance mesh per net, on one layer or across layers through vias, with
    the panel charges of one capacitance solve, dense or windowed over a mesh
@@ -197,6 +207,27 @@ the windowed matrix of the result within `1e-9` of its largest diagonal
 entry; a pair the halo dropped is named by conductor and has no branch; the
 same shapes in another order give the same network bit for bit; and a bus
 of 8320 panels above the dense limit gives a network.
+
+`cargo test --test floating -- --nocapture` checks floating conductors,
+from the solve to the files. A floating plate between two plates gives
+the series capacitance: 52.58 fF between the outer plates of the
+`parallel-plates` case of `pex::benchmarks` with a thin plate 0.1 µm over
+the lower one, 0.8 % under Palmer's published 52.988 fF and within its
+1 % band, where the plate held at zero volts leaves 1.70 fF. A floating
+strip 10 µm from a wire moves the wire's capacitance by 7e-10 of it, the
+strip held at zero by 1.1e-7. Every result is the Schur complement
+`C_gg − C_gf C_ff⁻¹ C_fg` of the same mesh with every conductor held,
+dense, stratified and windowed, within 1e-16 on the real matrix and on
+the complex admittance over a conductive substrate; it is reciprocal,
+positive definite and passive, and each floating conductor keeps no
+charge. The windowed solve of a fill pattern agrees with the dense one
+within 2.0e-2, 5.7e-3 and 2.1e-3 at halos of 1.5, 2.5 and 5 µm in
+sections, and to roundoff with every window whole. The network of a
+layout with fill sums to the reduced matrix, dense and windowed, and
+SPEF, SPICE and JSON hold no node for it; a GDS fixture with fill on its
+own datatype, `pex/tests/fixtures/fill.gds`, is extracted as floating;
+and the three files of a layout without floating shapes are held to the
+bytes the command wrote before, `pex/tests/fixtures/golden/`.
 
 `cargo test --test bias -- --nocapture` checks the etch bias. A shape
 biased on its layer meshes and solves as the same shape drawn at its final

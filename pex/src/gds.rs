@@ -16,7 +16,14 @@
 //! `gds_layer` and `gds_datatype`, as the stackup already names them.
 //! A via layer has no GDS layer of its own, so the layer map gives each
 //! one a pair. Each element there must have the square footprint of the
-//! via layer's `cut_width_um` and becomes one cut at its centre. A polygon
+//! via layer's `cut_width_um` and becomes one cut at its centre. A pair
+//! the map names a fill layer takes its polygons as
+//! [floating](crate::layout#floating-metal) shapes on the conductor
+//! layer the entry names: dummy fill is drawn on a datatype of its own,
+//! and nothing in the stream says which metal it lies on, so the entry
+//! says it. Such a shape is like any other on that conductor layer, which
+//! a text over it names like the rest, and floats in the capacitance
+//! solve as the layout model says. A polygon
 //! on any other pair is listed in a warning with its count, by layer and
 //! datatype; so is a text.
 //!
@@ -135,7 +142,7 @@ mod flatten;
 mod map;
 mod records;
 
-pub use map::{LabelMap, ViaMap};
+pub use map::{FillMap, LabelMap, ViaMap};
 
 /// The limit of placed elements and instances when the map gives none.
 const EXPANSION_LIMIT: usize = 1 << 20;
@@ -164,8 +171,8 @@ pub struct Read {
 /// What a stream draws that the model takes neither.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Warning {
-    /// Polygons and texts on a pair that is no conductor, via or label
-    /// layer of the stackup and the map.
+    /// Polygons and texts on a pair that is no conductor, via, fill or
+    /// label layer of the stackup and the map.
     UnmappedLayer {
         /// The GDS layer.
         gds_layer: u32,
@@ -202,8 +209,8 @@ impl fmt::Display for Warning {
                 texts,
             } => write!(
                 f,
-                "GDS layer/datatype {gds_layer}/{gds_datatype} maps to no conductor, via or \
-                 label layer: {polygons} polygons and {texts} texts are left out"
+                "GDS layer/datatype {gds_layer}/{gds_datatype} maps to no conductor, via, \
+                 fill or label layer: {polygons} polygons and {texts} texts are left out"
             ),
             Self::Nodes { count } => {
                 write!(
@@ -505,6 +512,37 @@ pub enum Error {
         /// The conductor.
         conductor: String,
     },
+    /// A fill layer of the map names no conductor layer of the stackup.
+    UnknownFillLayer {
+        /// The entry in the map.
+        fill: usize,
+        /// The conductor layer.
+        layer: String,
+    },
+    /// Two fill layers of the map share a pair.
+    DuplicateFillLayer {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+    },
+    /// A fill layer of the map shares a pair with a conductor of the
+    /// stackup, which already takes the polygons there.
+    FillOverConductor {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+        /// The conductor.
+        conductor: String,
+    },
+    /// A fill layer of the map shares a pair with a via of the map.
+    FillOverVia {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+    },
     /// Two label layers of the map share a pair.
     DuplicateLabelLayer {
         /// The GDS layer.
@@ -773,6 +811,35 @@ impl fmt::Display for Error {
                 "a via of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
                  with conductor `{conductor}`"
             ),
+            Self::UnknownFillLayer { fill, layer } => write!(
+                f,
+                "fill layer {fill} of the layer map names conductor layer `{layer}`, which the \
+                 stackup does not hold"
+            ),
+            Self::DuplicateFillLayer {
+                gds_layer,
+                gds_datatype,
+            } => write!(
+                f,
+                "two fill layers of the map share GDS layer/datatype {gds_layer}/{gds_datatype}"
+            ),
+            Self::FillOverConductor {
+                gds_layer,
+                gds_datatype,
+                conductor,
+            } => write!(
+                f,
+                "a fill layer of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
+                 with conductor `{conductor}`"
+            ),
+            Self::FillOverVia {
+                gds_layer,
+                gds_datatype,
+            } => write!(
+                f,
+                "a fill layer of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
+                 with a via of the map"
+            ),
             Self::DuplicateLabelLayer {
                 gds_layer,
                 gds_datatype,
@@ -807,6 +874,7 @@ impl std::error::Error for Error {}
 /// { "cell": "TOP", "window_um": [0.0, 0.0, 20.0, 20.0], "pin_patch_um": 1.0,
 ///   "vias": [ { "via": 0, "gds_layer": 67, "gds_datatype": 44 } ],
 ///   "labels": [ { "gds_layer": 68, "gds_datatype": 5, "direction": "inout" } ],
+///   "fill": [ { "gds_layer": 68, "gds_datatype": 21, "layer": "M1" } ],
 ///   "pins": [ { "name": "A", "kind": "instance", "path": ["U1"], "direction": "input",
 ///               "layer": "M2", "min": [0, 0], "max": [1000, 1000] } ] }
 /// ```
@@ -829,6 +897,9 @@ pub struct LayerMap {
     pub vias: Vec<ViaMap>,
     /// The label layers.
     pub labels: Vec<LabelMap>,
+    /// The fill layers: the pairs whose polygons are floating shapes on
+    /// the conductor layer each entry names.
+    pub fill: Vec<FillMap>,
     /// The pins the caller supplies, added as they stand.
     pub pins: Vec<Pin>,
 }
@@ -1001,6 +1072,39 @@ impl Library {
                 });
             }
         }
+        let mut fills: HashMap<(u32, u32), &str> = HashMap::new();
+        for (index, entry) in map.fill.iter().enumerate() {
+            let Some(layer) = stackup
+                .conductors
+                .iter()
+                .find(|layer| layer.name == entry.layer)
+            else {
+                return Err(Error::UnknownFillLayer {
+                    fill: index,
+                    layer: entry.layer.clone(),
+                });
+            };
+            let pair = (entry.gds_layer, entry.gds_datatype);
+            if let Some(conductor) = conductors.get(&pair) {
+                return Err(Error::FillOverConductor {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                    conductor: (*conductor).to_owned(),
+                });
+            }
+            if vias.contains_key(&pair) {
+                return Err(Error::FillOverVia {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
+            if fills.insert(pair, layer.name.as_str()).is_some() {
+                return Err(Error::DuplicateFillLayer {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
+        }
         let mut labels: HashMap<(u32, u32), crate::spef::Direction> = HashMap::new();
         for entry in &map.labels {
             let pair = (entry.gds_layer, entry.gds_datatype);
@@ -1072,6 +1176,15 @@ impl Library {
                         shapes.push(Shape {
                             layer: (*name).to_owned(),
                             net: None,
+                            floating: false,
+                            outline,
+                            holes: Vec::new(),
+                        });
+                    } else if let Some(layer) = fills.get(&pair) {
+                        shapes.push(Shape {
+                            layer: (*layer).to_owned(),
+                            net: None,
+                            floating: true,
                             outline,
                             holes: Vec::new(),
                         });

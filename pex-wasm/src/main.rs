@@ -1089,6 +1089,7 @@ fn run_capacitance(req: CapacitanceRequest) -> Result<CapacitanceResponse, Strin
         dbu_um: req.dbu_um,
         surface: req.surface.into_pex(),
         shapes,
+        floating: Default::default(),
     };
     let mesh_control = CapMeshControl {
         max_edge_um: req.max_edge_um.unwrap_or(f64::INFINITY),

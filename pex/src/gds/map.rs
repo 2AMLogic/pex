@@ -38,6 +38,7 @@ struct RawMap {
     expansion_limit: Option<usize>,
     vias: Vec<ViaMap>,
     labels: Vec<RawLabel>,
+    fill: Vec<FillMap>,
     pins: Vec<RawPin>,
 }
 
@@ -50,6 +51,7 @@ impl RawMap {
             expansion_limit: self.expansion_limit,
             vias: self.vias,
             labels: self.labels.into_iter().map(LabelMap::from).collect(),
+            fill: self.fill,
             pins: self.pins.into_iter().map(json::pin).collect(),
         }
     }
@@ -81,6 +83,20 @@ pub struct ViaMap {
     /// The GDS layer of the cut squares.
     pub gds_layer: u32,
     /// The GDS datatype of the cut squares.
+    pub gds_datatype: u32,
+}
+
+/// A fill layer: the polygons on the pair are floating shapes on the
+/// conductor layer `layer`, as [`LayerMap::fill`](super::LayerMap::fill)
+/// says.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FillMap {
+    /// The conductor layer of the stackup the fill lies on, which gives
+    /// its height and thickness.
+    pub layer: String,
+    /// The GDS layer of the fill polygons.
+    pub gds_layer: u32,
+    /// The GDS datatype of the fill polygons.
     pub gds_datatype: u32,
 }
 

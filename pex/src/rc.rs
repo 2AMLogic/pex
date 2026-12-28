@@ -18,7 +18,10 @@
 //! window by window. A
 //! conductor of the solve that no net names is held quiet: with it at zero
 //! volts, a net charges its self-capacitance, the diagonal entry of the
-//! matrix.
+//! matrix. One that [floats](crate::capacitance#floating-conductors),
+//! [`PanelMesh::floating`], is eliminated by the solve: it has no row, its
+//! panels take the charge the field gives them, and no net may name it,
+//! an [`Error::FloatingConductor`].
 //!
 //! # Network
 //!
@@ -298,7 +301,8 @@
 //!
 //! Nothing is built on a fault: a `dbu_um` that is not finite and
 //! positive; a [`Maxwell`] that is not a solve of the [`PanelMesh`]; a net
-//! that names no conductor of the mesh, or the conductor of another net; a
+//! that names no conductor of the mesh, the conductor of another net, or
+//! one that floats; a
 //! panel off the sheet of its net; a layer the stackup does not hold or a
 //! panel on two layers, in [`extract_multilayer`]; a negative node sum; a
 //! windowed solve that fails, a matrix that breaks an invariant included,
@@ -366,6 +370,7 @@
 //!     stackup: &stackup,
 //!     dbu_um: 0.001,
 //!     surface: SurfaceConvention::FiniteThickness,
+//! floating: Default::default(),
 //!     shapes: vec![Shape {
 //!         layer: "M1".into(),
 //!         conductor: "w".into(),
@@ -527,6 +532,10 @@ pub enum Error {
     DuplicateConductorId { conductor: String },
     /// Net `net` names the conductor of net `first`.
     RepeatedConductor { net: usize, first: usize },
+    /// Net `net` names the conductor `conductor`, which floats in the
+    /// solve: it has no row and no column, so no network can be built
+    /// for it.
+    FloatingConductor { net: usize, conductor: String },
     /// The centroid of panel `panel` lies in no cell of the sheet of its
     /// net: the two extractions are not of the same shapes in the same
     /// drawing unit.
@@ -588,6 +597,11 @@ impl std::fmt::Display for Error {
             Self::RepeatedConductor { net, first } => {
                 write!(f, "net {net} names the conductor of net {first}")
             }
+            Self::FloatingConductor { net, conductor } => write!(
+                f,
+                "net {net} names conductor {conductor:?}, which floats in the capacitance \
+                 solve and has no row or column"
+            ),
             Self::PanelOffSheet { panel } => write!(
                 f,
                 "the centroid of panel {panel} lies in no cell of its sheet: the extractions \
@@ -898,15 +912,25 @@ fn stitched<'a>(
     Ok((parts, Box::new(locate)))
 }
 
-/// Nets and conductors of the panel mesh are numbered independently:
-/// `net_of_conductor` maps a conductor to its net, `conductor_of` a net to
-/// its conductor, and every other index below is that of a net.
-fn conductors<L>(
-    nets: &[Part<'_, L>],
-    panels: &PanelMesh,
-) -> Result<(Vec<Option<usize>>, Vec<usize>), Error> {
-    let mut net_of_conductor = vec![None; panels.conductors.len()];
-    let mut conductor_of = Vec::with_capacity(nets.len());
+/// The nets and the conductors of the panel mesh, which are numbered
+/// independently: every index below is that of a net.
+struct Naming {
+    /// The net of each conductor of the mesh, `None` for one no net names.
+    net_of_conductor: Vec<Option<usize>>,
+    /// The conductor of each net.
+    conductor_of: Vec<usize>,
+    /// The row of each net's conductor in the solve; a conductor that
+    /// floats has none, and no net may name it.
+    row_of: Vec<usize>,
+}
+
+fn conductors<L>(nets: &[Part<'_, L>], panels: &PanelMesh) -> Result<Naming, Error> {
+    let rows = panels.rows();
+    let mut naming = Naming {
+        net_of_conductor: vec![None; panels.conductors.len()],
+        conductor_of: Vec::with_capacity(nets.len()),
+        row_of: Vec::with_capacity(nets.len()),
+    };
     for (n, net) in nets.iter().enumerate() {
         let Some(c) = panels.conductors.iter().position(|id| id == net.conductor) else {
             return Err(Error::UnknownConductor {
@@ -914,13 +938,20 @@ fn conductors<L>(
                 conductor: net.conductor.to_owned(),
             });
         };
-        if let Some(first) = net_of_conductor[c] {
+        if let Some(first) = naming.net_of_conductor[c] {
             return Err(Error::RepeatedConductor { net: n, first });
         }
-        net_of_conductor[c] = Some(n);
-        conductor_of.push(c);
+        let Some(row) = rows[c] else {
+            return Err(Error::FloatingConductor {
+                net: n,
+                conductor: net.conductor.to_owned(),
+            });
+        };
+        naming.net_of_conductor[c] = Some(n);
+        naming.conductor_of.push(c);
+        naming.row_of.push(row);
     }
-    Ok((net_of_conductor, conductor_of))
+    Ok(naming)
 }
 
 /// The nodes of the nets in the network, net after net: the unknowns of a
@@ -1007,9 +1038,18 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
-    let count = panels.conductors.len();
+    // The conductors that float have no row, no column and no column of
+    // charges in the solve; the rest are its rows in their order.
+    let held: Vec<&str> = panels
+        .rows()
+        .iter()
+        .zip(&panels.conductors)
+        .filter(|(row, _)| row.is_some())
+        .map(|(_, id)| id.as_str())
+        .collect();
+    let count = held.len();
     let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
-    if maxwell.conductors != panels.conductors
+    if maxwell.conductors != held
         || maxwell.matrix.len() != count
         || maxwell
             .matrix
@@ -1023,15 +1063,20 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
     {
         return Err(Error::SolveMismatch);
     }
-    let (net_of_conductor, conductor_of) = conductors(&nets, panels)?;
+    let Naming {
+        net_of_conductor,
+        conductor_of,
+        row_of,
+    } = conductors(&nets, panels)?;
     let floor = SHARE_FLOOR
-        * conductor_of
+        * row_of
             .iter()
-            .map(|&c| maxwell.matrix[c][c])
+            .map(|&r| maxwell.matrix[r][r])
             .fold(0.0, f64::max);
     let layout = Layout::new(&nets);
 
-    // Every panel in turn: the node that holds it, then its shares.
+    // Every panel in turn: the node that holds it, then its shares. A
+    // panel of a floating conductor belongs to no net and files nothing.
     let metres = dbu_um * MICROMETRE;
     let mut shares = Shares::new(&layout);
     for (p, panel) in panels.panels.iter().enumerate() {
@@ -1042,14 +1087,14 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
         let k = layout.offsets[i]
             + panel_node(panel, i, p, metres, locate).ok_or(Error::SolveMismatch)??;
         let mut own = 0.0;
-        for &c in &conductor_of {
-            own += maxwell.charges[c][p];
+        for &r in &row_of {
+            own += maxwell.charges[r][p];
         }
         shares.ground[k] += rounded(own, floor);
-        for (j, &c) in conductor_of.iter().enumerate() {
+        for (j, (&c, &r)) in conductor_of.iter().zip(&row_of).enumerate() {
             if c != panel.conductor {
                 let to = shares.against(&layout, i, j);
-                to[k - layout.offsets[i]] += rounded(-maxwell.charges[c][p], floor);
+                to[k - layout.offsets[i]] += rounded(-maxwell.charges[r][p], floor);
             }
         }
     }
@@ -1164,7 +1209,11 @@ fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
         }
         other => Error::Window(other),
     })?;
-    let (net_of_conductor, conductor_of) = conductors(&nets, panels)?;
+    let Naming {
+        net_of_conductor,
+        conductor_of,
+        row_of: _,
+    } = conductors(&nets, panels)?;
     let layout = Layout::new(&nets);
 
     // The node of every panel of a net is found before any window is
@@ -1201,9 +1250,12 @@ fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
     .map_err(Error::Window)?;
     filing.flush(&layout, &node_of, &mut shares);
 
-    // The matrix follows the conductors in byte order: `sorted[n]` is the
-    // row of net `n`.
-    let sorted: Vec<usize> = conductor_of.iter().map(|&c| mesh.rank[c]).collect();
+    // The matrix follows the conductors in byte order, the floating ones
+    // left out: `sorted[n]` is the row of net `n`.
+    let sorted: Vec<usize> = conductor_of
+        .iter()
+        .map(|&c| mesh.held[mesh.rank[c]].expect("a net names a held conductor"))
+        .collect();
     let floor = SHARE_FLOOR
         * sorted
             .iter()
@@ -1468,6 +1520,7 @@ mod tests {
                 complete: false,
                 dropped: Vec::new(),
                 asymmetry: None,
+                cut_floating: Vec::new(),
             },
             vec![0, 1],
         )

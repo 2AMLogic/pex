@@ -110,6 +110,30 @@
 //! frequency to approach that limit; ask for zero to get the capacitance
 //! of the insulators alone.
 //!
+//! # Floating conductors
+//!
+//! A conductor of [`PanelMesh::floating`] is connected to nothing: it
+//! carries no net charge, neither in phase nor lagging, and has no row or
+//! column; `Y` is over the other conductors, as the
+//! [capacitance](crate::capacitance#floating-conductors) solve has them.
+//! With `f` floating and `g` held, it is the Schur complement of the
+//! admittance with every conductor held,
+//!
+//! ```text
+//!   Ŷ = Y_gg − Y_gf Y_ff⁻¹ Y_fg,                                          (6)
+//! ```
+//!
+//! formed on the complex columns as the real solve forms it on the real
+//! ones: one column per floating conductor against the factorisation of
+//! `P̃`, and a small `L D Lᵀ` factorisation of `Y_ff` to combine them.
+//! (6) is the admittance of the held conductors with the floating metal
+//! in their field, so (4) holds for it with the charges constrained to
+//! sum to zero on each floating conductor: it stores energy for every
+//! excitation and generates none, and the passivity checks below run on
+//! it as on a matrix without floating conductors. `cargo test --test
+//! floating` holds (6) to the matrix with every conductor held, at three
+//! frequencies over a conductive substrate.
+//!
 //! # Linear solve
 //!
 //! `P̃` has a positive definite real part by (4), so it factors as
@@ -186,8 +210,8 @@
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
-    refined, solve_stratified, validated, PanelMesh, Rules, SolveControl, SolveError, EPSILON_0,
-    PI, PIVOT_FLOOR,
+    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, PanelMesh, Rules,
+    SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
 };
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -293,13 +317,17 @@ impl Scalar for Complex {
     fn modulus(self) -> f64 {
         self.re.hypot(self.im)
     }
+    fn real(self) -> f64 {
+        self.re
+    }
 }
 
 /// Result of [`solve_admittance`]: `Y = G + jω C_eff` at one frequency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Admittance {
     /// The ports: conductor IDs in the order of [`PanelMesh::conductors`],
-    /// which is the order of the rows and columns of both matrices.
+    /// which is the order of the rows and columns of both matrices,
+    /// without the conductors that float: they have no row and no column.
     pub conductors: Vec<String>,
     /// The frequency of the solve in hertz.
     pub frequency_hz: f64,
@@ -333,62 +361,6 @@ impl Admittance {
             self.omega() * self.capacitance[row][column],
         ]
     }
-}
-
-/// Factors the complex symmetric matrix whose upper triangle `matrix`
-/// holds, row by row with `n` entries a row, as `L D Lᵀ` with `L` unit
-/// lower triangular and no conjugate anywhere. `L` is written below the
-/// diagonal and `D` is returned; the upper triangle, diagonal included, is
-/// left as it was. `Err` names the first row whose pivot has a real part
-/// not above [`PIVOT_FLOOR`] of that of its diagonal entry.
-fn factor(matrix: &mut [Complex], n: usize) -> Result<Vec<Complex>, usize> {
-    let mut diagonal = vec![Complex::ZERO; n];
-    for i in 0..n {
-        let (above, rest) = matrix.split_at_mut(i * n);
-        let row = &mut rest[..n];
-        // First `l_ij d_j`, which the rows above need no division for.
-        for j in 0..i {
-            let other = &above[j * n..j * n + j];
-            let sum = row[..j]
-                .iter()
-                .zip(other)
-                .fold(Complex::ZERO, |sum, (&a, &b)| sum + a * b);
-            row[j] = above[j * n + i] - sum;
-        }
-        let mut pivot = row[i];
-        for j in 0..i {
-            let scaled = row[j] / diagonal[j];
-            pivot = pivot - row[j] * scaled;
-            row[j] = scaled;
-        }
-        if pivot.re.is_nan() || !pivot.im.is_finite() || pivot.re <= PIVOT_FLOOR * row[i].re {
-            return Err(i);
-        }
-        diagonal[i] = pivot;
-    }
-    Ok(diagonal)
-}
-
-/// Solves `L D Lᵀ x = rhs` with the factor [`factor`] left in `matrix`.
-fn substitute(matrix: &[Complex], diagonal: &[Complex], n: usize, rhs: &[Complex]) -> Vec<Complex> {
-    let mut x = rhs.to_vec();
-    for i in 0..n {
-        let sum = matrix[i * n..i * n + i]
-            .iter()
-            .zip(&x[..i])
-            .fold(Complex::ZERO, |sum, (&l, &y)| sum + l * y);
-        x[i] = x[i] - sum;
-    }
-    for (value, &pivot) in x.iter_mut().zip(diagonal) {
-        *value = *value / pivot;
-    }
-    for i in (0..n).rev() {
-        let value = x[i];
-        for (y, &l) in x[..i].iter_mut().zip(&matrix[i * n..i * n + i]) {
-            *y = *y - l * value;
-        }
-    }
-    x
 }
 
 /// The first pivot of the `L Lᵀ` factorisation of the symmetric part of
@@ -435,9 +407,10 @@ fn failing_pivot(matrix: &[Vec<f64>], shift: f64, floor: f64) -> Option<f64> {
 /// A frequency that is negative or not finite is a
 /// [`SolveError::InvalidFrequency`], as is a positive one so small that
 /// the complex permittivity of a conductive slab overflows. Everything
-/// [`solve_stratified`] refuses is refused here, a mesh above 5792 panels
-/// at a positive frequency over a conductive slab among it. A result that
-/// is not passive is a [`SolveError::NotPassive`].
+/// [`solve_stratified`] refuses is refused here, floating conductors
+/// included, a mesh above 5792 panels at a positive frequency over a
+/// conductive slab among it. A result that is not passive is a
+/// [`SolveError::NotPassive`].
 pub fn solve_admittance(
     panels: &PanelMesh,
     medium: &StratifiedMedium,
@@ -492,12 +465,31 @@ pub fn solve_admittance(
             matrix[first * count + second] = value;
         }
     }
-    let diagonal = factor(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    let diagonal =
+        factor_ldl(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
 
     // The permittivities are relative, so charge is density times 4π ε₀.
     let scale = 4.0 * PI * EPSILON_0;
-    let mut columns = Vec::with_capacity(conductors);
-    for excited in 0..conductors {
+    let areas: Vec<f64> = facets.iter().map(|facet| facet.area).collect();
+    let mut solve = |rhs: Vec<Complex>, excited: usize| -> Result<Vec<Complex>, SolveError> {
+        refined(&matrix, &facets, &rhs, control, excited, |rhs| {
+            substitute_ldl(&matrix, &diagonal, count, rhs)
+        })
+    };
+    // The floating conductors are eliminated from every excitation as the
+    // real solve eliminates them, on the complex columns.
+    let eliminated = if panels.floating.is_empty() {
+        None
+    } else {
+        let (groups, conductors) = super::floating_groups(panels);
+        Some(Eliminated::new(
+            groups, conductors, &areas, scale, &mut solve,
+        )?)
+    };
+    let rows = panels.rows();
+    let held: Vec<usize> = (0..conductors).filter(|&c| rows[c].is_some()).collect();
+    let mut columns = Vec::with_capacity(held.len());
+    for &excited in &held {
         let rhs: Vec<Complex> = panels
             .panels
             .iter()
@@ -511,20 +503,28 @@ pub fn solve_admittance(
                 im: 0.0,
             })
             .collect();
-        let density = refined(&matrix, &facets, &rhs, control, excited, |rhs| {
-            substitute(&matrix, &diagonal, count, rhs)
-        })?;
+        let solved = solve(rhs, excited)?;
+        let density = match &eliminated {
+            Some(eliminated) => eliminated.reduce(&solved, &areas, scale),
+            None => solved,
+        };
         let mut sums = vec![Complex::ZERO; conductors];
         for ((panel, facet), &x) in panels.panels.iter().zip(&facets).zip(&density) {
             sums[panel.conductor] = sums[panel.conductor] + x * (scale * facet.area);
         }
         columns.push(sums);
     }
+    let ports = held.len();
     // Y = jω C̃: the charge in phase is C_eff and the charge that lags by
     // a quarter period is the conduction current over ω.
     let entries = |part: fn(Complex) -> f64| -> Vec<Vec<f64>> {
-        (0..conductors)
-            .map(|row| columns.iter().map(|column| part(column[row])).collect())
+        (0..ports)
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|column| part(column[held[row]]))
+                    .collect()
+            })
             .collect()
     };
     let capacitance = entries(|c| c.re);
@@ -540,9 +540,7 @@ pub fn solve_admittance(
             value,
         });
     }
-    let largest = (0..conductors)
-        .map(|i| capacitance[i][i])
-        .fold(0.0, f64::max);
+    let largest = (0..ports).map(|i| capacitance[i][i]).fold(0.0, f64::max);
     if let Some(value) = failing_pivot(&conductance, PASSIVITY_FLOOR * omega * largest, 0.0) {
         return Err(SolveError::NotPassive {
             conductance: true,
@@ -550,7 +548,7 @@ pub fn solve_admittance(
         });
     }
     Ok(Admittance {
-        conductors: panels.conductors.clone(),
+        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
         frequency_hz,
         conductance,
         capacitance,
@@ -561,6 +559,7 @@ pub fn solve_admittance(
 mod tests {
     use super::*;
     use crate::capacitance::residual;
+    use crate::capacitance::{factor_ldl as factor, substitute_ldl as substitute};
 
     fn c(re: f64, im: f64) -> Complex {
         Complex { re, im }

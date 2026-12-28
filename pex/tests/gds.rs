@@ -33,7 +33,7 @@ mod network;
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
 use network::{capacitance, check_invariants, conductance, solve_dense};
 use pex::capacitance::{Boundary, Medium};
-use pex::gds::{Error, LabelMap, LayerMap, Library, Read, ViaMap, Warning};
+use pex::gds::{Error, FillMap, LabelMap, LayerMap, Library, Read, ViaMap, Warning};
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
 use pex::pipeline::{self, Dielectric, Extraction, Options};
 use pex::resistance::Point;
@@ -43,6 +43,8 @@ use serde::Deserialize;
 const GDS: &[u8] = include_bytes!("fixtures/wires.gds");
 const STACKUP: &str = include_str!("fixtures/wires-stackup.toml");
 const MAP: &str = include_str!("fixtures/wires-map.json");
+const FILL_GDS: &[u8] = include_bytes!("fixtures/fill.gds");
+const FILL_MAP: &str = include_str!("fixtures/fill-map.json");
 const DBU_UM: f64 = 0.001;
 const OXIDE: f64 = 3.9;
 const PANEL_SAFETY: f64 = 2.0;
@@ -128,6 +130,7 @@ fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
 fn shape(layer: &str, net: &str, outline: Vec<Point>) -> Shape {
     Shape {
         layer: layer.to_owned(),
+        floating: false,
         net: Some(net.to_owned()),
         outline,
         holes: Vec::new(),
@@ -847,6 +850,7 @@ fn the_layer_map_loads_from_json_and_toml() {
              "vias": [ { "via": 0, "gds_layer": 67, "gds_datatype": 44 } ],
              "labels": [ { "gds_layer": 68, "gds_datatype": 5, "direction": "input" },
                          { "gds_layer": 69, "gds_datatype": 5 } ],
+             "fill": [ { "gds_layer": 68, "gds_datatype": 21, "layer": "M1" } ],
              "pins": [ { "name": "A", "kind": "instance", "path": ["U1"], "direction": "input",
                          "layer": "M2", "min": [0, 0], "max": [1000, 1000] },
                        { "name": "in", "kind": "port", "direction": "output", "layer": "M1",
@@ -866,6 +870,10 @@ direction = "input"
 [[labels]]
 gds_layer = 69
 gds_datatype = 5
+[[fill]]
+gds_layer = 68
+gds_datatype = 21
+layer = "M1"
 [[pins]]
 name = "A"
 kind = "instance"
@@ -910,6 +918,14 @@ max = { x = 1000, y = 1000 }
     );
     assert_eq!(json.pins[0].node_name(), "U1:A");
     assert_eq!(json.pins[1].direction, Direction::Output);
+    assert_eq!(
+        json.fill,
+        vec![FillMap {
+            layer: "M1".into(),
+            gds_layer: 68,
+            gds_datatype: 21
+        }]
+    );
     assert_eq!(json.cell.as_deref(), Some("TOP"));
     assert_eq!(json.window_um, Some([0.0, 0.0, 20.0, 20.0]));
     assert_eq!(json.expansion_limit, Some(4096));
@@ -917,6 +933,352 @@ max = { x = 1000, y = 1000 }
     assert_eq!(LayerMap::from_json("{}").unwrap(), LayerMap::default());
     assert_eq!(LayerMap::from_toml("").unwrap(), LayerMap::default());
     assert!(LayerMap::from_json("{ \"vias\": [ { \"via\": \"0\" } ] }").is_err());
+}
+
+// The fill fixture.
+
+/// The stream the fixture script writes with `--fixture fill`, from the
+/// writer of this file.
+fn fill_fixture() -> Vec<u8> {
+    use gds::*;
+    let square = |x0: i32, y0: i32, x1: i32, y1: i32| square(x0, y0, x1, y1);
+    let wire_a = (
+        "WIRE_A",
+        vec![
+            boundary(68, 20, &square(0, 0, 10000, 500)),
+            text(68, 5, "A", (500, 250)),
+            text(68, 5, "A", (9500, 250)),
+        ],
+    );
+    let wire_b = (
+        "WIRE_B",
+        vec![
+            boundary(68, 20, &square(0, 2000, 10000, 2500)),
+            text(68, 5, "B", (500, 2250)),
+            text(68, 5, "B", (9500, 2250)),
+        ],
+    );
+    let piece = ("SQUARE", vec![r#box(68, 21, &square(0, 0, 1000, 1000))]);
+    let top = (
+        "FILL",
+        vec![
+            sref("WIRE_A", (0, 0), None),
+            sref("WIRE_B", (0, 0), None),
+            aref("SQUARE", 5, 1, &[(1000, 750), (11000, 750), (1000, 750)]),
+            boundary(64, 20, &square(0, -3000, 10000, -2000)),
+        ],
+    );
+    let cells: [(&str, &[Vec<u8>]); 4] = [
+        (wire_a.0, &wire_a.1),
+        (wire_b.0, &wire_b.1),
+        (piece.0, &piece.1),
+        (top.0, &top.1),
+    ];
+    named(b"fill", &cells)
+}
+
+#[test]
+fn the_fill_fixture_is_the_one_the_script_writes() {
+    assert_eq!(FILL_GDS, fill_fixture());
+    let library = Library::from_bytes(FILL_GDS).unwrap();
+    assert_eq!(library.dbu_um(), DBU_UM);
+    assert_eq!(
+        library.cells().collect::<Vec<_>>(),
+        ["WIRE_A", "WIRE_B", "SQUARE", "FILL"]
+    );
+    assert_eq!(library.top().unwrap(), "FILL");
+}
+
+/// The fill map of the fixture, as the command reads it.
+fn fill_map() -> LayerMap {
+    LayerMap::from_json(FILL_MAP).unwrap()
+}
+
+#[test]
+fn fill_on_its_own_datatype_is_read_as_floating_metal() {
+    let read = Library::from_bytes(FILL_GDS)
+        .unwrap()
+        .read(&stackup(), &fill_map())
+        .unwrap();
+    // The boundary on 64/20 maps to nothing; the fill is taken.
+    assert_eq!(
+        read.warnings,
+        vec![Warning::UnmappedLayer {
+            gds_layer: 64,
+            gds_datatype: 20,
+            polygons: 1,
+            texts: 0
+        }]
+    );
+    let layout = &read.layout;
+    let square = |x0: i64, y0: i64| {
+        vec![
+            Point::new(x0, y0),
+            Point::new(x0 + 1000, y0),
+            Point::new(x0 + 1000, y0 + 1000),
+            Point::new(x0, y0 + 1000),
+        ]
+    };
+    let wire = |name: &str, outline: Vec<Point>| Shape {
+        layer: "M1".into(),
+        net: Some(name.into()),
+        floating: false,
+        outline,
+        holes: Vec::new(),
+    };
+    let fill = |k: i64| {
+        let mut outline = square(0, 0);
+        for point in &mut outline {
+            point.x += 1000 + 2000 * k;
+            point.y += 750;
+        }
+        Shape {
+            layer: "M1".into(),
+            net: None,
+            floating: true,
+            outline,
+            holes: Vec::new(),
+        }
+    };
+    // The wires, 10 by 0.5 µm, the fill squares of 1 µm in the array.
+    let mut a = square(0, 0);
+    a[2] = Point::new(10_000, 500);
+    a[1] = Point::new(10_000, 0);
+    a[3] = Point::new(0, 500);
+    let mut b = square(0, 2000);
+    b[1] = Point::new(10_000, 2000);
+    b[2] = Point::new(10_000, 2500);
+    b[3] = Point::new(0, 2500);
+    let expected: Vec<Shape> = vec![wire("A", a), wire("B", b)]
+        .into_iter()
+        .chain((0..5).map(fill))
+        .collect();
+    assert_eq!(layout.shapes, expected);
+    let pins: Vec<String> = layout.pins.iter().map(Pin::node_name).collect();
+    // The pins of the map first, then the ports the first text of a name
+    // binds: the second terminal of each wire is the caller's to give.
+    assert_eq!(pins, ["U1:A9", "U1:B9", "A", "B"]);
+    // The fill is five derived nets that float: no network, no warning,
+    // counted in the summary, in no file.
+    let stackup = stackup();
+    let nets = layout.resolve(&stackup).unwrap();
+    let names: Vec<&str> = nets.nets().iter().map(|net| net.name.as_str()).collect();
+    assert_eq!(names, ["A", "B", "net0", "net1", "net2", "net3", "net4"]);
+    let floating: Vec<&str> = nets
+        .nets()
+        .iter()
+        .filter(|net| net.floating)
+        .map(|net| net.name.as_str())
+        .collect();
+    assert_eq!(floating, ["net0", "net1", "net2", "net3", "net4"]);
+    assert!(nets.nets()[0].given && !nets.nets()[0].floating);
+    let mut options = options();
+    options.surface = pex::capacitance::SurfaceConvention::ThinSheet;
+    let extraction = extract(layout, &stackup, &options);
+    let summary = &extraction.summary;
+    assert_eq!(summary.floating.conductors, 5);
+    assert_eq!(summary.net_count, 2);
+    assert_eq!(summary.port_count, 4);
+    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    let [spef, spice, json] = bytes(&extraction);
+    assert_eq!(
+        spef.lines()
+            .filter(|line| line.starts_with("*D_NET "))
+            .count(),
+        2
+    );
+    for text in [&spef, &spice, &json] {
+        assert!(!text.contains("net0") && !text.contains("net4"), "{text}");
+    }
+    assert!(json.contains("\"floating\""), "{json}");
+    // The same from a TOML map.
+    let toml =
+        LayerMap::from_toml("fill = [ { gds_layer = 68, gds_datatype = 21, layer = \"M1\" } ]")
+            .unwrap();
+    let other = Library::from_bytes(FILL_GDS)
+        .unwrap()
+        .read(&stackup, &toml)
+        .unwrap();
+    // No label layer there, so the wires are unnamed; the fill is taken.
+    assert_eq!(
+        other
+            .layout
+            .shapes
+            .iter()
+            .map(|shape| (shape.floating, shape.outline.clone()))
+            .collect::<Vec<_>>(),
+        read.layout
+            .shapes
+            .iter()
+            .map(|shape| (shape.floating, shape.outline.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(other.warnings[0], read.warnings[0]);
+    assert_eq!(other.warnings.len(), 2);
+    assert!(other.layout.pins.is_empty());
+    // Without the fill layer the squares are an unmapped pair.
+    let unmapped = Library::from_bytes(FILL_GDS)
+        .unwrap()
+        .read(&stackup, &LayerMap::default())
+        .unwrap();
+    assert_eq!(unmapped.layout.shapes.len(), 2);
+    assert_eq!(
+        unmapped.warnings,
+        vec![
+            Warning::UnmappedLayer {
+                gds_layer: 64,
+                gds_datatype: 20,
+                polygons: 1,
+                texts: 0
+            },
+            Warning::UnmappedLayer {
+                gds_layer: 68,
+                gds_datatype: 5,
+                polygons: 0,
+                texts: 4
+            },
+            Warning::UnmappedLayer {
+                gds_layer: 68,
+                gds_datatype: 21,
+                polygons: 5,
+                texts: 0
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_text_over_fill_names_it_and_it_floats_no_more() {
+    use gds::*;
+    // A text over a fill square of the layer the square lies on: the
+    // square joins the net the text names and binds its port there, so
+    // it is a net of one pin, not floating metal.
+    let square = |x0: i32, y0: i32, x1: i32, y1: i32| square(x0, y0, x1, y1);
+    let cells: [(&str, &[Vec<u8>]); 2] = [
+        ("SQUARE", &[r#box(68, 21, &square(0, 0, 1000, 1000))]),
+        (
+            "TOP",
+            &[
+                aref("SQUARE", 2, 1, &[(1000, 1000), (5000, 1000), (1000, 1000)]),
+                text(68, 5, "A", (1500, 1500)),
+            ],
+        ),
+    ];
+    let stream = named(b"named", &cells);
+    let mut map = fill_map();
+    map.pins.clear();
+    let stackup = stackup();
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap();
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(nets.nets().len(), 2);
+    let named = nets.net("A").unwrap();
+    assert!(named.given && !named.floating);
+    assert_eq!(named.pins().count(), 1);
+    assert_eq!(nets.nets()[1].name, "net0");
+    assert!(nets.nets()[1].floating);
+    assert!(!nets.nets()[1].given);
+    let extraction = extract(&read.layout, &stackup, &options());
+    assert_eq!(extraction.summary.floating.conductors, 1);
+    assert_eq!(extraction.summary.net_count, 0);
+    assert_eq!(
+        extraction
+            .summary
+            .warnings
+            .iter()
+            .map(|warning| (warning.code, warning.net.as_str()))
+            .collect::<Vec<_>>(),
+        [(pex::pipeline::Code::TooFewPins, "A")]
+    );
+}
+
+#[test]
+fn a_fill_layer_that_cannot_be_read_is_refused_by_name() {
+    use gds::*;
+    let stream = named(
+        b"fill",
+        &[("TOP", &[boundary(68, 21, &square(0, 0, 10, 10))])],
+    );
+    let fill = |layer: &str, gds_layer: u32, gds_datatype: u32| FillMap {
+        layer: layer.into(),
+        gds_layer,
+        gds_datatype,
+    };
+    let mut map = LayerMap::default();
+    map.fill.push(fill("M3", 68, 21));
+    refused(
+        &stream,
+        &map,
+        Error::UnknownFillLayer {
+            fill: 0,
+            layer: "M3".into(),
+        },
+        "fill layer 0 of the layer map names conductor layer `M3`, which the stackup does not \
+         hold",
+    );
+    map.fill = vec![fill("M1", 68, 21), fill("M2", 68, 21)];
+    refused(
+        &stream,
+        &map,
+        Error::DuplicateFillLayer {
+            gds_layer: 68,
+            gds_datatype: 21,
+        },
+        "two fill layers of the map share GDS layer/datatype 68/21",
+    );
+    map.fill = vec![fill("M1", 68, 20)];
+    refused(
+        &stream,
+        &map,
+        Error::FillOverConductor {
+            gds_layer: 68,
+            gds_datatype: 20,
+            conductor: "M1".into(),
+        },
+        "a fill layer of the layer map shares GDS layer/datatype 68/20 with conductor `M1`",
+    );
+    map.fill = vec![fill("M1", 67, 44)];
+    map.vias.push(ViaMap {
+        via: 0,
+        gds_layer: 67,
+        gds_datatype: 44,
+    });
+    refused(
+        &stream,
+        &map,
+        Error::FillOverVia {
+            gds_layer: 67,
+            gds_datatype: 44,
+        },
+        "a fill layer of the layer map shares GDS layer/datatype 67/44 with a via of the map",
+    );
+    // A pin of the map over floating metal is refused when the layout
+    // is resolved, by name.
+    map.fill = vec![fill("M1", 68, 21)];
+    map.vias.clear();
+    map.pins.push(Pin {
+        name: "P".into(),
+        kind: PinKind::Port,
+        direction: Direction::InOut,
+        layer: "M1".into(),
+        min: Point::new(2, 2),
+        max: Point::new(8, 8),
+    });
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup(), &map)
+        .unwrap();
+    assert_eq!(
+        read.layout.resolve(&stackup()),
+        Err(pex::layout::Error::PinOnFloating { pin: 0 })
+    );
+    assert_eq!(
+        pex::layout::Error::PinOnFloating { pin: 0 }.to_string(),
+        "pin 0 lies on floating metal, which no net holds and no node names: unmark the metal \
+         or move the pin"
+    );
 }
 
 // The geode-fem reference.
@@ -2105,8 +2467,8 @@ fn what_is_left_out_is_listed() {
         ]
     );
     let texts: Vec<String> = read.warnings.iter().map(|w| w.to_string()).collect();
-    assert_eq!(texts[0], "GDS layer/datatype 64/5 maps to no conductor, via or label layer: 0 polygons and 1 texts are left out");
-    assert_eq!(texts[1], "GDS layer/datatype 64/20 maps to no conductor, via or label layer: 1 polygons and 0 texts are left out");
+    assert_eq!(texts[0], "GDS layer/datatype 64/5 maps to no conductor, via, fill or label layer: 0 polygons and 1 texts are left out");
+    assert_eq!(texts[1], "GDS layer/datatype 64/20 maps to no conductor, via, fill or label layer: 1 polygons and 0 texts are left out");
     assert_eq!(
         texts[4],
         "2 NODE elements, which draw no geometry, are left out"
