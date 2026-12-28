@@ -8,7 +8,7 @@
 //! with the elements they draw, `BOUNDARY`, `PATH`, `BOX`, `SREF`,
 //! `AREF` and `TEXT`. A `NODE` draws no geometry and is counted in a
 //! warning. The properties of an element, its `ELFLAGS` and its `PLEX`
-//! are read past: they name no geometry. OASIS is not read.
+//! are read past: they name no geometry. See [`crate::oasis`] for OASIS streams.
 //!
 //! # The model
 //!
@@ -139,10 +139,10 @@ use crate::layout::{Cut, LayerRegions, Layout, Pin, PinKind, Shape};
 use crate::resistance::{in_range, Point, RegionError, COORDINATE_LIMIT};
 use crate::stackup::Stackup;
 
-mod elements;
+pub(crate) mod elements;
 mod flatten;
 mod map;
-mod records;
+pub(crate) mod records;
 
 pub use map::{FillMap, LabelMap, ViaMap};
 
@@ -978,6 +978,10 @@ impl Label {
 }
 
 impl Library {
+    pub(crate) fn from_cells(dbu_um: f64, cells: Vec<elements::Cell>) -> Self {
+        Self { dbu_um, cells }
+    }
+
     /// Reads a GDSII stream from its bytes.
     ///
     /// # Errors

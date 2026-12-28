@@ -692,6 +692,25 @@ fn the_fixture_reads_to_the_model_by_hand() {
 }
 
 #[test]
+fn oasis_conversion_matches_the_resolved_gds_cells_and_all_three_outputs() {
+    let library = pex::oasis::Library::from_bytes(include_bytes!("fixtures/wires.oas")).unwrap();
+    let stackup = stackup();
+    for cell in ["WIRES", "CROSSING"] {
+        let gds = read(cell);
+        let oasis = library.read(&stackup, &map(cell)).unwrap();
+        assert_eq!(oasis.warnings, gds.warnings);
+        assert_eq!(
+            oasis.layout.resolve(&stackup).unwrap(),
+            gds.layout.resolve(&stackup).unwrap()
+        );
+        assert_eq!(
+            bytes(&extract(&oasis.layout, &stackup, &options())),
+            bytes(&extract(&gds.layout, &stackup, &options()))
+        );
+    }
+}
+
+#[test]
 fn the_pipeline_gives_the_same_bytes_from_the_stream_as_from_the_model() {
     let stackup = stackup();
     let options = options();
@@ -2665,12 +2684,13 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     let dir = Directory::new();
     let stackup = stackup();
     let from_stream = bytes(&extract(&read("WIRES").layout, &stackup, &options()));
-    let run = |more: &[&str]| {
-        let mut args = vec!["--layout", "wires.gds", "--stackup", "stackup.json"];
+    let run_layout = |layout: &str, more: &[&str]| {
+        let mut args = vec!["--layout", layout, "--stackup", "stackup.json"];
         args.extend_from_slice(more);
         args.extend_from_slice(COMMON);
         dir.pex(&args)
     };
+    let run = |more: &[&str]| run_layout("wires.gds", more);
     // Without a map the stream is read with its top cell, and the one
     // boundary on 64/20 is a warning on the standard error.
     let (ok, stderr) = run(&[
@@ -2745,6 +2765,73 @@ fn the_command_reads_a_stream_with_a_layer_map() {
             .json()
             .unwrap()
     );
+    // OASIS detection precedes filename dispatch. Compare the selected cell
+    // and cropped top separately, so ignoring either option changes the result.
+    let window_bytes = bytes(&extract(&windowed.layout, &stackup, &options()));
+    for (name, selection, expected) in [
+        (
+            "converted.gds",
+            ["--layer-map", "map.toml", "--cell", "CROSSING"],
+            &crossing,
+        ),
+        (
+            "layout.data",
+            ["--layer-map", "map.json", "--window", "11,2.5,23,4.5"],
+            &window_bytes,
+        ),
+    ] {
+        fs::write(dir.path(name), include_bytes!("fixtures/wires.oas")).unwrap();
+        let mut args = selection.to_vec();
+        args.extend([
+            "--spef",
+            "oas.spef",
+            "--spice",
+            "oas.spice",
+            "--json",
+            "oas.json",
+            "--subckt",
+            "dut",
+        ]);
+        let (ok, stderr) = run_layout(name, &args);
+        assert!(ok, "{stderr}");
+        for (file, text) in ["oas.spef", "oas.spice", "oas.json"].iter().zip(expected) {
+            assert_eq!(fs::read(dir.path(file)).unwrap(), text.as_bytes());
+        }
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_pex"))
+        .current_dir(&dir.0)
+        .args([
+            "--layout",
+            "missing.oas",
+            "--stackup",
+            "stackup.json",
+            "--layer-map",
+            "map.json",
+            "--epsilon-r",
+            "3.9",
+            "--json",
+            "missing.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read missing.oas"));
+
+    // A sparse file exercises the real 1 GiB limit without reading a gigabyte.
+    let large = dir.path("oversized.oas");
+    fs::write(&large, pex::oasis::SIGNATURE).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(pex::oasis::FILE_LIMIT as u64 + 1)
+        .unwrap();
+    let (ok, stderr) = run_layout("oversized.oas", &["--json", "oversized.json"]);
+    assert!(
+        !ok && stderr.contains("stream bytes limit (1073741824) exceeded"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("oversized.json"));
     // Faults: named, and no file written.
     let (ok, stderr) = run(&[
         "--json",
@@ -2899,7 +2986,7 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     ] {
         let (ok, stderr) = json_layout(&["--json", "x.json", flag, value]);
         assert!(
-            !ok && stderr.contains(&format!("{flag} goes with a .gds layout"))
+            !ok && stderr.contains(&format!("{flag} requires a GDSII or OASIS layout"))
                 && stderr.contains("USAGE"),
             "{stderr}"
         );
