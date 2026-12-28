@@ -185,7 +185,9 @@ fired:
 | `unverifiable: <reason>` | a check errored or could not run | 5c → KEEP |
 
 `no unique commits` and `landed` tags authorize pruning only at the commit that
-earned them. The last two are UNKNOWN, never auto-removed, `--prune` or not.
+earned them. A local verdict also requires the reviewed default ref to remain
+at the commit used for the check. The last two are UNKNOWN, never auto-removed,
+`--prune` or not.
 
 ### 5. If `--prune` flag is set
 
@@ -220,7 +222,9 @@ printf '%s %s\n' "$branch_sha" "$default_sha"
 separate shell, replace `<branch-sha>` with the first printed ID and
 `<default-sha>` with the second. For every SAFE result, keep the branch name,
 its `<branch-sha>` and its tag together through the report and confirmation.
-The tag clears only that commit.
+For a local check (5a or 5b arms 1–3), also record the full `<default-ref>`
+(`refs/heads/$default` used above) and `<default-sha>`. Use those recorded
+values at deletion.
 
 If either lookup fails, stop checking this candidate. That is **5c**: tag it
 `unverifiable: cannot resolve refs/heads/<name>` and KEEP it; 5a and every arm
@@ -424,10 +428,11 @@ commit added since the tip read would go with the branch.
 (or `.agents/skills/repo/references/branches-deletion.md`). At confirmation,
 establish exclusive access to all worktree writers as described there. If
 access cannot be established, report KEEP. Inside that scope, run its block in
-one call per SAFE record, with its step 1 branch assignment, its original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
-`no unique commits`, `-D` for a `landed` tag). The block removes the ref only
-while it still holds `<branch-sha>`, and keeps a branch that is checked out in
-a worktree, under a rebase or bisect, or — for `-d` — not merged.
+one call per SAFE record, passing the branch, reviewed commit, deletion mode
+and proof source as documented there. Pass the recorded default ref and
+commit for each local verdict. The transaction verifies those refs before
+deleting. The block also keeps a branch that is checked out in a worktree,
+under a rebase or bisect, or — for `-d` — not merged.
 
 Report what was deleted **with each branch's tag**, what was skipped for
 potential data loss, and what remains. A `PARTIAL` result means the reviewed

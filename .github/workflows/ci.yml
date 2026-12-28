@@ -55,6 +55,8 @@ jobs:
       PEX_REQUIRE_NGSPICE: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Test installed Repo Skills
+        run: python3 scripts/test-repo-skills.py
       - run: rustup show active-toolchain
       - name: Install ngspice
         run: |

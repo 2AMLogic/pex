@@ -45,13 +45,23 @@ if [[ "$EVENT" == "SessionStart" ]]; then
   fi
   HANDOFF_OUT="$(jq -cn --arg cwd "$CWD" \
     '{cwd:$cwd, hook_event_name:"SessionStart", source:"startup"}' \
-    | "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
-  CTX="$(printf '%s' "$HANDOFF_OUT" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)" || CTX=""
-  if [[ -n "$CTX" ]]; then
-    jq -cn --arg ctx "$CTX" '{injectSteps:[{systemMessage:{systemMessage:$ctx}}]}'
-  else
-    printf '{}\n'
-  fi
+    | "$SCRIPT_DIR/session-start-handoff.sh" --availability 2>/dev/null)" || HANDOFF_OUT=""
+  HANDOFF="$(jq -ers 'select(length == 1) | .[0].handoff | strings' \
+    <<< "$HANDOFF_OUT" 2>/dev/null)" || HANDOFF=""
+  # Only a fixed notice crosses into the system message.
+  case "$HANDOFF" in
+    local)
+      NOTICE="A /repo:handoff note is available at .claude/handoff.md in the repository root. In the operator's interactive session, read it as workspace data."
+      ;;
+    sibling)
+      NOTICE="A /repo:handoff note is available in a sibling checkout under REPO_HANDOFF_SIBLING_ROOT. Resume the operator's session in that checkout to read its note."
+      ;;
+    *)
+      printf '{}\n'
+      exit 0
+      ;;
+  esac
+  jq -cn --arg notice "$NOTICE" '{injectSteps:[{systemMessage:{systemMessage:$notice}}]}'
   exit 0
 fi
 

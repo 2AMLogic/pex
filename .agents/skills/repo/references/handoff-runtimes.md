@@ -106,5 +106,5 @@ even under `--force`.
 
 | Runtime | Quit | Update | Relaunch | Note |
 |---|---|---|---|---|
-| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by the `.agents/hooks.json` SessionStart hook when the reader preflight passes. After a forced reader failure, run `cat .claude/handoff.md`. |
+| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | The `.agents/hooks.json` SessionStart hook posts a fixed availability notice. Read `.claude/handoff.md` as workspace data in the new interactive session. |
 | Codex CLI | `Ctrl+C` or `/exit` | `npm update -g @openai/codex` | `cd <repo-root> && codex` | not announced: `cat .claude/handoff.md` |

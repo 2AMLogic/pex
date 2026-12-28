@@ -33,7 +33,10 @@ establish this scope.
 
 Run this in one call per SAFE record, with its step 1 branch assignment, its
 original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
-`no unique commits`, `-D` for a `landed` tag).
+`no unique commits`, `-D` for a `landed` tag). Set `<proof-source>` to
+`local` for step 5a or step 5b arms 1–3 and fill in the original
+`<default-ref>` and `<default-sha>` from the SAFE record. For a merged-PR
+verdict (arms 4 and 4b), use `forge` and leave the default placeholders alone.
 
 ```bash
 (
@@ -50,14 +53,29 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
   }
 
-  # Fill each placeholder here, once. Everything below reads the variables.
+  # Fill the recorded values here. Everything below reads the variables.
   delete_flag='<delete-flag>'
   branch_sha='<branch-sha>'
+  proof_source='<proof-source>'
+  default_ref='<default-ref>'
+  default_sha='<default-sha>'
   case $delete_flag in
     -d|-D) ;;
     *) keep_branch 'unverifiable: the delete mode must be -d or -D' ;;
   esac
   ref="refs/heads/$branch"
+  ref_checks=
+  case "$proof_source:$delete_flag" in
+    local:-d|local:-D)
+      [[ $default_ref == refs/heads/* && $default_ref != "$ref" ]] &&
+        git check-ref-format "$default_ref" &&
+        [[ $default_sha =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+        keep_branch 'unverifiable: the reviewed default ref and commit are required'
+      ref_checks="verify $default_ref $default_sha"$'\n'
+      ;;
+    forge:-D) ;;
+    *) keep_branch 'unverifiable: the proof source must match the SAFE verdict' ;;
+  esac
   if ! current_tip=$(git show-ref --verify --hash "$ref") ||
      [ "$current_tip" != "$branch_sha" ]; then
     keep_branch 'unverifiable: branch tip changed or could not be read'
@@ -176,7 +194,6 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -d "$path" ]; }
   }
 
-  merge_check=
   config_lock=
   if [ "$delete_flag" = -d ]; then
     # git branch --set-upstream-to and git config honor this lock, so the
@@ -210,7 +227,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
           ref_file_is_absent "$upstream" ||
             keep_branch 'unverifiable: cannot tell whether the upstream exists'
           # With no old value, verify requires that the ref still not exist.
-          merge_check="verify $upstream"$'\n' ;;
+          ref_checks+="verify $upstream"$'\n' ;;
         *) keep_branch 'unverifiable: upstream lookup failed' ;;
       esac
     fi
@@ -220,13 +237,20 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
       [ "$?" -eq 1 ] || keep_branch 'unverifiable: merge check failed'
       keep_branch "not merged into $merge_ref, which -d requires"
     }
-    merge_check+="verify $merge_ref $merged_into"$'\n'
+    # Git rejects two verifies of the same ref, including a verify through
+    # HEAD or a symbolic upstream. The reviewed default check covers it once.
+    merge_target=$(git symbolic-ref -q "$merge_ref") || merge_target=$merge_ref
+    if [ "$merge_target" = "$default_ref" ]; then
+      [ "$merged_into" = "$default_sha" ] ||
+        keep_branch 'unverifiable: the reviewed default ref changed'
+    else
+      ref_checks+="verify $merge_ref $merged_into"$'\n'
+    fi
   fi
-  # One transaction: the delete happens only if the merge target is unmoved
-  # and a missing upstream is still missing.
-  if ! delete_error=$(printf '%soption no-deref\ndelete %s %s\n' "$merge_check" "$ref" "$branch_sha" |
+  # Hold the refs that support the verdict through the delete.
+  if ! delete_error=$(printf '%soption no-deref\ndelete %s %s\n' "$ref_checks" "$ref" "$branch_sha" |
        git update-ref -m 'repo: prune branch' --stdin 2>&1); then
-    keep_branch "unverifiable: could not delete the reviewed tip, or the merge target changed ($delete_error)"
+    keep_branch "unverifiable: could not delete the reviewed tip or verify a containment ref ($delete_error)"
   fi
   # Config cleanup below needs git to take this lock itself.
   [ -z "$config_lock" ] || rm -f -- "$config_lock"
@@ -283,9 +307,9 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
 
 A changed or missing ref invalidates the verdict. Report KEEP and rerun the
 loss check from the resolver before any later attempt. The `git update-ref
---stdin` transaction compares the ref with `<branch-sha>` under the same lock it
-uses to delete it. A move to a different commit before deletion leaves that
-commit and its ref in place.
+--stdin` transaction compares the candidate with `<branch-sha>` and, for a local
+verdict, `<default-ref>` with `<default-sha>` under the locks it holds through
+deletion. If either ref moved to a different commit, the candidate stays.
 
 ## Worktree, merge and config checks
 
