@@ -37,7 +37,7 @@ use crate::stackup::Stackup;
 
 mod encoding;
 mod geometry;
-use encoding::Cursor;
+use encoding::{Cursor, StringKind};
 use geometry::{add, coord, Point};
 
 /// Maximum file size, and cumulative inflated bytes.
@@ -145,11 +145,11 @@ enum Name {
 }
 
 impl Name {
-    fn read(c: &mut Cursor, numbered: bool) -> Result<Self> {
+    fn read(c: &mut Cursor, numbered: bool, inline_kind: StringKind) -> Result<Self> {
         if numbered {
             Ok(Self::Ref(c.uint()?))
         } else {
-            Ok(Self::Inline(c.string()?.into()))
+            Ok(Self::Inline(c.string(inline_kind)?.into()))
         }
     }
 
@@ -181,7 +181,7 @@ struct Table<T> {
 }
 
 impl<T> Table<T> {
-    fn define(&mut self, c: &mut Cursor, explicit: bool, value: T, offset: usize) -> Result<()> {
+    fn define(&mut self, c: &mut Cursor, explicit: bool, value: T, offset: usize) -> Result<u64> {
         let id = if explicit {
             c.uint()?
         } else {
@@ -203,7 +203,7 @@ impl<T> Table<T> {
                 what: "duplicate name table reference number",
             });
         }
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -306,14 +306,23 @@ struct RawCell {
     elements: Vec<Record>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum PropertyTable {
+    Name,
+    String,
+}
+
+struct ForwardProperty {
+    first_use: usize,
+    required: StringKind,
+}
+
 #[derive(Default)]
 struct Decoder {
     names: Table<Box<str>>,
     texts: Table<Box<str>>,
-    properties: Table<()>,
-    property_strings: Table<()>,
-    // (is PROPSTRING, reference number) -> first use before definition.
-    property_refs: HashMap<(bool, u64), usize>,
+    property_tables: [Table<StringKind>; 2],
+    property_refs: HashMap<(PropertyTable, u64), ForwardProperty>,
     strict_offsets: [Option<(usize, usize)>; 6],
     first_offsets: [usize; 6],
     cells: Vec<RawCell>,
@@ -463,7 +472,7 @@ impl Decoder {
         let (drawing, origin, repeated) = match id {
             PLACEMENT | PLACEMENT_TRANSFORM => {
                 let name = field(&mut m.placement_name, info & 128 != 0, c, |c| {
-                    Name::read(c, info & 64 != 0)
+                    Name::read(c, info & 64 != 0, StringKind::Name)
                 })?;
                 let exact = |value| Real { value, exact: true };
                 let mag = if id == PLACEMENT_TRANSFORM && info & 4 != 0 {
@@ -492,7 +501,7 @@ impl Decoder {
             }
             TEXT => {
                 let text = field(&mut m.text, info & 64 != 0, c, |c| {
-                    Name::read(c, info & 32 != 0)
+                    Name::read(c, info & 32 != 0, StringKind::Ascii)
                 })?;
                 let layer = self.layer(c, info, true)?;
                 let origin = position(c, info, &mut self.modal.text_xy, self.modal.relative)?;
@@ -561,22 +570,51 @@ impl Decoder {
         Ok(())
     }
 
-    fn property_ref(&mut self, string: bool, id: u64, offset: usize) -> Result<()> {
-        let table = if string {
-            &self.property_strings
-        } else {
-            &self.properties
-        };
-        if !table.values.contains_key(&id) {
-            self.property_refs.entry((string, id)).or_insert(offset);
-            check(
-                self.property_refs.len(),
-                PROPERTY_REF_LIMIT,
-                "distinct forward property references",
-                offset,
-            )?;
+    fn define_property(
+        &mut self,
+        c: &mut Cursor,
+        table: PropertyTable,
+        explicit: bool,
+        offset: usize,
+    ) -> Result<()> {
+        let field = c.offset();
+        // PROPSTRING itself is binary. Its uses specify the required string type.
+        let kind = StringKind::classify(c.bytes()?);
+        if table == PropertyTable::Name {
+            kind.require(StringKind::Name, field)?;
+        }
+        let id = self.property_tables[table as usize].define(c, explicit, kind, offset)?;
+        if let Some(pending) = self.property_refs.get(&(table, id)) {
+            kind.require(pending.required, field)?;
         }
         Ok(())
+    }
+
+    fn property_ref(
+        &mut self,
+        table: PropertyTable,
+        id: u64,
+        required: StringKind,
+        offset: usize,
+    ) -> Result<()> {
+        if let Some(kind) = self.property_tables[table as usize].values.get(&id) {
+            return kind.require(required, offset);
+        }
+        // One pending entry covers uses of the same ID as different string types.
+        let pending = self
+            .property_refs
+            .entry((table, id))
+            .or_insert(ForwardProperty {
+                first_use: offset,
+                required,
+            });
+        pending.required = pending.required.max(required);
+        check(
+            self.property_refs.len(),
+            PROPERTY_REF_LIMIT,
+            "distinct forward property references",
+            offset,
+        )
     }
 
     fn property(&mut self, c: &mut Cursor, offset: usize) -> Result<()> {
@@ -591,9 +629,9 @@ impl Decoder {
         }
         if has_name {
             if info & 2 != 0 {
-                self.property_ref(false, c.uint()?, offset)?;
+                self.property_ref(PropertyTable::Name, c.uint()?, StringKind::Name, offset)?;
             } else {
-                c.string()?;
+                c.string(StringKind::Name)?;
             }
         }
         if reuse_values {
@@ -611,11 +649,22 @@ impl Decoder {
                 8 | 9 => {
                     c.uint()?;
                 }
-                10..=12 => {
+                10 => {
+                    c.string(StringKind::Ascii)?;
+                }
+                11 => {
                     c.bytes()?;
                 }
-                13..=15 => {
-                    self.property_ref(true, c.uint()?, offset)?;
+                12 => {
+                    c.string(StringKind::Name)?;
+                }
+                kind @ 13..=15 => {
+                    let required = match kind {
+                        13 => StringKind::Ascii,
+                        14 => StringKind::Binary,
+                        _ => StringKind::Name,
+                    };
+                    self.property_ref(PropertyTable::String, c.uint()?, required, offset)?;
                 }
                 _ => {
                     return Err(Error::Invalid {
@@ -766,26 +815,24 @@ impl Decoder {
                     let explicit = id.is_multiple_of(2);
                     match id {
                         3 | 4 => {
-                            let s = c.string()?.into();
+                            let s = c.string(StringKind::Name)?.into();
                             self.names.define(c, explicit, s, offset)?;
                         }
                         5 | 6 => {
-                            let s = c.string()?.into();
+                            let s = c.string(StringKind::Ascii)?.into();
                             self.texts.define(c, explicit, s, offset)?;
                         }
                         7 | 8 => {
-                            c.string()?;
-                            self.properties.define(c, explicit, (), offset)?;
+                            self.define_property(c, PropertyTable::Name, explicit, offset)?;
                         }
                         _ => {
-                            c.bytes()?;
-                            self.property_strings.define(c, explicit, (), offset)?;
+                            self.define_property(c, PropertyTable::String, explicit, offset)?;
                         }
                     }
                 }
                 11 | 12 => {
                     // LAYERNAME carries a name and two intervals, without a reference number.
-                    c.string()?;
+                    c.string(StringKind::Name)?;
                     for _ in 0..2 {
                         match c.uint()? {
                             0 => {}
@@ -806,7 +853,7 @@ impl Decoder {
                     }
                 }
                 13 | 14 => {
-                    let name = Name::read(c, id == 13)?;
+                    let name = Name::read(c, id == 13, StringKind::Name)?;
                     self.cells.push(RawCell {
                         name,
                         offset,
@@ -860,13 +907,15 @@ impl Decoder {
         let missing = self
             .property_refs
             .into_iter()
-            .filter_map(|((string, id), offset)| {
-                let (table, label) = if string {
-                    (&self.property_strings, "PROPSTRING")
-                } else {
-                    (&self.properties, "PROPNAME")
+            .filter_map(|((table, id), pending)| {
+                let label = match table {
+                    PropertyTable::String => "PROPSTRING",
+                    PropertyTable::Name => "PROPNAME",
                 };
-                (!table.values.contains_key(&id)).then_some((offset, label, id))
+                (!self.property_tables[table as usize]
+                    .values
+                    .contains_key(&id))
+                .then_some((pending.first_use, label, id))
             });
         if let Some((offset, table, id)) = missing.min() {
             return Err(Error::UnknownName { offset, table, id });
@@ -980,7 +1029,7 @@ impl Library {
         let mut c = Cursor::file(bytes);
         c.take(SIGNATURE.len())?;
         let start = c.offset();
-        if c.uint()? != 1 || c.string()? != "1.0" {
+        if c.uint()? != 1 || c.string(StringKind::Ascii)? != "1.0" {
             return Err(Error::Invalid {
                 offset: start,
                 what: "expected OASIS 1.0 START",
@@ -1045,12 +1094,19 @@ mod tests {
     fn forward_property_budget_counts_distinct_table_and_id_pairs() {
         let mut decoder = Decoder::default();
         for id in 0..PROPERTY_REF_LIMIT as u64 {
-            decoder.property_ref(false, id, 10).unwrap();
+            decoder
+                .property_ref(PropertyTable::Name, id, StringKind::Name, 10)
+                .unwrap();
         }
-        decoder.property_ref(false, 0, 20).unwrap();
-        assert_eq!(decoder.property_refs[&(false, 0)], 10);
+        decoder
+            .property_ref(PropertyTable::Name, 0, StringKind::Name, 20)
+            .unwrap();
         assert_eq!(
-            decoder.property_ref(true, 0, 30),
+            decoder.property_refs[&(PropertyTable::Name, 0)].first_use,
+            10
+        );
+        assert_eq!(
+            decoder.property_ref(PropertyTable::String, 0, StringKind::Binary, 30),
             Err(Error::Limit {
                 offset: 30,
                 what: "distinct forward property references",

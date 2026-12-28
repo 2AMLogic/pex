@@ -89,6 +89,73 @@ fn sorted(points: &[Point]) -> Vec<Point> {
     p
 }
 
+fn assert_invalid_at(bytes: &[u8], expected: usize) {
+    let error = Library::from_bytes(bytes).unwrap_err();
+    assert!(
+        matches!(error, Error::Invalid { offset, .. } if offset == expected),
+        "expected an invalid field at byte {expected}, got {error}"
+    );
+}
+
+#[test]
+fn cell_names_are_checked_at_the_inline_or_table_string() {
+    let rect = [20, 0x63, 68, 20, 12, 8];
+    let mut by_id = vec![13, 7];
+    by_id.extend(rect);
+    by_id.push(4); // explicit forward CELLNAME
+    for (name, valid) in [
+        (b"TOP".as_slice(), true),
+        (b"!~", true),
+        (b"", false),
+        (b"A B", false),
+        (b"A\x7f", false),
+        ("µ".as_bytes(), false),
+    ] {
+        let encoded = string(name);
+        let inline = [&[14], encoded.as_slice(), &rect].concat();
+        let table = [by_id.as_slice(), &encoded, &[7]].concat();
+        for (records, field) in [(inline, 1), (table, by_id.len())] {
+            let bytes = stream(&records);
+            if valid {
+                let library = Library::from_bytes(&bytes).unwrap();
+                assert_eq!(library.cells().next().unwrap().as_bytes(), name);
+                let read = library.read(&stackup(), &LayerMap::default()).unwrap();
+                assert_eq!(
+                    outline(&read.layout, 0),
+                    sorted(&[(0, 0), (12, 0), (12, 8), (0, 8)])
+                );
+            } else {
+                assert_invalid_at(&bytes, start(false).len() + field);
+            }
+        }
+    }
+    assert_invalid_at(&stream(&block(&[14, 0])), start(false).len());
+}
+
+#[test]
+fn placement_property_and_layer_names_use_the_name_string_rules() {
+    for (prefix, suffix) in [
+        (vec![7], vec![]),                        // PROPNAME
+        (vec![11], vec![0, 0]),                   // LAYERNAME
+        (cell(&[17, 0x80]), vec![]),              // inline PLACEMENT name
+        (cell(&[28, 0x04]), vec![]),              // inline PROPERTY name
+        (cell(&[28, 0x14, 1, b'P', 12]), vec![]), // name-valued PROPERTY
+    ] {
+        let records = [prefix.as_slice(), &[0], &suffix].concat();
+        assert_invalid_at(&stream(&records), start(false).len() + prefix.len());
+    }
+
+    // TEXTSTRING and inline TEXT can be empty or contain spaces.
+    for value in [b"".as_slice(), b"A B"] {
+        let encoded = string(value);
+        let mut records = vec![5];
+        records.extend(&encoded);
+        records.extend(cell(&[19, 0x63, 0, 68, 5, 19, 0x40]));
+        records.extend(&encoded);
+        Library::from_bytes(&stream(&records)).unwrap();
+    }
+}
+
 #[test]
 fn sparse_forward_names_nested_transforms_and_text_port() {
     let mut b = vec![13, 37, 18, 0xf6, 9]; // TOP places MID at (100,200), scaled by 1, rotated 90.
@@ -413,10 +480,40 @@ fn repeated_property_references_report_the_first_missing_use() {
 }
 
 #[test]
+fn property_string_references_obey_the_type_of_each_use() {
+    for (value, kind, valid) in [
+        (b"!~".as_slice(), 15, true), // n-string
+        (b"", 15, false),
+        (b"A B", 15, false),
+        (b"A B", 13, true), // a-string
+        (b"", 13, true),
+        (b"\xff", 13, false),
+        (b"\x00\xff", 14, true), // b-string
+    ] {
+        let table = [&[9], string(value).as_slice()].concat();
+        // A stricter use between two binary uses still constrains ID 0.
+        let property = [28, 0x34, 1, b'P', 14, 0, kind, 0, 14, 0];
+        for forward in [false, true] {
+            let (records, field) = if forward {
+                ([property.as_slice(), &table].concat(), property.len() + 1)
+            } else {
+                ([table.as_slice(), &property].concat(), table.len())
+            };
+            let bytes = stream(&records);
+            if valid {
+                Library::from_bytes(&bytes).unwrap();
+            } else {
+                assert_invalid_at(&bytes, start(false).len() + field);
+            }
+        }
+    }
+}
+
+#[test]
 fn metadata_uses_numbered_tables_and_variable_length_values() {
     let mut b = vec![28, 0x36, 91, 8]; // PROPERTY: explicit name ref and three values
     b.extend(uint(123456));
-    b.extend([13, 37, 11, 3, 255, 0, 128]); // integer, propstring ref, binary string
+    b.extend([14, 37, 11, 3, 255, 0, 128]); // integer, binary PROPSTRING ref, binary string
     b.extend([8, 4, b'N', b'A', b'M', b'E', 91, 10, 2, 0, 255, 37]);
     b.extend([
         11, 3, b'M', b'/', b'1', 4, 67, 69, 3, 20, 12, 1, b'T', 0, 1, 5,

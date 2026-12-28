@@ -3,6 +3,46 @@
 use super::{Error, Result};
 use crate::gds::records::Real;
 
+/// P39 string types, ordered from arbitrary bytes to the most restrictive.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum StringKind {
+    #[default]
+    Binary,
+    Ascii,
+    Name,
+}
+
+impl StringKind {
+    pub fn classify(bytes: &[u8]) -> Self {
+        let mut kind = if bytes.is_empty() {
+            Self::Ascii
+        } else {
+            Self::Name
+        };
+        for byte in bytes {
+            match byte {
+                b'!'..=b'~' => {}
+                b' ' => kind = Self::Ascii,
+                _ => return Self::Binary,
+            }
+        }
+        kind
+    }
+
+    pub fn require(self, required: Self, offset: usize) -> Result<()> {
+        if self < required {
+            return Err(Error::Invalid {
+                offset,
+                what: match required {
+                    Self::Name => "OASIS n-string requires one or more printable ASCII characters excluding space",
+                    _ => "OASIS a-string requires printable ASCII characters",
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Cursor<'a> {
     bytes: &'a [u8],
     pub pos: usize,
@@ -95,9 +135,11 @@ impl<'a> Cursor<'a> {
         self.take(len)
     }
 
-    pub fn string(&mut self) -> Result<&'a str> {
+    pub fn string(&mut self, kind: StringKind) -> Result<&'a str> {
         let offset = self.offset();
-        std::str::from_utf8(self.bytes()?).map_err(|_| Error::Invalid {
+        let bytes = self.bytes()?;
+        StringKind::classify(bytes).require(kind, offset)?;
+        std::str::from_utf8(bytes).map_err(|_| Error::Invalid {
             offset,
             what: "invalid string",
         })
