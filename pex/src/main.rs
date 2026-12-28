@@ -71,6 +71,7 @@ use pex::capacitance::{
 };
 use pex::gds::{self, LayerMap, Library};
 use pex::layout::Layout;
+use pex::oasis;
 use pex::pipeline::{self, Dielectric, Options};
 use pex::spef;
 use pex::spice;
@@ -268,6 +269,7 @@ enum Fault {
     Stackup(StackupError),
     Layout(serde_json::Error),
     Gds(gds::Error),
+    Oasis(oasis::Error),
     LayerMapJson(serde_json::Error),
     LayerMapToml(toml::de::Error),
     Medium(SolveError),
@@ -295,6 +297,7 @@ impl fmt::Display for Fault {
             Self::Stackup(error) => write!(f, "{error}"),
             Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
             Self::Gds(error) => write!(f, "the GDSII stream cannot be read: {error}"),
+            Self::Oasis(error) => write!(f, "the OASIS stream cannot be read: {error}"),
             Self::LayerMapJson(error) => {
                 write!(f, "the layer map is not in its JSON form: {error}")
             }
@@ -350,7 +353,7 @@ fn layout(
     window: Option<&str>,
 ) -> Result<(Layout, Vec<gds::Warning>), Fault> {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some("gds") => {
+        Some("gds") if !oasis::is_oasis(&fs::read(path).unwrap_or_default()) => {
             let bytes = fs::read(path).map_err(|source| Fault::Read {
                 path: path.to_owned(),
                 source,
@@ -369,6 +372,29 @@ fn layout(
             };
             let read = Library::from_bytes(&bytes)
                 .and_then(|library| library.read(stackup, &map))
+                .map_err(Fault::Gds)?;
+            Ok((read.layout, read.warnings))
+        }
+        _ if oasis::is_oasis(&fs::read(path).unwrap_or_default()) => {
+            let bytes = fs::read(path).map_err(|source| Fault::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+            let map = match map {
+                Some(path) => layer_map(path)?,
+                None => LayerMap::default(),
+            };
+            let map = LayerMap {
+                cell: cell.map(str::to_owned).or(map.cell),
+                window_um: match window {
+                    Some(text) => Some(parse_window(text)?),
+                    None => map.window_um,
+                },
+                ..map
+            };
+            let read = oasis::Library::from_bytes(&bytes)
+                .map_err(Fault::Oasis)?
+                .read(stackup, &map)
                 .map_err(Fault::Gds)?;
             Ok((read.layout, read.warnings))
         }

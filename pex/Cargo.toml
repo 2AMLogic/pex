@@ -14,4 +14,5 @@ categories = ["science", "command-line-utilities"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }

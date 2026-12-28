@@ -5,6 +5,7 @@ pub mod bias;
 pub mod capacitance;
 pub mod gds;
 pub mod layout;
+pub mod oasis;
 pub mod pipeline;
 pub mod rc;
 pub mod reduce;
