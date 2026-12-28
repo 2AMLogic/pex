@@ -3,7 +3,7 @@
 //! summary, through [`pex::pipeline`].
 //!
 //! ```text
-//! pex --layout <layout.json|gds> --stackup <stackup.json|toml>
+//! pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
 //!     [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
 //!     [--spef <file>] [--spice <file>] [--json <file>]
 //!     (--epsilon-r <f> [--ground-plane <z um>]
@@ -16,14 +16,13 @@
 //! ```
 //!
 //! The layout is the [JSON form](pex::layout::Layout::from_json) of the
-//! model, or a binary GDSII stream, a `.gds` file, read
-//! by [`pex::gds`] against the stackup and a
+//! model, a GDSII stream (`.gds`), or an OASIS stream identified by
+//! its signature at any filename. Both stream readers use the stackup and a
 //! [layer map](pex::gds::LayerMap), a JSON or TOML document by its
 //! extension: the stream's top cell, or the cell `--cell` names, kept
 //! to the window `--window` gives in micrometres. What the stream draws
 //! that the model takes neither is a warning on the standard error, by
-//! layer and datatype. A file of any other name is read as the JSON
-//! form, which takes none of `--layer-map`, `--cell` and `--window`.
+//! layer and datatype. The JSON layout form takes none of `--layer-map`, `--cell` and `--window`.
 //! The stackup is a JSON or TOML stackup document,
 //! by its extension. At least one output is named. The dielectric is one
 //! homogeneous permittivity, with the dielectric open or bounded below by
@@ -69,7 +68,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -88,7 +87,7 @@ const USAGE: &str = "\
 pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON summary
 
 USAGE:
-    pex --layout <layout.json|gds> --stackup <stackup.json|toml>
+    pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
         [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
         [--spef <file>] [--spice <file>] [--json <file>]
         (--epsilon-r <f> [--ground-plane <z um>] |
@@ -99,11 +98,11 @@ USAGE:
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
-    --layout <file>        The layout model in its JSON form (any name but .gds), or a binary GDSII stream (.gds)
+    --layout <file>        OASIS (signature, any name), GDSII (.gds), or a JSON layout model
     --stackup <file>       A stackup document, JSON or TOML by its extension
-    --layer-map <file>     The layer map of a GDSII stream: via layers, label layers, pins, JSON or TOML
+    --layer-map <file>     The layer map of a GDSII or OASIS stream: via layers, label layers, pins, JSON or TOML
     --cell <name>          The cell of the stream to read; without it, the only cell no other references
-    --window <x0,y0,x1,y1> Keep a GDSII stream to the window, in micrometres; whole shapes
+    --window <x0,y0,x1,y1> Keep a GDSII or OASIS stream to the window, in micrometres; whole shapes
     --spef <file>          Write the IEEE 1481 SPEF file
     --spice <file>         Write the SPICE subcircuit of the reduced network
     --json <file>          Write the JSON summary
@@ -279,7 +278,7 @@ enum Fault {
     },
     Stackup(StackupError),
     Layout(serde_json::Error),
-    Gds(gds::Error),
+    Stream(&'static str, gds::Error),
     Oasis(oasis::Error),
     LayerMapJson(serde_json::Error),
     LayerMapToml(toml::de::Error),
@@ -307,7 +306,7 @@ impl fmt::Display for Fault {
             Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Stackup(error) => write!(f, "{error}"),
             Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
-            Self::Gds(error) => write!(f, "the GDSII stream cannot be read: {error}"),
+            Self::Stream(format, error) => write!(f, "the {format} stream cannot be read: {error}"),
             Self::Oasis(error) => write!(f, "the OASIS stream cannot be read: {error}"),
             Self::LayerMapJson(error) => {
                 write!(f, "the layer map is not in its JSON form: {error}")
@@ -350,12 +349,7 @@ fn stackup(path: &Path) -> Result<Stackup, Fault> {
     .map_err(Fault::Stackup)
 }
 
-/// The layout at `path`: a GDSII stream for a `.gds` file, or else the
-/// JSON form of the model. A stream is read against the stackup
-/// with the layer map at `map` when one is named, the cell `cell`
-/// names over the one the map names, and the window `window` gives over
-/// the one of the map. The warnings of the stream come back with the
-/// layout.
+/// Open the layout once. Sniff its signature before applying filename rules.
 fn layout(
     path: &Path,
     stackup: &Stackup,
@@ -363,72 +357,75 @@ fn layout(
     cell: Option<&str>,
     window: Option<&str>,
 ) -> Result<(Layout, Vec<gds::Warning>), Fault> {
-    match path.extension().and_then(|extension| extension.to_str()) {
-        Some("gds") if !oasis::is_oasis(&fs::read(path).unwrap_or_default()) => {
-            let bytes = fs::read(path).map_err(|source| Fault::Read {
-                path: path.to_owned(),
-                source,
-            })?;
-            let map = match map {
-                Some(path) => layer_map(path)?,
-                None => LayerMap::default(),
-            };
-            let map = LayerMap {
-                cell: cell.map(str::to_owned).or(map.cell),
-                window_um: match window {
-                    Some(text) => Some(parse_window(text)?),
-                    None => map.window_um,
-                },
-                ..map
-            };
-            let read = Library::from_bytes(&bytes)
-                .and_then(|library| library.read(stackup, &map))
-                .map_err(Fault::Gds)?;
-            Ok((read.layout, read.warnings))
+    let read_error = |source| Fault::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut bytes = Vec::new();
+    let prefix = oasis::SIGNATURE.len();
+    file.by_ref()
+        .take(prefix as u64)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    let oasis = oasis::is_oasis(&bytes);
+    if oasis {
+        let limit = oasis::FILE_LIMIT;
+        if file.metadata().map_err(read_error)?.len() > limit as u64 {
+            return Err(Fault::Oasis(oasis::Error::Limit {
+                offset: 0,
+                what: "stream bytes",
+                limit: limit as u64,
+            }));
         }
-        _ if oasis::is_oasis(&fs::read(path).unwrap_or_default()) => {
-            let bytes = fs::read(path).map_err(|source| Fault::Read {
-                path: path.to_owned(),
-                source,
-            })?;
-            let map = match map {
-                Some(path) => layer_map(path)?,
-                None => LayerMap::default(),
-            };
-            let map = LayerMap {
-                cell: cell.map(str::to_owned).or(map.cell),
-                window_um: match window {
-                    Some(text) => Some(parse_window(text)?),
-                    None => map.window_um,
-                },
-                ..map
-            };
-            let read = oasis::Library::from_bytes(&bytes)
-                .map_err(Fault::Oasis)?
-                .read(stackup, &map)
-                .map_err(Fault::Gds)?;
-            Ok((read.layout, read.warnings))
-        }
-        _ => {
-            let stray = [
-                ("--layer-map", map.is_some()),
-                ("--cell", cell.is_some()),
-                ("--window", window.is_some()),
-            ]
-            .into_iter()
-            .find(|(_, given)| *given);
-            if let Some((flag, _)) = stray {
-                return Err(Fault::Usage(format!(
-                    "{flag} goes with a .gds layout, not with {}",
-                    path.display()
-                )));
-            }
-            let text = read(path)?;
-            Layout::from_json(&text)
-                .map(|layout| (layout, Vec::new()))
-                .map_err(Fault::Layout)
-        }
+        file.take((limit + 1 - prefix) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+    } else {
+        file.read_to_end(&mut bytes).map_err(read_error)?;
     }
+    if !oasis && path.extension().is_none_or(|ext| ext != "gds") {
+        let stray = [
+            ("--layer-map", map.is_some()),
+            ("--cell", cell.is_some()),
+            ("--window", window.is_some()),
+        ]
+        .into_iter()
+        .find(|(_, given)| *given);
+        if let Some((flag, _)) = stray {
+            return Err(Fault::Usage(format!(
+                "{flag} requires a GDSII or OASIS layout, got {}",
+                path.display()
+            )));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|e| read_error(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+        return Layout::from_json(&text)
+            .map(|layout| (layout, Vec::new()))
+            .map_err(Fault::Layout);
+    }
+
+    let mut map = match map {
+        Some(path) => layer_map(path)?,
+        None => LayerMap::default(),
+    };
+    if let Some(name) = cell {
+        map.cell = Some(name.to_owned());
+    }
+    if let Some(text) = window {
+        map.window_um = Some(parse_window(text)?);
+    }
+    let read = if oasis {
+        oasis::Library::from_bytes(&bytes)
+            .map_err(Fault::Oasis)?
+            .read(stackup, &map)
+            .map_err(|e| Fault::Stream("OASIS", e))?
+    } else {
+        Library::from_bytes(&bytes)
+            .and_then(|lib| lib.read(stackup, &map))
+            .map_err(|e| Fault::Stream("GDSII", e))?
+    };
+    Ok((read.layout, read.warnings))
 }
 
 /// The layer map at `path`: JSON or TOML by its extension.

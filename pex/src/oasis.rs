@@ -1,1062 +1,958 @@
-//! A SEMI P39 OASIS stream, read into the [layout model](crate::layout)
-//! against a stackup and a [layer map](crate::gds::LayerMap).
+//! SEMI P39 OASIS 1.0 input. The reader scans the stream sequentially,
+//! resolves numbered names after END, and feeds the same cell library,
+//! hierarchy traversal, layer mapping and port binding as [`crate::gds`].
+//! An OASIS file is recognized by its signature, independently of its name.
 //!
-//! # What is read
+//! RECTANGLE, POLYGON, PATH, TRAPEZOID (including compact forms), TEXT and
+//! PLACEMENT support absolute/relative coordinates, modal fields and all
+//! twelve repetition encodings. The shared layout model accepts Manhattan
+//! paths and unit-scale, orthogonal placements. Circles and extension
+//! records report their record name. Properties and layer names are metadata.
+//! Offset tables can occur in START or END. The reader consumes validation
+//! signatures but does not verify their checksums.
 //!
-//! The stream is read record by record from its bytes: the `%SEMI-OASIS%`
-//! signature, the `START` record with its resolution, the cells with the
-//! elements they draw, `BOX`, `POLYGON`, `PATH`, `TEXT` and `PLACEMENT`
-//! records, their `CELLNAME` records, and the `END` record. A `CBLOCK`
-//! is inflated (DEFLATE, [SEMI P39] §7) and its records read in the
-//! modal state of the stream, which a compressed block does not reset.
-//! Property records, layer/datatype records and text strings are read
-//! into the modal state they define or past. Every element the GDSII
-//! reader draws is drawn here through the same [`crate::gds`] cells, so
-//! the hierarchy, the layer map, the ports and the faults below the
-//! stream are those of `pex::gds`.
+//! A file is limited to 1 GiB, including a separate 1 GiB budget for all
+//! inflated bytes. A CBLOCK (raw RFC 1951 DEFLATE) is limited to 256 MiB
+//! and 1024 times its packed size; CBLOCKs cannot nest. Materialization
+//! permits 2^20 elements after repetitions, 2^24 points and 1 GiB of name
+//! bytes. The layer map separately limits hierarchy expansion (2^20 by
+//! default). Hierarchy traversal uses an explicit stack. Coordinates are
+//! limited to ±2^40 database units. Errors within compressed data identify
+//! the file offset of its CBLOCK.
 //!
-//! # Encoding
-//!
-//! Integers are base-128, least significant group first, the high bit of
-//! a byte continuing the number (`U-Natural Int`); an `I-Int` is a
-//! `U-Natural Int` whose low bit is the sign. A string is a one-byte
-//! length and its bytes; a cell is named by the number of its `CELLNAME`
-//! record or by its name. A repetition of type 1, a rectangular grid, is
-//! read as the array of the GDSII reader; the other repetition types, a
-//! magnification or an angle other than a multiple of 90 degrees, a
-//! circle, a trapezoid and an `X`/`Y` record are refused by name, with the
-//! offset of the record. A `POLYGON` is read from its point list, a
-//! list of deltas from the first point: a rectilinear list of one `I-Int`
-//! per edge, the first vertical, whose last two edges close the ring; or
-//! a general list of packed deltas (`B-delta`): one number whose low
-//! bit is clear for a step of equal or zero components along the eight
-//! directions, and two numbers otherwise.
-//!
-//! # Limits
-//!
-//! A stream is refused above [`FILE_LIMIT`] bytes, a compressed block
-//! above [`CBLOCK_LIMIT`] bytes once inflated or more than
-//! [`CBLOCK_RATIO`] times its size, and more than `expansion_limit`
-//! placed elements and instances, as the GDSII reader refuses them.
-//!
-//! # Faults
-//!
-//! A stream without the signature, truncated, of an unknown record or one
-//! out of place, of a version other than 1.0, of a resolution that is
-//! zero or not finite, and of a block that does not inflate are each a
-//! named [`Error`] with the byte offset of the record.
-//!
-//! # Sources
-//!
-//! Written from the published SEMI P39 record table and data types
-//! (SEMI P39-OD5002.2, "Specification for Open Artwork System
-//! Interchange Standard (OASIS)"), with every record held to the bytes
-//! that KLayout 0.30.12 writes and reads as an external program; no
-//! source of another reader was read.
+//! Sources: SEMI P39, *Specification for OASIS — Open Artwork System
+//! Interchange Standard*, record definitions and basic data types;
+//! [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951). The fixture was
+//! converted by KLayout as an external program (scripts/oasis-fixture.sh).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
-use crate::gds::elements::{Array, Cell, Element, Transform};
+use crate::gds::elements::{Cell, Element, Transform};
+use crate::gds::records::Real;
+pub use crate::gds::{LayerMap, Read, Warning};
 use crate::stackup::Stackup;
 
-pub use crate::gds::{LayerMap, Read, Warning};
+mod encoding;
+mod geometry;
+use encoding::Cursor;
+use geometry::{add, coord, Point};
 
-/// The largest stream read, in bytes.
+/// Maximum file size, and cumulative inflated bytes.
 pub const FILE_LIMIT: usize = 1 << 30;
-/// The largest inflated block, in bytes.
+/// Maximum inflated bytes per compressed block.
 pub const CBLOCK_LIMIT: usize = 1 << 28;
-/// The largest ratio of an inflated block to its compressed size.
+/// Maximum inflated to packed byte ratio.
 pub const CBLOCK_RATIO: usize = 1024;
-/// The file signature.
-pub const SIGNATURE: &[u8; 14] = b"%SEMI-OASIS%\r\n";
+const POINT_LIMIT: usize = 1 << 24;
+const REPETITION_LIMIT: usize = 1 << 20;
+// SEMI P39 element record IDs. The same info-byte positions have different
+// meanings for placements, text, and shapes.
+const PLACEMENT: u64 = 17;
+const PLACEMENT_TRANSFORM: u64 = 18;
+const TEXT: u64 = 19;
+const RECTANGLE: u64 = 20;
+const POLYGON: u64 = 21;
+const PATH: u64 = 22;
+const TRAPEZOID_A: u64 = 24;
+const TRAPEZOID_B: u64 = 25;
+const CTRAPEZOID: u64 = 26;
 
-/// An OASIS library: its resolution and its cells, as the stream holds them.
-#[derive(Debug)]
-pub struct Library(crate::gds::Library);
+/// The complete SEMI P39 file signature.
+pub const SIGNATURE: &[u8; 13] = b"%SEMI-OASIS\r\n";
 
-/// Whether the bytes open an OASIS stream.
+/// Whether the bytes begin with the OASIS signature.
 pub fn is_oasis(bytes: &[u8]) -> bool {
     bytes.starts_with(SIGNATURE)
 }
 
-/// Why a stream was not read into the model.
-#[derive(Debug, Clone, PartialEq)]
+/// A cell library decoded from OASIS.
+#[derive(Debug)]
+pub struct Library(crate::gds::Library);
+
+/// A stream decoding error. Offsets are zero-based file byte offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The stream does not open with the signature.
     NotOasis,
-    /// A record needs `needed` bytes and `available` remain.
     Truncated {
-        /// The offset of the record.
         offset: usize,
-        /// The bytes it needs.
-        needed: usize,
-        /// The bytes that remain.
-        available: usize,
     },
-    /// A record of an ID the format does not define.
-    UnknownRecord {
-        /// The offset of the record.
+    Invalid {
         offset: usize,
-        /// The ID byte.
-        record: u8,
+        what: &'static str,
     },
-    /// A record the reader does not take, named.
     Unsupported {
-        /// The offset of the record.
         offset: usize,
-        /// What is not taken.
-        what: &'static str,
+        record: u64,
+        name: &'static str,
     },
-    /// The version is not 1.0.
-    Version {
-        /// The offset of the version string.
+    UnknownName {
         offset: usize,
-    },
-    /// The resolution is not finite and positive, or of a real type not read.
-    Resolution {
-        /// The offset of the real.
-        offset: usize,
-        /// The real type.
-        kind: u64,
-    },
-    /// A record out of place in the grammar.
-    Unexpected {
-        /// The offset of the record.
-        offset: usize,
-        /// Where in the grammar.
-        context: &'static str,
-    },
-    /// A string that is not UTF-8.
-    InvalidString {
-        /// The offset of the string.
-        offset: usize,
-    },
-    /// A compressed block that does not inflate to its stated size.
-    Cblock {
-        /// The offset of the block.
-        offset: usize,
-    },
-    /// A limit was passed.
-    Limit {
-        /// Which.
-        what: &'static str,
-        /// The limit.
-        limit: usize,
-    },
-    /// A cell is named by an id no `CELLNAME` record defined.
-    UnknownCellName {
-        /// The offset of the record.
-        offset: usize,
-        /// The id.
+        table: &'static str,
         id: u64,
     },
-    /// A polygon or path point list of a type not read.
-    PointList {
-        /// The offset of the list.
+    Limit {
         offset: usize,
-        /// The type.
-        kind: u64,
-    },
-    /// A delta beyond the range of a coordinate.
-    Coordinate {
-        /// The offset of the record.
-        offset: usize,
-    },
-    /// Two cells share a name.
-    DuplicateCell {
-        /// The name.
-        name: String,
+        what: &'static str,
+        limit: u64,
     },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotOasis => write!(f, "the stream is no OASIS file: no %SEMI-OASIS% signature"),
-            Self::Truncated {
+            Self::NotOasis => write!(f, "missing OASIS signature at byte 0"),
+            Self::Truncated { offset } => write!(f, "truncated stream at byte {offset}"),
+            Self::Invalid { offset, what } => write!(f, "{what} at byte {offset}"),
+            Self::Unsupported {
                 offset,
-                needed,
-                available,
-            } => write!(
-                f,
-                "the record at byte {offset} needs {needed} bytes and {available} remain: the \
-                 stream is truncated"
-            ),
-            Self::UnknownRecord { offset, record } => {
-                write!(
-                    f,
-                    "the record at byte {offset} is of unknown type 0x{record:02X}"
-                )
+                record,
+                name,
+            } => write!(f, "unsupported {name} record ({record}) at byte {offset}"),
+            Self::UnknownName { offset, table, id } => {
+                write!(f, "undefined {table} reference {id} at byte {offset}")
             }
-            Self::Unsupported { offset, what } => {
-                write!(f, "the record at byte {offset} is {what}: not read")
-            }
-            Self::Version { offset } => write!(
-                f,
-                "the START record at byte {offset} is not of version 1.0: not read"
-            ),
-            Self::Resolution { offset, kind } => write!(
-                f,
-                "the resolution at byte {offset} is of real type {kind}, zero or not finite"
-            ),
-            Self::Unexpected { offset, context } => {
-                write!(
-                    f,
-                    "the record at byte {offset} is out of place in {context}"
-                )
-            }
-            Self::InvalidString { offset } => {
-                write!(f, "the string at byte {offset} is not UTF-8")
-            }
-            Self::Cblock { offset } => write!(
-                f,
-                "the compressed block at byte {offset} does not inflate to its size"
-            ),
-            Self::Limit { what, limit } => {
-                write!(f, "the stream passes the limit of {limit} {what}")
-            }
-            Self::UnknownCellName { offset, id } => write!(
-                f,
-                "the record at byte {offset} names cell id {id}, which no CELLNAME record defined"
-            ),
-            Self::PointList { offset, kind } => write!(
-                f,
-                "the point list at byte {offset} is of type {kind}: not read"
-            ),
-            Self::Coordinate { offset } => write!(
-                f,
-                "the record at byte {offset} reaches a coordinate beyond the +/-2^40 limit"
-            ),
-            Self::DuplicateCell { name } => write!(f, "two cells are named `{name}`"),
+            Self::Limit {
+                offset,
+                what,
+                limit,
+            } => write!(f, "{what} limit ({limit}) exceeded at byte {offset}"),
         }
     }
 }
-
 impl std::error::Error for Error {}
-
-/// A point list as read, kept for the modal reuse of the next element.
-#[derive(Debug, Clone)]
-enum PointList {
-    Rectilinear(Vec<i64>),
-    General(Vec<(i64, i64)>),
-}
-
-/// The modal state of a stream.
-struct Parser<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    cellnames: Vec<String>,
-    textstrings: Vec<String>,
-    cells: Vec<Cell>,
-    layer: u32,
-    datatype: u32,
-    x: i64,
-    y: i64,
-    width: u64,
-    height: u64,
-    points: Option<PointList>,
-}
-
 type Result<T> = std::result::Result<T, Error>;
 
-fn truncated(offset: usize, needed: usize, available: usize) -> Error {
-    Error::Truncated {
-        offset,
-        needed,
-        available,
+fn check(n: usize, limit: usize, what: &'static str, offset: usize) -> Result<()> {
+    if n > limit {
+        Err(Error::Limit {
+            offset,
+            what,
+            limit: limit as u64,
+        })
+    } else {
+        Ok(())
     }
 }
 
-impl<'a> Parser<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            offset: 0,
-            cellnames: Vec::new(),
-            textstrings: Vec::new(),
-            cells: Vec::new(),
-            layer: 0,
-            datatype: 0,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            points: None,
-        }
-    }
+#[derive(Clone)]
+enum Name {
+    Inline(Rc<str>),
+    Ref(u64),
+}
 
-    fn here(&self) -> usize {
-        self.offset
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let start = self.offset;
-        let end = start.checked_add(n).ok_or(truncated(start, n, 0))?;
-        let rest = self
-            .bytes
-            .get(start..end)
-            .ok_or_else(|| truncated(start, n, self.bytes.len() - start))?;
-        self.offset = end;
-        Ok(rest)
-    }
-
-    /// A `U-Natural Int`: 7-bit groups, least significant first.
-    fn unsigned(&mut self) -> Result<u64> {
-        let at = self.here();
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = self.take(1)?[0];
-            let group = u64::from(byte & 0x7F);
-            value |= group.checked_shl(shift).ok_or(truncated(at, 11, 0))?;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-            shift += 7;
-            if shift >= 64 {
-                return Err(Error::Unsupported {
-                    offset: at,
-                    what: "an integer of more than 64 bits",
-                });
-            }
-        }
-    }
-
-    /// An `I-Int`: the low bit of a `U-Natural Int` is the sign.
-    fn signed(&mut self) -> Result<i64> {
-        let at = self.here();
-        let value = self.unsigned()?;
-        let magnitude = value >> 1;
-        if magnitude > i64::MAX as u64 {
-            return Err(Error::Coordinate { offset: at });
-        }
-        Ok(if value & 1 == 0 {
-            magnitude as i64
+impl Name {
+    fn read(c: &mut Cursor, numbered: bool) -> Result<Self> {
+        if numbered {
+            Ok(Self::Ref(c.uint()?))
         } else {
-            -(magnitude as i64)
-        })
+            Ok(Self::Inline(c.string()?.into()))
+        }
     }
 
-    /// An `N-string`, a reference to a stored one by a negative length.
-    fn string(&mut self, list: &[String]) -> Result<String> {
-        let at = self.here();
-        let length = self.take(1)?[0] as i8;
-        if length < 0 {
-            let back = -(length as i64) as usize;
-            return list
-                .get(list.len().checked_sub(back).unwrap_or(usize::MAX))
-                .cloned()
-                .ok_or(Error::Unexpected {
-                    offset: at,
-                    context: "a string reference",
-                });
+    fn resolve<'a>(
+        &'a self,
+        table: &'a Table<Box<str>>,
+        label: &'static str,
+        offset: usize,
+    ) -> Result<&'a str> {
+        match self {
+            Self::Inline(s) => Ok(s),
+            Self::Ref(id) => table
+                .values
+                .get(id)
+                .map(AsRef::as_ref)
+                .ok_or(Error::UnknownName {
+                    offset,
+                    table: label,
+                    id: *id,
+                }),
         }
-        let bytes = self.take(length as usize)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidString { offset: at })
     }
+}
 
-    /// A `B-delta`: a packed pair of deltas.
-    fn bdelta(&mut self) -> Result<(i64, i64)> {
-        let at = self.here();
-        let value = self.unsigned()?;
-        if value & 1 == 0 {
-            let code = value & 0xF;
-            let magnitude = (value >> 4) as i64;
-            if (value >> 4) > i64::MAX as u64 || code & 1 != 0 {
-                return Err(Error::Coordinate { offset: at });
-            }
-            let (dx, dy) = match code {
-                0 => (magnitude, 0),
-                2 => (0, magnitude),
-                4 => (-magnitude, 0),
-                6 => (0, -magnitude),
-                8 => (magnitude, magnitude),
-                10 => (-magnitude, magnitude),
-                12 => (-magnitude, -magnitude),
-                14 => (magnitude, -magnitude),
-                _ => {
-                    return Err(Error::Unexpected {
-                        offset: at,
-                        context: "a packed delta",
-                    })
-                }
-            };
-            return Ok((dx, dy));
+#[derive(Default)]
+struct Table<T> {
+    numbered: Option<bool>,
+    values: HashMap<u64, T>,
+}
+
+impl<T> Table<T> {
+    fn define(&mut self, c: &mut Cursor, explicit: bool, value: T, offset: usize) -> Result<()> {
+        let id = if explicit {
+            c.uint()?
+        } else {
+            self.values.len() as u64
+        };
+        if self
+            .numbered
+            .replace(explicit)
+            .is_some_and(|old| old != explicit)
+        {
+            return Err(Error::Invalid {
+                offset,
+                what: "mixed implicit and explicit numbering in a name table",
+            });
         }
-        let x = self.unsigned()?;
-        let y = self.unsigned()?;
-        if x >> 3 > i64::MAX as u64 || y >> 2 > i64::MAX as u64 {
-            return Err(Error::Coordinate { offset: at });
+        if self.values.insert(id, value).is_some() {
+            return Err(Error::Invalid {
+                offset,
+                what: "duplicate name table reference number",
+            });
         }
-        let dx = (x >> 2) as i64;
-        let dy = (y >> 1) as i64;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Modal {
+    relative: bool,
+    geometry_xy: Point,
+    placement_xy: Point,
+    text_xy: Point,
+    layer: Option<u32>,
+    datatype: Option<u32>,
+    text_layer: Option<u32>,
+    text_type: Option<u32>,
+    width: Option<i64>,
+    height: Option<i64>,
+    half_width: Option<i64>,
+    start_extension: Option<i64>,
+    end_extension: Option<i64>,
+    polygon: Option<Rc<[Point]>>,
+    path: Option<Rc<[Point]>>,
+    compact_type: Option<u64>,
+    placement_name: Option<Name>,
+    text: Option<Name>,
+    repetition: Option<Rc<[Point]>>,
+}
+
+/// Update a modal only if its field is present, then require a defined value.
+fn field<T: Clone>(
+    slot: &mut Option<T>,
+    present: bool,
+    c: &mut Cursor,
+    read: impl FnOnce(&mut Cursor) -> Result<T>,
+) -> Result<T> {
+    if present {
+        *slot = Some(read(c)?);
+    }
+    slot.clone().ok_or(Error::Invalid {
+        offset: c.offset(),
+        what: "use of undefined modal",
+    })
+}
+
+fn dimension(c: &mut Cursor) -> Result<i64> {
+    let offset = c.offset();
+    coord(i128::from(c.uint()?), offset)
+}
+
+fn layer_number(c: &mut Cursor) -> Result<u32> {
+    let offset = c.offset();
+    u32::try_from(c.uint()?).map_err(|_| Error::Invalid {
+        offset,
+        what: "layer or datatype exceeds 32 bits",
+    })
+}
+
+fn position(c: &mut Cursor, info: u8, at: &mut Point, relative: bool) -> Result<Point> {
+    let offset = c.offset();
+    for (bit, component) in [(0x10, &mut at.0), (0x08, &mut at.1)] {
+        if info & bit != 0 {
+            let base = if relative { *component } else { 0 };
+            *component = coord(i128::from(base) + i128::from(c.sint()?), offset)?;
+        }
+    }
+    Ok(*at)
+}
+
+type Layer = (u32, u32);
+
+enum Drawing {
+    Boundary(Layer, Rc<[Point]>),
+    Path {
+        layer: Layer,
+        points: Rc<[Point]>,
+        width: i64,
+        begin: i64,
+        end: i64,
+    },
+    Text(Layer, Name),
+    Placement {
+        name: Name,
+        flip: bool,
+        angle: Real,
+        mag: Real,
+    },
+}
+
+struct Record {
+    drawing: Drawing,
+    origin: Point,
+    repetition: Option<Rc<[Point]>>,
+    offset: usize,
+}
+
+struct RawCell {
+    name: Name,
+    offset: usize,
+    elements: Vec<Record>,
+}
+
+#[derive(Default)]
+struct Decoder {
+    names: Table<Box<str>>,
+    texts: Table<Box<str>>,
+    properties: Table<()>,
+    property_strings: Table<()>,
+    property_refs: Vec<(bool, u64, usize)>,
+    cells: Vec<RawCell>,
+    modal: Modal,
+    inflated: usize,
+    elements: usize,
+    points: usize,
+    offsets_in_end: bool,
+    file_size: usize,
+    in_cell: bool,
+}
+
+impl Decoder {
+    fn layer(&mut self, c: &mut Cursor, info: u8, text: bool) -> Result<Layer> {
+        let m = &mut self.modal;
+        let (layer, datatype) = if text {
+            (&mut m.text_layer, &mut m.text_type)
+        } else {
+            (&mut m.layer, &mut m.datatype)
+        };
         Ok((
-            if x & 2 != 0 { -dx } else { dx },
-            if y & 1 != 0 { -dy } else { dy },
+            field(layer, info & 1 != 0, c, layer_number)?,
+            field(datatype, info & 2 != 0, c, layer_number)?,
         ))
     }
 
-    /// A typed real: the resolution, in database units per micrometre.
-    fn real(&mut self) -> Result<f64> {
-        let at = self.here();
-        let kind = self.unsigned()?;
-        let value = match kind {
-            0 => self.unsigned()? as f64,
-            7 => {
-                let bytes = self.take(8)?;
-                f64::from_le_bytes(bytes.try_into().expect("eight bytes"))
-            }
-            other => {
-                return Err(Error::Resolution {
-                    offset: at,
-                    kind: other,
+    fn geometry(&mut self, c: &mut Cursor, id: u64, info: u8, offset: usize) -> Result<Drawing> {
+        let layer = self.layer(c, info, false)?;
+        let m = &mut self.modal;
+        if id == POLYGON {
+            let points = field(&mut m.polygon, info & 32 != 0, c, |c| {
+                Ok(geometry::point_list(c, true)?.into())
+            })?;
+            return Ok(Drawing::Boundary(layer, points));
+        }
+        if id == PATH {
+            let half = field(&mut m.half_width, info & 64 != 0, c, dimension)?;
+            let scheme = if info & 128 != 0 { c.uint()? } else { 0 };
+            if scheme > 15 {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "unknown path extension scheme",
                 });
             }
-        };
-        if value.is_finite() && value > 0.0 {
-            Ok(value)
+            let mut extension = |slot: &mut Option<i64>, kind| {
+                field(slot, kind != 0, c, |c| match kind {
+                    1 => Ok(0),
+                    2 => Ok(half),
+                    _ => coord(i128::from(c.sint()?), offset),
+                })
+            };
+            let begin = extension(&mut m.start_extension, scheme >> 2)?;
+            let end = extension(&mut m.end_extension, scheme & 3)?;
+            let points = field(&mut m.path, info & 32 != 0, c, |c| {
+                Ok(geometry::point_list(c, false)?.into())
+            })?;
+            return Ok(Drawing::Path {
+                layer,
+                points,
+                width: 2 * half,
+                begin,
+                end,
+            });
+        }
+        let compact = if id == CTRAPEZOID {
+            Some(field(&mut m.compact_type, info & 128 != 0, c, |c| {
+                c.uint()
+            })?)
         } else {
-            Err(Error::Resolution { offset: at, kind })
-        }
-    }
-
-    fn layer(&mut self, info: u8) -> Result<(u32, u32)> {
-        if info & 0x01 != 0 {
-            self.layer = self.index()?;
-        }
-        if info & 0x02 != 0 {
-            self.datatype = self.index()?;
-        }
-        Ok((self.layer, self.datatype))
-    }
-
-    fn index(&mut self) -> Result<u32> {
-        let at = self.here();
-        let value = self.unsigned()?;
-        u32::try_from(value).map_err(|_| Error::Coordinate { offset: at })
-    }
-
-    /// The position of an element: the modal one, moved by the fields present.
-    fn position(&mut self, info: u8) -> Result<(i64, i64)> {
-        if info & 0x10 != 0 {
-            self.x = self.signed()?;
-        }
-        if info & 0x08 != 0 {
-            self.y = self.signed()?;
-        }
-        Ok((self.x, self.y))
-    }
-
-    /// A point list: its type, its count and its deltas.
-    fn point_list(&mut self) -> Result<PointList> {
-        let at = self.here();
-        let kind = self.unsigned()?;
-        let count = self.unsigned()?;
-        let limit = 1 << 26;
-        if count > limit as u64 {
-            return Err(Error::Limit {
-                what: "points in an element",
-                limit,
-            });
-        }
-        let count = count as usize;
-        match kind {
-            1 => {
-                let mut deltas = Vec::with_capacity(count);
-                for _ in 0..count {
-                    deltas.push(self.signed()?);
-                }
-                Ok(PointList::Rectilinear(deltas))
-            }
-            4 => {
-                let mut deltas = Vec::with_capacity(count);
-                for _ in 0..count {
-                    deltas.push(self.bdelta()?);
-                }
-                Ok(PointList::General(deltas))
-            }
-            other => Err(Error::PointList {
-                offset: at,
-                kind: other,
-            }),
-        }
-    }
-
-    /// The ring of a polygon from a point list, closed, at `at`.
-    fn ring(&self, list: &PointList, at: (i64, i64)) -> Result<Vec<(i64, i64)>> {
-        let offset = self.here();
-        let mut points = vec![at];
-        match list {
-            PointList::General(deltas) => {
-                for &(dx, dy) in deltas {
-                    points.push(add(points[points.len() - 1], dx, dy, offset)?);
-                }
-            }
-            PointList::Rectilinear(deltas) => {
-                let (mut dx, mut dy) = (0_i64, 0_i64);
-                for (index, &delta) in deltas.iter().enumerate() {
-                    let step = if index % 2 == 0 {
-                        (0, delta)
-                    } else {
-                        (delta, 0)
-                    };
-                    dx += step.0;
-                    dy += step.1;
-                    points.push(add(points[points.len() - 1], step.0, step.1, offset)?);
-                }
-                // The last two edges close the ring: a vertical and a
-                // horizontal edge, in the order the alternation leaves.
-                let (vertical, horizontal) = ((0, -dy), (-dx, 0));
-                let closing = if deltas.len() % 2 == 0 {
-                    [vertical, horizontal]
-                } else {
-                    [horizontal, vertical]
-                };
-                for step in closing {
-                    points.push(add(points[points.len() - 1], step.0, step.1, offset)?);
-                }
-            }
-        }
-        points.pop();
-        points.push(at);
-        Ok(points)
-    }
-
-    /// The repetition of a placement: a rectangular grid, as the array
-    /// of the GDSII reader, whose ends are `count` spacings from the point.
-    fn repetition(&mut self, at: (i64, i64)) -> Result<Option<Array>> {
-        let at_offset = self.here();
-        let kind = self.unsigned()?;
-        if kind != 1 {
-            return Err(Error::Unsupported {
-                offset: at_offset,
-                what: "a repetition of a type other than the rectangular",
-            });
-        }
-        let columns = self.unsigned()? + 2;
-        let rows = self.unsigned()? + 2;
-        let dx = self.unsigned()?;
-        let dy = self.unsigned()?;
-        let limit = i32::MAX as u64;
-        if columns > limit || rows > limit || dx > limit || dy > limit {
-            return Err(Error::Coordinate { offset: at_offset });
-        }
-        let (columns, rows) = (columns as i64, rows as i64);
-        let (dx, dy) = (dx as i64, dy as i64);
-        let product = |a: i64, b: i64| {
-            a.checked_mul(b)
-                .ok_or(Error::Coordinate { offset: at_offset })
+            None
         };
-        Ok(Some(Array {
-            columns,
-            rows,
-            column_end: (
-                at.0.checked_add(product(columns, dx)?)
-                    .ok_or(Error::Coordinate { offset: at_offset })?,
-                at.1.checked_add(product(columns, dy)?)
-                    .ok_or(Error::Coordinate { offset: at_offset })?,
-            ),
-            row_end: (
-                at.0.checked_add(product(rows, dx)?)
-                    .ok_or(Error::Coordinate { offset: at_offset })?,
-                at.1.checked_add(product(rows, dy)?)
-                    .ok_or(Error::Coordinate { offset: at_offset })?,
-            ),
-        }))
-    }
-
-    /// One record, at `self.offset`.
-    fn record(&mut self, depth: usize) -> Result<bool> {
-        let offset = self.here();
-        if offset >= self.bytes.len() {
-            return Err(Error::Truncated {
-                offset,
-                needed: 1,
-                available: 0,
-            });
+        if info & 64 != 0 {
+            m.width = Some(dimension(c)?);
         }
-        let id = self.take(1)?[0];
-        match id {
-            0x00 => Ok(true),
-            0x01 => Err(Error::Unexpected {
-                offset,
-                context: "the stream after its START",
-            }),
-            0x02 => {
-                // The END record: its padding, to the next multiple of
-                // 256 bytes from its start, is read past.
-                let padbytes = self.unsigned()? as usize;
-                self.take(padbytes + 4)?;
-                let length = self.bytes.len() - offset;
-                if length % 256 != 0 || length < 256 {
-                    return Err(Error::Truncated {
-                        offset,
-                        needed: 256,
-                        available: length,
-                    });
-                }
-                self.offset = self.bytes.len();
-                Ok(false)
+        if info & 32 != 0 {
+            m.height = Some(dimension(c)?);
+        }
+        let missing = Error::Invalid {
+            offset,
+            what: "use of undefined width or height",
+        };
+        let (w, h) = match compact {
+            Some(16..=19 | 25) => {
+                let w = m.width.ok_or(missing)?;
+                (w, w)
             }
-            0x03 => {
-                let name = self.string(&self.cellnames.clone())?;
-                self.cellnames.push(name);
-                Ok(true)
+            Some(20 | 21) => {
+                let h = m.height.ok_or(missing)?;
+                (coord(2 * i128::from(h), offset)?, h)
             }
-            0x04 => {
-                self.unsigned()?;
-                let name = self.string(&self.cellnames.clone())?;
-                self.cellnames.push(name);
-                Ok(true)
+            Some(22 | 23) => {
+                let w = m.width.ok_or(missing)?;
+                (w, coord(2 * i128::from(w), offset)?)
             }
-            0x05 => {
-                let text = self.string(&self.textstrings.clone())?;
-                self.textstrings.push(text);
-                Ok(true)
+            _ if id == RECTANGLE && info & 128 != 0 => {
+                let w = m.width.ok_or(missing)?;
+                (w, w)
             }
-            0x07 | 0x09 => {
-                let text = self.string(&Vec::new())?;
-                if id == 0x07 {
-                    let _ = text;
-                }
-                Ok(true)
-            }
-            0x0B | 0x0C => {
-                self.layer = self.index()?;
-                self.datatype = self.index()?;
-                Ok(true)
-            }
-            0x0D | 0x0E => {
-                let name = if id == 0x0D {
-                    let id = self.unsigned()?;
-                    match self.cellnames.get(id as usize) {
-                        Some(name) => name.clone(),
-                        None => {
-                            return Err(Error::UnknownCellName { offset, id });
-                        }
-                    }
-                } else {
-                    let name = self.string(&self.cellnames.clone())?;
-                    if !self.cellnames.contains(&name) {
-                        self.cellnames.push(name.clone());
-                    }
-                    name
-                };
-                if self.cells.iter().any(|cell| cell.name == name) {
-                    return Err(Error::DuplicateCell { name });
-                }
-                self.cells.push(Cell {
-                    name,
-                    elements: Vec::new(),
-                });
-                Ok(true)
-            }
-            0x11 | 0x12 => {
-                let info = self.take(1)?[0];
-                if id == 0x12 {
-                    return Err(Error::Unsupported {
-                        offset,
-                        what: "a placement with a magnification or a matrix",
-                    });
-                }
-                let cellname = if info & 0x80 != 0 {
-                    if info & 0x40 != 0 {
-                        let id = self.unsigned()?;
-                        match self.cellnames.get(id as usize) {
-                            Some(name) => name.clone(),
-                            None => return Err(Error::UnknownCellName { offset, id }),
-                        }
-                    } else {
-                        self.string(&self.cellnames.clone())?
-                    }
-                } else {
-                    return Err(Error::Unsupported {
-                        offset,
-                        what: "a placement without a cellname",
-                    });
-                };
-                let at = self.position(info)?;
-                let array = if info & 0x08 != 0 {
-                    self.repetition(at)?
-                } else {
-                    None
-                };
-                let angle = match (info & 0x02 != 0, info & 0x04 != 0) {
-                    (false, false) => 0.0,
-                    (true, false) => 90.0,
-                    (false, true) => 180.0,
-                    (true, true) => 270.0,
-                };
-                let transform = Transform {
-                    reflection: info & 0x01 != 0,
-                    absolute: false,
-                    magnification: None,
-                    angle: Some(crate::gds::records::Real {
-                        value: angle,
-                        exact: true,
-                    }),
-                };
-                self.element(Element::Reference {
-                    name: cellname,
-                    transform: Some(transform),
-                    at,
-                    array,
-                })
-            }
-            0x13 => {
-                let info = self.take(1)?[0];
-                if info & 0xC0 == 0 {
-                    return Err(Error::Unsupported {
-                        offset,
-                        what: "a text without a string",
-                    });
-                }
-                let text = if info & 0x20 != 0 {
-                    let id = self.unsigned()?;
-                    match self.textstrings.get(id as usize) {
-                        Some(text) => text.clone(),
-                        None => {
-                            return Err(Error::Unsupported {
-                                offset,
-                                what: "a text whose string is not defined",
-                            });
-                        }
-                    }
-                } else {
-                    self.string(&self.textstrings.clone())?
-                };
-                let (layer, texttype) = self.layer(info)?;
-                let at = self.position(info)?;
-                self.element(Element::Text {
-                    layer,
-                    texttype,
-                    at,
-                    text,
-                })
-            }
-            0x14 => {
-                let info = self.take(1)?[0];
-                let (layer, datatype) = self.layer(info)?;
-                if info & 0x40 != 0 {
-                    self.width = self.unsigned()?;
-                }
-                if info & 0x20 != 0 {
-                    self.height = self.unsigned()?;
-                }
-                if info & 0x80 != 0 {
-                    self.height = self.width;
-                }
-                let (x0, y0) = self.position(info)?;
-                let (x1, y1) = (x0 + self.width as i64, y0 + self.height as i64);
-                self.element(Element::Box {
-                    layer,
-                    boxtype: datatype,
-                    points: vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)],
-                })
-            }
-            0x15 => {
-                let info = self.take(1)?[0];
-                let (layer, datatype) = self.layer(info)?;
-                if info & 0x20 != 0 {
-                    self.points = Some(self.point_list()?);
-                }
-                let at = self.position(info)?;
-                let list = self.points.clone().ok_or(Error::Unexpected {
-                    offset,
-                    context: "an element before any point list",
-                })?;
-                let points = self.ring(&list, at)?;
-                self.element(Element::Boundary {
-                    layer,
-                    datatype,
-                    points,
-                })
-            }
-            0x16 => {
-                let info = self.take(1)?[0];
-                let (layer, datatype) = self.layer(info)?;
-                let mut half = self.width;
-                let mut scheme = self.height;
-                if info & 0x40 != 0 {
-                    half = self.unsigned()?;
-                }
-                if info & 0x80 != 0 {
-                    scheme = self.unsigned()?;
-                }
-                let (begin, end) = ((scheme >> 2) & 3, scheme & 3);
-                let extension = |parser: &mut Self, kind: u64, half: u64| -> Result<i64> {
-                    Ok(match kind {
-                        1 => 0,
-                        2 => i64::try_from(half).map_err(|_| Error::Coordinate { offset })?,
-                        3 => parser.signed()?,
-                        _ => {
-                            return Err(Error::Unsupported {
-                                offset,
-                                what: "a path end extension of a scheme not read",
-                            });
-                        }
-                    })
-                };
-                let bgn_extn = extension(self, begin, half)?;
-                let end_extn = extension(self, end, half)?;
-                if info & 0x20 != 0 {
-                    self.points = Some(self.point_list()?);
-                }
-                let at = self.position(info)?;
-                let list = self.points.clone().ok_or(Error::Unexpected {
-                    offset,
-                    context: "an element before any point list",
-                })?;
-                let mut points = vec![at];
-                match list {
-                    PointList::General(deltas) => {
-                        for (dx, dy) in deltas {
-                            points.push(add(points[points.len() - 1], dx, dy, offset)?);
-                        }
-                    }
-                    PointList::Rectilinear(deltas) => {
-                        for (index, delta) in deltas.into_iter().enumerate() {
-                            let step = if index % 2 == 0 {
-                                (0, delta)
-                            } else {
-                                (delta, 0)
-                            };
-                            points.push(add(points[points.len() - 1], step.0, step.1, offset)?);
-                        }
-                    }
-                }
-                let pathtype = if begin == 3 || end == 3 {
-                    4
-                } else if begin == 2 || end == 2 {
-                    2
+            _ => (
+                m.width.ok_or_else(|| missing.clone())?,
+                m.height.ok_or(missing)?,
+            ),
+        };
+        m.width = Some(w);
+        m.height = Some(h);
+        let points = match (id, compact) {
+            (RECTANGLE, _) => vec![(0, 0), (w, 0), (w, h), (0, h), (0, 0)],
+            (_, Some(kind)) => geometry::compact_trapezoid(kind, w, h, offset)?,
+            _ => {
+                let a = if id != TRAPEZOID_B {
+                    coord(i128::from(c.sint()?), offset)?
                 } else {
                     0
                 };
-                self.element(Element::Path {
-                    layer,
-                    datatype,
-                    pathtype,
-                    width: Some(i64::try_from(half).map_err(|_| Error::Coordinate { offset })? * 2),
-                    bgn_extn,
-                    end_extn,
-                    points,
-                })
+                let b = if id != TRAPEZOID_A {
+                    coord(i128::from(c.sint()?), offset)?
+                } else {
+                    0
+                };
+                geometry::trapezoid(info & 128 != 0, w, h, a, b, offset)?
             }
-            0x17 => Err(Error::Unsupported {
-                offset,
-                what: "a CIRCLE",
-            }),
-            0x1C => {
-                let info = self.take(1)?[0];
-                if info & 0x01 != 0 {
-                    self.unsigned()?;
-                }
-                if info & 0x10 != 0 || info & 0x20 != 0 {
-                    self.property_value()?;
-                }
-                if info & 0x20 != 0 {
-                    self.property_value()?;
-                }
-                Ok(true)
-            }
-            0x22 => {
-                let technique = self.take(1)?[0];
-                let plain = self.unsigned()? as usize;
-                let packed = self.unsigned()? as usize;
-                if plain > CBLOCK_LIMIT {
-                    return Err(Error::Limit {
-                        what: "bytes in an inflated block",
-                        limit: CBLOCK_LIMIT,
-                    });
-                }
-                let data = self.take(packed)?;
-                if plain > packed.saturating_mul(CBLOCK_RATIO).max(CBLOCK_RATIO) {
-                    return Err(Error::Limit {
-                        what: "times the size of a compressed block",
-                        limit: CBLOCK_RATIO,
-                    });
-                }
-                if depth >= 16 {
-                    return Err(Error::Limit {
-                        what: "compressed blocks nested",
-                        limit: 16,
-                    });
-                }
-                let inflated = inflate(data, technique).ok_or(Error::Cblock { offset })?;
-                if inflated.len() != plain {
-                    return Err(Error::Cblock { offset });
-                }
-                let mut inner = Parser::new(&inflated);
-                inner.cellnames = std::mem::take(&mut self.cellnames);
-                inner.textstrings = std::mem::take(&mut self.textstrings);
-                inner.cells = std::mem::take(&mut self.cells);
-                inner.layer = self.layer;
-                inner.datatype = self.datatype;
-                inner.x = self.x;
-                inner.y = self.y;
-                inner.width = self.width;
-                inner.height = self.height;
-                inner.points = self.points.take();
-                let result = inner.segment(depth + 1, offset);
-                self.cellnames = inner.cellnames;
-                self.textstrings = inner.textstrings;
-                self.cells = inner.cells;
-                self.layer = inner.layer;
-                self.datatype = inner.datatype;
-                self.x = inner.x;
-                self.y = inner.y;
-                self.width = inner.width;
-                self.height = inner.height;
-                self.points = inner.points;
-                result
-            }
-            _ => Err(Error::UnknownRecord { offset, record: id }),
-        }
+        };
+        Ok(Drawing::Boundary(layer, points.into()))
     }
 
-    fn property_value(&mut self) -> Result<()> {
-        let at = self.here();
-        let kind = self.unsigned()?;
-        match kind {
-            0x08 => {
-                self.unsigned()?;
-            }
-            0x07 => {
-                self.string(&Vec::new())?;
-            }
-            0x00 | 0x01 => {
-                self.take(8)?;
-            }
-            0x06 => {
-                self.take(2)?;
-            }
-            0x0A | 0x0B | 0x0C => {
-                self.take(9)?;
-            }
-            0x02 | 0x03 | 0x09 | 0x0D | 0x0E | 0x0F => {
-                self.take(1)?;
-            }
-            _other => {
-                return Err(Error::Unsupported {
-                    offset: at,
-                    what: "a property value of a type not read",
-                });
-            }
+    fn element(&mut self, c: &mut Cursor, id: u64, offset: usize) -> Result<()> {
+        if !self.in_cell {
+            return Err(Error::Invalid {
+                offset,
+                what: "element outside a cell",
+            });
         }
-        let _ = kind;
+        let info = c.byte()?;
+        let m = &mut self.modal;
+        let (drawing, origin, repeated) = match id {
+            PLACEMENT | PLACEMENT_TRANSFORM => {
+                let name = field(&mut m.placement_name, info & 128 != 0, c, |c| {
+                    Name::read(c, info & 64 != 0)
+                })?;
+                let exact = |value| Real { value, exact: true };
+                let mag = if id == PLACEMENT_TRANSFORM && info & 4 != 0 {
+                    c.real()?
+                } else {
+                    exact(1.0)
+                };
+                let angle = if id == PLACEMENT {
+                    exact(f64::from((info >> 1) & 3) * 90.0)
+                } else if info & 2 != 0 {
+                    c.real()?
+                } else {
+                    exact(0.0)
+                };
+                let origin = position(c, info >> 1, &mut m.placement_xy, m.relative)?;
+                (
+                    Drawing::Placement {
+                        name,
+                        flip: info & 1 != 0,
+                        angle,
+                        mag,
+                    },
+                    origin,
+                    info & 8 != 0,
+                )
+            }
+            TEXT => {
+                let text = field(&mut m.text, info & 64 != 0, c, |c| {
+                    Name::read(c, info & 32 != 0)
+                })?;
+                let layer = self.layer(c, info, true)?;
+                let origin = position(c, info, &mut self.modal.text_xy, self.modal.relative)?;
+                (Drawing::Text(layer, text), origin, info & 4 != 0)
+            }
+            _ => {
+                let shape = self.geometry(c, id, info, offset)?;
+                let origin = position(c, info, &mut self.modal.geometry_xy, self.modal.relative)?;
+                (shape, origin, info & 4 != 0)
+            }
+        };
+        let repetition = if repeated {
+            let kind = c.uint()?;
+            Some(field(&mut self.modal.repetition, kind != 0, c, |c| {
+                Ok(geometry::repetition(c, kind)?.into())
+            })?)
+        } else {
+            None
+        };
+        let count = repetition.as_ref().map_or(1, |r| r.len());
+        self.elements = self.elements.saturating_add(count);
+        check(
+            self.elements,
+            REPETITION_LIMIT,
+            "elements after repetitions",
+            offset,
+        )?;
+        let vertices = match &drawing {
+            Drawing::Boundary(_, p) | Drawing::Path { points: p, .. } => p.len(),
+            _ => 0,
+        };
+        self.points = self.points.saturating_add(count.saturating_mul(vertices));
+        check(self.points, POINT_LIMIT, "materialized points", offset)?;
+        self.cells.last_mut().unwrap().elements.push(Record {
+            drawing,
+            origin,
+            repetition,
+            offset,
+        });
         Ok(())
     }
 
-    fn element(&mut self, element: Element) -> Result<bool> {
-        match self.cells.last_mut() {
-            Some(cell) => cell.elements.push(element),
-            None => {
-                return Err(Error::Unexpected {
-                    offset: self.here(),
-                    context: "the stream before any cell",
+    /// A sequential reader consumes all six (strict, offset) pairs in place.
+    /// Cell and text references need no seeks even when the tables follow the cells.
+    fn offsets(&self, c: &mut Cursor) -> Result<()> {
+        for _ in 0..6 {
+            let offset = c.offset();
+            if c.uint()? > 1 || c.size()? >= self.file_size {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "invalid name table offset or strict flag",
                 });
             }
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// The records of one segment of the stream: the file, or a block.
-    fn segment(&mut self, depth: usize, base: usize) -> Result<bool> {
-        loop {
-            let more = self.record(depth)?;
-            if !more {
-                return Ok(false);
+    fn property(&mut self, c: &mut Cursor, offset: usize) -> Result<()> {
+        let info = c.byte()?;
+        if info & 4 != 0 {
+            if info & 2 != 0 {
+                self.property_refs.push((false, c.uint()?, offset));
+            } else {
+                c.string()?;
             }
-            if self.offset >= self.bytes.len() {
-                return Ok(true);
+        }
+        if info & 8 != 0 {
+            return Ok(());
+        }
+        let mut n = u64::from(info >> 4);
+        if n == 15 {
+            n = c.uint()?;
+        }
+        for _ in 0..n {
+            match c.uint()? {
+                kind @ 0..=7 => {
+                    c.real_value(kind)?;
+                }
+                8 | 9 => {
+                    c.uint()?;
+                }
+                10..=12 => {
+                    c.bytes()?;
+                }
+                13..=15 => {
+                    self.property_refs.push((true, c.uint()?, offset));
+                }
+                _ => {
+                    return Err(Error::Invalid {
+                        offset,
+                        what: "unknown property value type",
+                    })
+                }
             }
-            let _ = base;
+        }
+        Ok(())
+    }
+
+    fn compressed_block(&mut self, c: &mut Cursor, offset: usize) -> Result<()> {
+        use miniz_oxide::inflate::{
+            core::{decompress, inflate_flags, DecompressorOxide},
+            TINFLStatus,
+        };
+        if c.block.is_some() {
+            return Err(Error::Invalid {
+                offset,
+                what: "nested CBLOCK",
+            });
+        }
+        if c.uint()? != 0 {
+            return Err(Error::Invalid {
+                offset,
+                what: "unknown CBLOCK compression type",
+            });
+        }
+        let plain = c.size()?;
+        let packed = c.size()?;
+        check(plain, CBLOCK_LIMIT, "inflated block bytes", offset)?;
+        if plain > packed.saturating_mul(CBLOCK_RATIO) {
+            return Err(Error::Limit {
+                offset,
+                what: "CBLOCK expansion ratio",
+                limit: CBLOCK_RATIO as u64,
+            });
+        }
+        self.inflated = self.inflated.saturating_add(plain);
+        check(
+            self.inflated,
+            FILE_LIMIT,
+            "cumulative inflated bytes",
+            offset,
+        )?;
+        let data = c.take(packed)?;
+        let mut bytes = vec![0; plain];
+        let mut inflater = Box::<DecompressorOxide>::default();
+        let (status, consumed, written) = decompress(
+            &mut inflater,
+            data,
+            &mut bytes,
+            0,
+            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        if status != TINFLStatus::Done || consumed != packed || written != plain {
+            return Err(Error::Invalid {
+                offset,
+                what: "invalid DEFLATE data or CBLOCK size",
+            });
+        }
+        self.segment(&mut Cursor::compressed(&bytes, offset))
+    }
+
+    fn segment(&mut self, c: &mut Cursor) -> Result<()> {
+        while c.remaining() != 0 {
+            let offset = c.offset();
+            let id = c.uint()?;
+            match id {
+                0 | 29 => {} // PAD or PROPERTY_REPEAT (metadata)
+                2 => {
+                    if c.block.is_some() || self.file_size - offset != 256 {
+                        return Err(Error::Invalid {
+                            offset,
+                            what: "END must occupy the final 256 file bytes",
+                        });
+                    }
+                    if self.offsets_in_end {
+                        self.offsets(c)?;
+                    }
+                    c.bytes()?;
+                    match c.uint()? {
+                        0 => {}
+                        1 | 2 => {
+                            c.take(4)?;
+                        }
+                        _ => {
+                            return Err(Error::Invalid {
+                                offset,
+                                what: "unknown validation scheme",
+                            })
+                        }
+                    }
+                    if c.remaining() != 0 {
+                        return Err(Error::Invalid {
+                            offset,
+                            what: "bytes after END",
+                        });
+                    }
+                    return Ok(());
+                }
+                3..=10 => {
+                    // Name table pairs: implicit ID, then explicit ID.
+                    self.in_cell = false;
+                    let explicit = id.is_multiple_of(2);
+                    match id {
+                        3 | 4 => {
+                            let s = c.string()?.into();
+                            self.names.define(c, explicit, s, offset)?;
+                        }
+                        5 | 6 => {
+                            let s = c.string()?.into();
+                            self.texts.define(c, explicit, s, offset)?;
+                        }
+                        7 | 8 => {
+                            c.string()?;
+                            self.properties.define(c, explicit, (), offset)?;
+                        }
+                        _ => {
+                            c.bytes()?;
+                            self.property_strings.define(c, explicit, (), offset)?;
+                        }
+                    }
+                }
+                11 | 12 => {
+                    // LAYERNAME carries a name and two intervals, without a reference number.
+                    self.in_cell = false;
+                    c.string()?;
+                    for _ in 0..2 {
+                        match c.uint()? {
+                            0 => {}
+                            1..=3 => {
+                                c.uint()?;
+                            }
+                            4 => {
+                                c.uint()?;
+                                c.uint()?;
+                            }
+                            _ => {
+                                return Err(Error::Invalid {
+                                    offset,
+                                    what: "invalid LAYERNAME interval",
+                                })
+                            }
+                        }
+                    }
+                }
+                13 | 14 => {
+                    let name = Name::read(c, id == 13)?;
+                    self.cells.push(RawCell {
+                        name,
+                        offset,
+                        elements: Vec::new(),
+                    });
+                    self.modal = Modal::default();
+                    self.in_cell = true;
+                }
+                15 | 16 if self.in_cell => self.modal.relative = id == 16,
+                15 | 16 => {
+                    return Err(Error::Invalid {
+                        offset,
+                        what: "coordinate mode outside a cell",
+                    })
+                }
+                PLACEMENT..=CTRAPEZOID => self.element(c, id, offset)?,
+                28 => self.property(c, offset)?,
+                34 => self.compressed_block(c, offset)?,
+                _ => {
+                    let name = match id {
+                        1 => "START",
+                        27 => "CIRCLE",
+                        30 | 31 => "XNAME",
+                        32 => "XELEMENT",
+                        33 => "XGEOMETRY",
+                        _ => "unknown",
+                    };
+                    return Err(Error::Unsupported {
+                        offset,
+                        record: id,
+                        name,
+                    });
+                }
+            }
+        }
+        if c.block.is_some() {
+            Ok(())
+        } else {
+            Err(Error::Truncated { offset: c.offset() })
         }
     }
-}
 
-fn add(at: (i64, i64), dx: i64, dy: i64, offset: usize) -> Result<(i64, i64)> {
-    let x = i128::from(at.0) + i128::from(dx);
-    let y = i128::from(at.1) + i128::from(dy);
-    let limit = i128::from(crate::resistance::COORDINATE_LIMIT);
-    if x.abs() > limit || y.abs() > limit {
-        return Err(Error::Coordinate { offset });
+    fn finish(self, dbu_um: f64) -> Result<Library> {
+        for (string, id, offset) in self.property_refs {
+            let (table, label) = if string {
+                (&self.property_strings, "PROPSTRING")
+            } else {
+                (&self.properties, "PROPNAME")
+            };
+            if !table.values.contains_key(&id) {
+                return Err(Error::UnknownName {
+                    offset,
+                    table: label,
+                    id,
+                });
+            }
+        }
+        let mut cells = Vec::with_capacity(self.cells.len());
+        let mut seen = HashSet::new();
+        let mut name_bytes = 0usize;
+        for raw in self.cells {
+            let name = raw.name.resolve(&self.names, "CELLNAME", raw.offset)?;
+            name_bytes = name_bytes.saturating_add(name.len());
+            check(
+                name_bytes,
+                FILE_LIMIT,
+                "materialized name bytes",
+                raw.offset,
+            )?;
+            let name = name.to_owned();
+            if !seen.insert(name.clone()) {
+                return Err(Error::Invalid {
+                    offset: raw.offset,
+                    what: "duplicate cell name",
+                });
+            }
+            let mut elements = Vec::new();
+            for rec in raw.elements {
+                let offsets = rec.repetition.as_deref().unwrap_or(&[(0, 0)]);
+                let name = match &rec.drawing {
+                    Drawing::Text(_, name) => {
+                        name.resolve(&self.texts, "TEXTSTRING", rec.offset)?
+                    }
+                    Drawing::Placement { name, .. } => {
+                        name.resolve(&self.names, "CELLNAME", rec.offset)?
+                    }
+                    _ => "",
+                };
+                name_bytes = name_bytes.saturating_add(offsets.len().saturating_mul(name.len()));
+                check(
+                    name_bytes,
+                    FILE_LIMIT,
+                    "materialized name bytes",
+                    rec.offset,
+                )?;
+                for &delta in offsets {
+                    let at = add(rec.origin, delta, rec.offset)?;
+                    let translate = |points: &[Point]| {
+                        points
+                            .iter()
+                            .map(|&p| add(at, p, rec.offset))
+                            .collect::<Result<Vec<_>>>()
+                    };
+                    elements.push(match &rec.drawing {
+                        Drawing::Boundary((layer, datatype), points) => Element::Boundary {
+                            layer: *layer,
+                            datatype: *datatype,
+                            points: translate(points)?,
+                        },
+                        Drawing::Path {
+                            layer: (layer, datatype),
+                            points,
+                            width,
+                            begin,
+                            end,
+                        } => Element::Path {
+                            layer: *layer,
+                            datatype: *datatype,
+                            points: translate(points)?,
+                            width: Some(*width),
+                            pathtype: if *begin == *width / 2 && begin == end {
+                                2
+                            } else {
+                                4
+                            },
+                            bgn_extn: *begin,
+                            end_extn: *end,
+                        },
+                        Drawing::Text((layer, texttype), _) => Element::Text {
+                            layer: *layer,
+                            texttype: *texttype,
+                            at,
+                            text: name.to_owned(),
+                        },
+                        Drawing::Placement {
+                            flip, angle, mag, ..
+                        } => Element::Reference {
+                            name: name.to_owned(),
+                            transform: Some(Transform {
+                                reflection: *flip,
+                                absolute: false,
+                                magnification: Some(*mag),
+                                angle: Some(*angle),
+                            }),
+                            at,
+                            array: None,
+                        },
+                    });
+                }
+            }
+            cells.push(Cell { name, elements });
+        }
+        Ok(Library(crate::gds::Library::from_cells(dbu_um, cells)))
     }
-    Ok((x as i64, y as i64))
-}
-
-/// Inflates a DEFLATE block (RFC 1951), the technique 0 of the format.
-fn inflate(data: &[u8], technique: u8) -> Option<Vec<u8>> {
-    if technique != 0 {
-        return None;
-    }
-    miniz_oxide::inflate::decompress_to_vec_with_limit(data, CBLOCK_LIMIT).ok()
 }
 
 impl Library {
-    /// Reads an OASIS stream from its bytes.
-    ///
-    /// # Errors
-    ///
-    /// An [`Error`] for a stream that is not a well-formed file, as
-    /// [Faults](#faults) names them.
+    /// Decode the stream and resolve forward references in its name tables.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        check(bytes.len(), FILE_LIMIT, "stream bytes", 0)?;
         if !is_oasis(bytes) {
             return Err(Error::NotOasis);
         }
-        if bytes.len() > FILE_LIMIT {
-            return Err(Error::Limit {
-                what: "bytes in a stream",
-                limit: FILE_LIMIT,
-            });
-        }
-        let mut parser = Parser::new(&bytes[SIGNATURE.len()..]);
-        let start = parser.here();
-        if parser.take(1)?[0] != 0x01 {
-            return Err(Error::Unexpected {
+        let mut c = Cursor::file(bytes);
+        c.take(SIGNATURE.len())?;
+        let start = c.offset();
+        if c.uint()? != 1 || c.string()? != "1.0" {
+            return Err(Error::Invalid {
                 offset: start,
-                context: "the first record, where START is due",
+                what: "expected OASIS 1.0 START",
             });
         }
-        let version = parser.string(&Vec::new())?;
-        if version != "1.0" {
-            return Err(Error::Version { offset: start + 1 });
-        }
-        let resolution = parser.real()?;
-        parser.unsigned()?;
-        let dbu_um = 1.0 / resolution;
+        let offset = c.offset();
+        let dbu_um = 1.0 / c.real()?.value;
         if !(dbu_um.is_finite() && dbu_um > 0.0) {
-            return Err(Error::Resolution {
-                offset: start,
-                kind: 0,
+            return Err(Error::Invalid {
+                offset,
+                what: "invalid database resolution",
             });
         }
-        parser.segment(0, 0)?;
-        Ok(Self(crate::gds::Library::from_cells(dbu_um, parser.cells)))
+        let offset = c.offset();
+        let offsets_in_end = match c.uint()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "invalid START offset flag",
+                })
+            }
+        };
+        let mut decoder = Decoder {
+            file_size: bytes.len(),
+            offsets_in_end,
+            ..Decoder::default()
+        };
+        if !offsets_in_end {
+            decoder.offsets(&mut c)?;
+        }
+        decoder.segment(&mut c)?;
+        decoder.finish(dbu_um)
     }
 
-    /// Length of one coordinate unit, in micrometres.
+    /// Length of one database unit in micrometres.
     pub fn dbu_um(&self) -> f64 {
         self.0.dbu_um()
     }
 
-    /// The names of the cells, in the order of the stream.
+    /// The names of the cells in stream order.
     pub fn cells(&self) -> impl Iterator<Item = &str> {
         self.0.cells()
     }
 
-    /// Reads the cell of the map, or the top cell, into the layout
-    /// model against `stackup`, as the GDSII reader reads its cells.
-    ///
-    /// # Errors
-    ///
-    /// A [`crate::gds::Error`] for every fault below the stream; the
-    /// warnings of what is left out come back with the layout.
+    /// Read the selected hierarchy with the shared layer map and port rules.
     pub fn read(
         &self,
         stackup: &Stackup,
         map: &LayerMap,
     ) -> std::result::Result<Read, crate::gds::Error> {
         self.0.read(stackup, map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflated_byte_limit_counts_previous_blocks() {
+        // Account for the previous blocks without allocating the full budget.
+        let mut decoder = Decoder {
+            inflated: FILE_LIMIT - 1,
+            ..Decoder::default()
+        };
+        let error = decoder
+            .segment(&mut Cursor::file(&[34, 0, 2, 1, 0]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error::Limit {
+                offset: 0,
+                what: "cumulative inflated bytes",
+                limit: FILE_LIMIT as u64
+            }
+        );
     }
 }

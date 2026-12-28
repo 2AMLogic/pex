@@ -38,7 +38,7 @@ pins of a layout drawn against a stackup into nets with their sheets, and
 `pex::pipeline` takes a layout model and a stackup through all of it to a
 reduced RC network, a SPEF file, a SPICE `.subckt` and a JSON summary; the
 `pex` command runs that pipeline on the layout in its JSON form or read
-from a binary GDSII stream:
+from a binary GDSII or OASIS stream:
 
 ```sh
 pex --layout layout.json --stackup stackup.json \
@@ -51,12 +51,23 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
 ```
 
 `pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
-the JSON layout format. For a `.gds` file, [`pex::gds`](pex/src/gds.rs)
-reads a binary GDSII stream into the same model. The layer map identifies
-via and label layers. Label text on metal names the net and binds its port.
-The map can also select a cell and a window. The reader reports unmapped
-geometry by layer and datatype. Other layout filenames select JSON input.
-The `--layer-map`, `--cell` and `--window` options apply only to GDSII.
+the JSON layout format. [`pex::oasis`](pex/src/oasis.rs) recognizes an OASIS
+1.0 file by its 13-byte signature, including when its filename ends in
+`.gds`. Other `.gds` files use [`pex::gds`](pex/src/gds.rs). Other inputs
+use JSON. Both stream formats accept the same `--layer-map`, `--cell` and
+`--window`. The map identifies vias, fill and label layers. Label text on
+metal names the net and binds its port. The reader reports unmapped geometry
+by layer and datatype.
+
+The OASIS reader accepts rectangles, polygons, paths, trapezoids, texts,
+placements and all repetition types. A circle or extension record gives a
+named error. A file and its cumulative inflated data are each limited to
+1 GiB. One compressed block may expand to at most 256 MiB and 1024 times
+its compressed size. Compressed blocks cannot nest. The parser limits the
+decoded library to 2^20 elements after repetitions, 2^24 points and 1 GiB
+of materialized names. The layer map's `expansion_limit` separately bounds
+placed elements and instances in the selected cell (default 2^20). The
+shared hierarchy walk uses an explicit stack and detects cycles.
 
 The pipeline solves capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
@@ -107,8 +118,9 @@ geometry, dielectric stackup descriptions, and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
    resistance, etch bias and via cuts. The shared structure file (JSON,
    format version 1) supplies the dielectric layers while the process table
-   supplies the conductors and vias. `pex::gds` reads binary GDSII into the
-   layout model with a layer map. OASIS and DEF/LEF ingestion remain planned.
+   supplies the conductors and vias. `pex::gds` and `pex::oasis` read GDSII
+   and OASIS into the layout model with a shared layer map. DEF/LEF ingestion
+   remains planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.
@@ -323,6 +335,12 @@ the current is that of the total capacitance to ground. With `openroad` on
 capacitance it reports for each net is the total of the net's block within
 `1e-6` relative; the capture of the run is committed in
 `pex/tests/fixtures/opensta-pipeline-spef.txt`.
+
+`scripts/oasis-fixture.sh pex/tests/fixtures/wires.gds pex/tests/fixtures/wires.oas`
+reproduces the OASIS fixture with KLayout 0.30.12. `cargo test --test gds
+oasis_conversion` compares both cells' resolved nets, warnings, and the
+bytes of all three extraction outputs across the two formats. `cargo test
+--test oasis` checks individual record encodings and malformed streams.
 
 `cargo test --test gds` checks the GDSII reader `pex::gds`. The committed
 fixture `pex/tests/fixtures/wires.gds`, written by
