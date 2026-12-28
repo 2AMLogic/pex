@@ -114,8 +114,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 1.3411045074462853e-15,
      "max_rel_residual": 7.30079566291375e-15,
-     "mesh_sha256": "660b06fa2db4c8c52009d4d1691925e08dfe766c0f2a8c11ad61994d3c3e129c",
-     "wall_time_s": 0.0
+     "mesh_sha256": "2b67e7e2b1ceedc0df89c3bc36a7aa1d6aac189edf51f20de20c3ef296d1119d",
+     "wall_time_s": 0.05
     },
     {
      "mesh": "medium",
@@ -141,8 +141,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 4.470348358154435e-15,
      "max_rel_residual": 5.287305345439401e-15,
-     "mesh_sha256": "811b8900f39d14379f995cc07108bb70a3440f57c6fc94763bd6bdc3bb585d84",
-     "wall_time_s": 0.01
+     "mesh_sha256": "4321b82a0733077645ae200e9827fb9407033c3ee24fb12964829b2d1be49918",
+     "wall_time_s": 0.08
     },
     {
      "mesh": "fine",
@@ -168,8 +168,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 5.6549906730652835e-14,
      "max_rel_residual": 5.980348246447425e-15,
-     "mesh_sha256": "9fd3272fad4459d834248fed7509cde09732dbf93dcba949978eeb89576af48e",
-     "wall_time_s": 0.05
+     "mesh_sha256": "1e08570c0a4c31aa97dc587a523f31c8937636173d13ab77e4e48a9b9bd14522",
+     "wall_time_s": 0.13
     },
     {
      "mesh": "finer",
@@ -195,8 +195,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 1.2025237083433994e-13,
      "max_rel_residual": 6.52450302725685e-15,
-     "mesh_sha256": "c304e6a6a133dff42f60cf0acd86665324c4fd462019435ec0e924d453f69119",
-     "wall_time_s": 0.25
+     "mesh_sha256": "4fae6eac2969ef04b0e233483e65732c744985ce7e657e09f1ff8115f2b4dee7",
+     "wall_time_s": 0.44
     },
     {
      "mesh": "finest",
@@ -222,8 +222,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 2.169348299502286e-12,
      "max_rel_residual": 7.740597267447773e-15,
-     "mesh_sha256": "ee74acc96981c4fd9e2b7e4a58356617439d7c8b148ea1902e62f90a4479a4c1",
-     "wall_time_s": 1.26
+     "mesh_sha256": "68800984152334c8df8bad84186ba3e71ff3ac1accfa5f7efe7a1fbb5944cb06",
+     "wall_time_s": 1.84
     }
    ],
    "check": {
@@ -329,8 +329,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 3.829765333167429e-15,
      "max_rel_residual": 1.929846183721919e-14,
-     "mesh_sha256": "0712157030eee76c8208efd6735594eb054389befbfdeba92d5df9941af40dbc",
-     "wall_time_s": 0.03
+     "mesh_sha256": "5ec36fe9e1cfc132812e0259320c9ceaa6fcf0f3bcefe2d0593d45c47870fb16",
+     "wall_time_s": 0.08
     },
     {
      "mesh": "medium",
@@ -356,8 +356,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 1.238364033921029e-14,
      "max_rel_residual": 1.3747143899223276e-14,
-     "mesh_sha256": "ff2d2c5b06dd848a7bafc9c1c1f98550ae1eaf2a962a63dfa44522d1676f7a12",
-     "wall_time_s": 0.15
+     "mesh_sha256": "6f00e4e731ea577170521c6d2e649143b26aa86cfd1a6108a58c3ffad6f7bc5f",
+     "wall_time_s": 0.31
     },
     {
      "mesh": "fine",
@@ -383,8 +383,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 7.255697867597595e-14,
      "max_rel_residual": 9.285855100123134e-15,
-     "mesh_sha256": "804d451ad1e9265366704abc4a8f734805f7aa214e3e3885373e1005746762a8",
-     "wall_time_s": 0.72
+     "mesh_sha256": "62f07b9dcbd745d39e554246f7ed16828e05accebe0cfe1954b1ce7b37673b68",
+     "wall_time_s": 0.97
     },
     {
      "mesh": "finer",
@@ -410,8 +410,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 7.669593412887899e-14,
      "max_rel_residual": 1.5560422541680563e-14,
-     "mesh_sha256": "32b453b25df89a7c4fe4d25cfc2a09fdafd0fdcefd02134907b9424a60d65f3a",
-     "wall_time_s": 3.73
+     "mesh_sha256": "fc39231334d03cd95ed6b2aaf70858e23ee7beb93d100a8d02ad2256edf2e200",
+     "wall_time_s": 5.56
     },
     {
      "mesh": "finest",
@@ -437,8 +437,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 1.3776430498639424e-13,
      "max_rel_residual": 1.8549461970580868e-14,
-     "mesh_sha256": "54d4ac2757d79fc65d26b23b282cf68c92ee81d1d2f3ec6852a287114fbd9ce2",
-     "wall_time_s": 20.23
+     "mesh_sha256": "83dd3b2e729b13cb6851bcd3abed7d66da8fa430835c7e814c757fb38543b294",
+     "wall_time_s": 28.38
     }
    ]
   },
@@ -517,8 +517,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 2.0164475564623003e-15,
      "max_rel_residual": 1.066441883373656e-14,
-     "mesh_sha256": "859a4af0d02519748b79fbfb5f89144400bef4fe68148dade276333af273a253",
-     "wall_time_s": 0.01
+     "mesh_sha256": "0d54e9ccb383eec29b5712a4183a3464e073b401b8713c8ff517c13d7ae28cf9",
+     "wall_time_s": 0.03
     },
     {
      "mesh": "medium",
@@ -544,8 +544,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 3.7869119742501766e-16,
      "max_rel_residual": 7.65091000355393e-15,
-     "mesh_sha256": "30816782ccadb63fb80765615b52a38dafa428191074abdd001b379fa252bf25",
-     "wall_time_s": 0.05
+     "mesh_sha256": "5ffcbaa25e44a2543455642718c81157237931202d3559b4fb8690c7fd871341",
+     "wall_time_s": 0.19
     },
     {
      "mesh": "fine",
@@ -571,8 +571,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 1.263391361217322e-15,
      "max_rel_residual": 5.31149669292138e-15,
-     "mesh_sha256": "f5cc07abc3aa39f8a43465fc23d6f9503dae73ff5ff3d9c3b5d2834f5fba19ef",
-     "wall_time_s": 0.21
+     "mesh_sha256": "422e07f634d60e6bbcd76041a121c715856c1f7bf4367e8868c0ead8564989ca",
+     "wall_time_s": 0.44
     },
     {
      "mesh": "finer",
@@ -598,8 +598,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 3.4377256184344995e-14,
      "max_rel_residual": 9.030019356436902e-15,
-     "mesh_sha256": "36d9e98c3f9a5dbae1de43b3da0ca5092053253bbc3c9bdb416c5335f8e60062",
-     "wall_time_s": 1.03
+     "mesh_sha256": "093c28637406f153096c63d26347b27593450ee94b5682875ebd6f5e0e8ad3b3",
+     "wall_time_s": 2.22
     },
     {
      "mesh": "finest",
@@ -625,8 +625,8 @@
      "max_rel_asymmetry": 0.0,
      "max_rel_row_sum": 2.250034040717357e-14,
      "max_rel_residual": 1.0686863490523048e-14,
-     "mesh_sha256": "efc3652c63753a3ec5dfe87d0269ba30c916c539ef7b1fc6930e540c145c51dd",
-     "wall_time_s": 4.9
+     "mesh_sha256": "679f2fa373f62b047da966e6ce2e1daf66134a749a6a09703d63ca1838519ee7",
+     "wall_time_s": 6.26
     }
    ]
   },
@@ -731,8 +731,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 1.2749374747507748e-15,
        "max_rel_residual": 9.139612014103771e-15,
-       "mesh_sha256": "8e24dcb40f84bc7f8816a0113e5d9276d16ebccf7a422faa55a5cfeb506f5d9a",
-       "wall_time_s": 0.01
+       "mesh_sha256": "c45be735d6f99c0511c5e2fae22f7fb48cf14ac0866e8352eb369fc5d5e96e7c",
+       "wall_time_s": 0.03
       },
       {
        "mesh": "medium",
@@ -758,8 +758,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 5.26952303516014e-15,
        "max_rel_residual": 6.802647043951169e-15,
-       "mesh_sha256": "b886f848381a2ecbb45487e5df36d3396fe082e3f2d837db645b53528f840935",
-       "wall_time_s": 0.06
+       "mesh_sha256": "cb7c39ee381805516875de3d413dd7c6a0a9bf9d6aea0b814d56640ec3631c9e",
+       "wall_time_s": 0.09
       },
       {
        "mesh": "fine",
@@ -785,8 +785,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 8.949591798519243e-15,
        "max_rel_residual": 5.047681778268138e-15,
-       "mesh_sha256": "246a567b390ac3641eea5abc4b7034a3f370cc31541f337da8761895885b0510",
-       "wall_time_s": 0.24
+       "mesh_sha256": "3f7f14bb7a92cdfcd338d3ff65c25f35b3e4cd71897a5a30784294af45e753a9",
+       "wall_time_s": 0.35
       },
       {
        "mesh": "finer",
@@ -812,8 +812,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 2.7017623243477122e-14,
        "max_rel_residual": 8.811753553736301e-15,
-       "mesh_sha256": "54ccf31aab8859bae1b4022d01ccac9139ac41ade4983ea98bbd5de8fe795f65",
-       "wall_time_s": 1.16
+       "mesh_sha256": "4be51e570cbb15a767a4b49c32ae6131eb1b5591b9567c7d04714a4df5c495c2",
+       "wall_time_s": 1.94
       },
       {
        "mesh": "finest",
@@ -839,8 +839,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 3.085858655993706e-14,
        "max_rel_residual": 1.0689005233882129e-14,
-       "mesh_sha256": "cad607cb0720679e3b7d455c24f1217b6041ff8c02aedc78afbabce65c259df9",
-       "wall_time_s": 5.59
+       "mesh_sha256": "b4ed0fbcd3a53053858dd5c75e844bcfde0e0f5c6f3f467777095b799297665e",
+       "wall_time_s": 6.86
       }
      ]
     },
@@ -943,8 +943,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 0.0,
        "max_rel_residual": 0.0,
-       "mesh_sha256": "4ae92b0304af53f91993dfc65e37b211dcc17ed00bd0979f712a4b992fc72701",
-       "wall_time_s": 0.0
+       "mesh_sha256": "7a2e40aa11d36a6440b0f5d4b19fc7e2f3c81b7251d8818c77ae3e86f17f9b0c",
+       "wall_time_s": 0.01
       },
       {
        "mesh": "medium",
@@ -970,8 +970,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 0.0,
        "max_rel_residual": 0.0,
-       "mesh_sha256": "1d3b071a7079d32c92bb52d8eb32a791483690b4399918ac7d3f3fd4e19e6c31",
-       "wall_time_s": 0.0
+       "mesh_sha256": "9590f2a4cb32218a88920de1c1ed13adf61ff705d37c0c0d5f3957b7478d0700",
+       "wall_time_s": 0.01
       },
       {
        "mesh": "fine",
@@ -997,8 +997,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 0.0,
        "max_rel_residual": 0.0,
-       "mesh_sha256": "76a7b6698337f513e8c04b3182af030a47aca65bfa677285dadaf91f17f5e9ba",
-       "wall_time_s": 0.01
+       "mesh_sha256": "8f47b55cbdac9eef795885c7c08cce3838461e420173b2e9306bf4d771d4dbc4",
+       "wall_time_s": 0.02
       },
       {
        "mesh": "finer",
@@ -1024,8 +1024,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 0.0,
        "max_rel_residual": 0.0,
-       "mesh_sha256": "5ffccfb3c002a9c620c0ed9ff278cd8faee270b092d2077380d56732660718ba",
-       "wall_time_s": 0.02
+       "mesh_sha256": "186bb92c770a8ab1df4b4bfaf1cab1e1cbebe1015614b695a144a80c8c1190a9",
+       "wall_time_s": 0.05
       },
       {
        "mesh": "finest",
@@ -1051,8 +1051,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 0.0,
        "max_rel_residual": 0.0,
-       "mesh_sha256": "74d8852a34b5de1122cfe8af95428f6051aad234d7846a0b4ec0f7432ac45ae1",
-       "wall_time_s": 0.07
+       "mesh_sha256": "b530d335a528f52f291992bad21c1b310f57010977e65c9e4423d7a988bef9b5",
+       "wall_time_s": 0.13
       }
      ]
     },
@@ -1143,8 +1143,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 2.0717733964700122e-15,
        "max_rel_residual": 9.34620341844786e-15,
-       "mesh_sha256": "149f9fbf937a0095699e45ee12e86bad18dc9e7359e223a8788bfea753135dc1",
-       "wall_time_s": 0.01
+       "mesh_sha256": "0d8db08406438cca9036e7b56a600015132db176a88bf1ecf3931fba3d787668",
+       "wall_time_s": 0.03
       },
       {
        "mesh": "medium",
@@ -1170,8 +1170,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 3.0339678081225133e-15,
        "max_rel_residual": 6.9813313825329455e-15,
-       "mesh_sha256": "73108a237b81ff4a1a0185c056279f5c29e938c19ceb4bac8aec304e392eaaf3",
-       "wall_time_s": 0.05
+       "mesh_sha256": "070d0716607ea1a9c35992602b59318c7bbbdc07a5b024420d3b6da8b1b5eb0d",
+       "wall_time_s": 0.12
       },
       {
        "mesh": "fine",
@@ -1197,8 +1197,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 1.7579555318520075e-14,
        "max_rel_residual": 5.197984182953658e-15,
-       "mesh_sha256": "acda48084ecac9cdf43650520fed12ef95635beb0830e63297196347ac914033",
-       "wall_time_s": 0.22
+       "mesh_sha256": "723f2351e817c6fccc1ae0a042be81d47353a27763b64bcdad9747e23d42b12c",
+       "wall_time_s": 0.27
       },
       {
        "mesh": "finer",
@@ -1224,8 +1224,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 1.870450839933011e-14,
        "max_rel_residual": 8.855207737533664e-15,
-       "mesh_sha256": "6fc470eeb53d38b7277fdf60dcb2c495b0afca1717d982d925549b2fe3c47a20",
-       "wall_time_s": 1.15
+       "mesh_sha256": "4f315b219625295d5fb9dc9d4f2c236c0f53e426aeb135ce0aaf51123589c35d",
+       "wall_time_s": 1.31
       },
       {
        "mesh": "finest",
@@ -1251,8 +1251,8 @@
        "max_rel_asymmetry": 0.0,
        "max_rel_row_sum": 4.7806825810468604e-14,
        "max_rel_residual": 1.0692813434968115e-14,
-       "mesh_sha256": "cfcd5c55ea4c86341f6b8a4101a7a50ec52722049163a7c12afea3c487ad20ab",
-       "wall_time_s": 5.61
+       "mesh_sha256": "4f16c6ec10c2205f122cfd57f58f0095913cb5d2cc166a729a628c74d44635c4",
+       "wall_time_s": 7.95
       }
      ]
     }

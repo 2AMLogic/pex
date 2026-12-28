@@ -278,36 +278,44 @@ def mesh(part, n):
 
 
 def write_msh(path, part, nodes, tets, faces):
-    """MSH 4.1 ASCII: one volume entity, one surface entity per terminal."""
+    """Write MSH 4.1 with one material volume and one surface per terminal.
+
+    Each entity uses the same tag as its physical group.
+    """
     surfaces = [(11 + i, term["name"], faces[term["name"]])
                 for i, term in enumerate(part["terminals"])]
-    volumes = [(1, part["name"], tets)]
+    material = 1
     lines = ["$MeshFormat", "4.1 0 8", "$EndMeshFormat", "$PhysicalNames",
-             str(len(surfaces) + len(volumes))]
+             str(len(surfaces) + 1)]
     lines += [f'2 {tag} "{name}"' for tag, name, _ in surfaces]
-    lines += [f'3 {tag} "{name}"' for tag, name, _ in volumes]
-    lines += ["$EndPhysicalNames", "$Entities", f"0 0 {len(surfaces)} {len(volumes)}"]
-    for i, (tag, _, _) in enumerate(surfaces):
-        lines.append(f"{i + 1} 0 0 0 1 1 1 1 {tag} 0")
-    bound = " ".join(str(i) for i in range(1, len(surfaces) + 1))
-    for i, (tag, _, _) in enumerate(volumes):
-        lines.append(f"{i + len(surfaces) + 1} 0 0 0 1 1 1 1 {tag} {len(surfaces)} {bound}")
-    lines += ["$EndEntities", "$Nodes", f"1 {len(nodes)} 1 {len(nodes)}", f"3 1 0 {len(nodes)}"]
+    lines.append(f'3 {material} "{part["name"]}"')
+    lines += ["$EndPhysicalNames", "$Entities", f"0 0 {len(surfaces)} 1"]
+
+    def bounds(points):
+        axes = tuple(zip(*points))
+        return " ".join(str(limit(axis)) for limit in (min, max) for axis in axes)
+
+    for tag, _, triangles in surfaces:
+        box = bounds(nodes[v] for tri in triangles for v in tri)
+        lines.append(f"{tag} {box} 1 {tag} 0")
+    boundary = " ".join(str(tag) for tag, _, _ in surfaces)
+    lines.append(f"{material} {bounds(nodes)} 1 {material} {len(surfaces)} {boundary}")
+    lines += ["$EndEntities", "$Nodes", f"1 {len(nodes)} 1 {len(nodes)}",
+              f"3 {material} 0 {len(nodes)}"]
     lines += [str(i) for i in range(1, len(nodes) + 1)]
     lines += [" ".join(f"{v:.17e}" for v in p) for p in nodes]
-    n_elements = sum(len(f) for _, _, f in surfaces) + sum(len(t) for _, _, t in volumes)
-    lines += ["$EndNodes", "$Elements", f"{len(surfaces) + len(volumes)} {n_elements} 1 {n_elements}"]
+    n_elements = sum(len(f) for _, _, f in surfaces) + len(tets)
+    lines += ["$EndNodes", "$Elements", f"{len(surfaces) + 1} {n_elements} 1 {n_elements}"]
     element = 1
-    for i, (_, _, tris) in enumerate(surfaces):
-        lines.append(f"2 {i + 1} 2 {len(tris)}")
+    for tag, _, tris in surfaces:
+        lines.append(f"2 {tag} 2 {len(tris)}")
         for tri in tris:
             lines.append(f"{element} {tri[0] + 1} {tri[1] + 1} {tri[2] + 1}")
             element += 1
-    for i, (_, _, cells) in enumerate(volumes):
-        lines.append(f"3 {i + len(surfaces) + 1} 4 {len(cells)}")
-        for cell in cells:
-            lines.append(f"{element} {cell[0] + 1} {cell[1] + 1} {cell[2] + 1} {cell[3] + 1}")
-            element += 1
+    lines.append(f"3 {material} 4 {len(tets)}")
+    for cell in tets:
+        lines.append(f"{element} {cell[0] + 1} {cell[1] + 1} {cell[2] + 1} {cell[3] + 1}")
+        element += 1
     lines.append("$EndElements")
     with open(path, "w") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -331,7 +339,8 @@ def solve_part(case_name, part, geode, work, threads, only=None, keep=False):
         if only and stem not in only:
             continue
         directory = os.path.join(work, stem)
-        os.makedirs(directory, exist_ok=True)
+        # Only the invocation that creates this directory may write or remove it.
+        os.mkdir(directory)
         msh = os.path.join(directory, "mesh.msh")
         nodes, tets, faces = mesh(part, size["n"])
         write_msh(msh, part, nodes, tets, faces)
@@ -372,7 +381,7 @@ def solve_part(case_name, part, geode, work, threads, only=None, keep=False):
         })
         print(stem, report["conduction"]["n_dof"], report["resistance_ohm"], flush=True)
         if not keep:
-            shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(directory)
     return runs
 
 
@@ -391,7 +400,8 @@ def bar_check(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--geode", default=os.environ.get("GEODE", "geode"))
-    parser.add_argument("--work", required=True, help="scratch directory of the meshes")
+    parser.add_argument("--work", required=True,
+                        help="parent of the mesh directories (each run directory must be new)")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--cases", nargs="*", help="cases to solve (default: all)")
     parser.add_argument("--only", nargs="*", help="run stems to solve (default: all)")

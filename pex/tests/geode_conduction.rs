@@ -46,12 +46,11 @@
 //!   under one more step, so a series whose order is not yet settled pays
 //!   for it. Every series converges at an order above one, which it is
 //!   held to, and its two last observed orders are held to agree.
-//! * *`pex`.* The last change of the `pex` refinement series, times
-//!   [`PEX_SAFETY`]: a series converging as the `p`th power of the cell
-//!   size has `1 / (2^p - 1)` of its last change left, and the factor of
-//!   two covers every order above 0.585. The series decreases, which it is
-//!   held to: the finite-volume value approaches from above, the P1 value
-//!   from below, so the two solvers bracket the sheet solution.
+//! * *`pex`.* For a series converging as the `p`th power of the cell size,
+//!   successive mesh halvings reduce its changes by a factor `r = 2^p`.
+//!   The remaining geometric tail is the last change divided by `r - 1`.
+//!   We estimate the error as twice the last change only when the resistance
+//!   decreases and every observed pair of changes gives `r >= 1.5`.
 //!
 //! # The via
 //!
@@ -67,11 +66,15 @@
 //! a square bar of height `H` and conductivity `sigma_v` between
 //! equipotential end faces, which the oracle reads to round-off. It is
 //! chosen from the barrel's geometry and material, not from the full-path
-//! `pex` result. The footprint's edges are grid lines of the `pex` mesh
-//! (the refinement window of the footprint), so the landing is exactly the
-//! cells of the footprint on every mesh and no approximation of the
-//! landing remains to be bounded; a footprint off the grid would be a
-//! landing grown by less than one cell on each side.
+//! `pex` result. The grid follows the footprint edges, but the stitcher
+//! contracts cell centres after assembling full centre-to-centre resistors.
+//! At the perimeter this puts the landing voltage half a cell inside the
+//! footprint. Refining the stitched path includes this discretization error.
+//! To check its allowance independently of the oracle, we solve each sheet
+//! again with a rectangular contact at the footprint walls and add the same
+//! barrel. The absolute difference between these two finest-mesh paths plus
+//! the wall-contact path's own refinement error must fit the stitched path's
+//! error estimate.
 //!
 //! # Negative controls
 //!
@@ -323,24 +326,44 @@ fn pex_series(model: Model) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// The `pex` error bound: the last change of the series times
-/// [`PEX_SAFETY`]. The series decreases and its changes shrink, which
-/// `pex` is held to.
-fn pex_error(label: &str, runs: &[(usize, f64)], model: Model) -> f64 {
-    let values: Vec<f64> = runs.iter().map(|(_, r)| *r).collect();
-    let changes: Vec<f64> = values.windows(2).map(|w| w[1] - w[0]).collect();
-    if !matches!(model, Model::Bend | Model::Slotted | Model::Via) {
-        return PEX_SAFETY * changes[changes.len() - 1].abs();
+/// Twice the last change estimates the remaining geometric tail when
+/// successive resistance drops shrink by at least 1 + 1 / PEX_SAFETY.
+fn pex_error(label: &str, values: &[f64]) -> f64 {
+    let drops: Vec<_> = values.windows(2).map(|w| w[0] - w[1]).collect();
+    assert!(
+        drops.len() >= 2 && drops.iter().all(|&d| d > 0.0),
+        "{label}: expected a decreasing refinement series, got {values:?}"
+    );
+    let min_ratio = 1.0 + PEX_SAFETY.recip();
+    assert!(
+        drops.windows(2).all(|w| w[0] >= min_ratio * w[1]),
+        "{label}: changes {drops:?} shrink too slowly for the PEX error estimate (ratio >= {min_ratio})"
+    );
+    PEX_SAFETY * drops.last().unwrap()
+}
+
+#[test]
+#[should_panic(expected = "too slowly for the PEX error estimate")]
+fn slowly_shrinking_changes_do_not_justify_twice_the_last_change() {
+    pex_error("bend", &[0.3577615, 0.3452615, 0.3352615, 0.3272615]);
+}
+
+/// The same two strips and barrel, with the landing potential applied
+/// at each footprint wall via half-cell resistors to a rectangle terminal.
+fn via_with_wall_contacts(mesh: &MeshControl) -> f64 {
+    let (lower, upper) = sheets();
+    let [x0, y0, x1, y1] = FOOTPRINT;
+    let mut resistance = CUT_RESISTANCE;
+    for mut sheet in [lower, upper] {
+        sheet.terminals.push(Terminal::rect(
+            "landing",
+            Point::new(x0, y0),
+            Point::new(x1, y1),
+        ));
+        let net = extract(&sheet, mesh, &Solver::default()).unwrap();
+        resistance += net.effective_resistance_at(0, 1);
     }
-    assert!(
-        changes.iter().all(|&c| c <= 0.0),
-        "{label}: the pex series does not decrease: {values:?}"
-    );
-    assert!(
-        changes.windows(2).all(|w| w[0].abs() > w[1].abs()),
-        "{label}: the pex changes do not shrink: {changes:?}"
-    );
-    PEX_SAFETY * changes[changes.len() - 1].abs()
+    resistance
 }
 
 #[derive(Deserialize)]
@@ -552,7 +575,16 @@ fn compare(fixture: &Fixture, model: Model) -> Comparison {
     };
     let (references, r_ref, error_ref) = case_reference(case);
     let pex = pex_series(model);
-    let error_pex = pex_error(&label, &pex, model);
+    let values: Vec<_> = pex.iter().map(|&(_, r)| r).collect();
+    let error_pex = if model == Model::Plain {
+        // The control with filled slots is a straight bar, exact to roundoff.
+        let expected = R_SQ * 40.0 / 10.0;
+        let tolerance = BAR_TOLERANCE * expected;
+        assert!(values.iter().all(|r| (r - expected).abs() <= tolerance));
+        tolerance
+    } else {
+        pex_error(&label, &values)
+    };
     Comparison {
         label,
         pex,
@@ -697,6 +729,17 @@ fn two_terminal_resistances_agree_with_geode_conduction() {
     for model in [Model::Bend, Model::Slotted, Model::Via] {
         let comparison = compare(&fixture, model);
         print(&comparison);
+        if model == Model::Via {
+            let walls: Vec<_> = series(model).iter().map(via_with_wall_contacts).collect();
+            let landing = (comparison.fine() - walls.last().unwrap()).abs();
+            let sheet_error = pex_error("via with wall contacts", &walls);
+            eprintln!("via: landing shift {landing:.9}, wall-contact refinement error {sheet_error:.9} ohm");
+            assert!(
+                landing + sheet_error <= comparison.error_pex,
+                "landing shift {landing} + sheet error {sheet_error} exceeds stitched estimate {}",
+                comparison.error_pex
+            );
+        }
         for (name, r) in &comparison.reference {
             if name != "barrel" {
                 assert!(

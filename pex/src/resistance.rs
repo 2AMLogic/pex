@@ -159,13 +159,12 @@
 //!
 //! Every case is held to the sum of the two errors, `abs(R_pex - R_ref) <=
 //! error_pex + error_ref` in ohms, and neither error is read off the
-//! difference. The `pex` error is the last change of its series on cells of
-//! 1, 1/2, 1/4 and 1/8 µm, times two: a series converging as the `p`th
-//! power of the cell size has `1 / (2^p - 1)` of its last change left, and
-//! the factor of two covers every order above 0.585; the series decreases,
-//! as it is held to. The reference is the finest three meshes extrapolated
-//! at their observed order, 1.2 to 1.4, and its error the distance that
-//! extrapolation travelled plus the change of the extrapolated value under
+//! difference. On cells of 1, 1/2, 1/4 and 1/8 µm, each resistance drop
+//! must be at least 1.5 times the next. If this rate continues, the remaining
+//! geometric tail is at most twice the last drop, the reported `pex` error.
+//! The reference extrapolates the finest three meshes at their observed
+//! order, 1.2 to 1.4. Its error is the distance that extrapolation travelled
+//! plus the change of the extrapolated value under
 //! one more step. As found, `pex` lies above the reference in every case,
 //! within the sum: at 30 % of its bound on the bend, 28 % on the slotted
 //! plate and 51 % on the via.
@@ -175,8 +174,12 @@
 //! walls of the cut footprint, cut out of the oracle's sheet so that the
 //! spreading into the landing is solved once in each sheet, and the barrel
 //! between equipotential ends, `H / (sigma_v w^2)`, chosen from its own
-//! geometry and material and not from the `pex` result. Three negative
-//! controls hold the comparison to refuse a wrong model: the slotted plate
+//! geometry and material. At finite mesh size the stitcher imposes the
+//! landing voltage at cell centres inside the cut. Applying it at the
+//! footprint walls on the same 1/8 µm mesh changes the path by 0.000469 ohm.
+//! The wall-contact path has a refinement error of 0.000120 ohm. The test
+//! requires their sum to fit the stitched path's 0.000984 ohm mesh estimate.
+//! Three negative controls exercise the comparison using the slotted plate
 //! with its slots filled in, and the via with a cut of half the width and
 //! with the barrel at twice its resistance. The method is documented in
 //! `pex/tests/geode_conduction.rs`.
