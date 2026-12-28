@@ -225,6 +225,32 @@ fn paths_polygons_and_text_keep_their_own_modal_fields_across_blocks() {
 }
 
 #[test]
+fn square_derives_modal_height_without_consuming_the_next_record() {
+    let out = layout(&[
+        20, 0xc3, 68, 20, 12, // square, width 12, no height field
+        20, 0x10, 40, // rectangle at (20, 0) reuses width and derived height
+    ]);
+    assert_eq!(out.shapes.len(), 2);
+    assert_eq!(
+        outline(&out, 0),
+        sorted(&[(0, 0), (0, 12), (12, 0), (12, 12)])
+    );
+    assert_eq!(
+        outline(&out, 1),
+        sorted(&[(20, 0), (20, 12), (32, 0), (32, 12)])
+    );
+
+    let bytes = stream(&cell(&[20, 0xe3, 68, 20, 12, 10]));
+    assert_eq!(
+        Library::from_bytes(&bytes).unwrap_err(),
+        Error::Invalid {
+            offset: start(false).len() + cell(&[]).len(),
+            what: "RECTANGLE square must omit height",
+        }
+    );
+}
+
+#[test]
 fn both_trapezoid_orientations_and_single_slope_forms() {
     let cases: &[(u8, u8, &[u8], &[Point])] = &[
         (23, 0, &[4, 7], &[(0, 0), (12, 0), (9, 10), (2, 10)]),
@@ -285,6 +311,22 @@ fn compact_trapezoids_have_the_specified_corners_and_derived_dimensions() {
         let w = points.iter().map(|p| p.0).max().unwrap();
         let h = points.iter().map(|p| p.1).max().unwrap();
         assert_eq!(outline(&out, 1), sorted(&[(0, 0), (0, h), (w, 0), (w, h)]));
+    }
+}
+
+#[test]
+fn compact_trapezoids_reject_explicit_dimensions_their_type_implies() {
+    for kind in (16..=23).chain([25]) {
+        // Both W and H are encoded, even though the type implies one of them.
+        let bytes = stream(&cell(&[26, 0xe3, 68, 20, kind, 12, 4]));
+        assert_eq!(
+            Library::from_bytes(&bytes).unwrap_err(),
+            Error::Invalid {
+                offset: start(false).len() + cell(&[]).len(),
+                what: "CTRAPEZOID must omit its implied dimension",
+            },
+            "compact type {kind}"
+        );
     }
 }
 
@@ -408,6 +450,39 @@ fn malformed_and_truncated_records_report_file_offsets() {
         Library::from_bytes(&stream(&overflow)),
         Err(Error::Invalid { .. })
     ));
+}
+
+#[test]
+fn end_validation_checks_the_file_through_the_scheme_byte() {
+    let records = cell(&[20, 0x63, 68, 20, 12, 10]);
+    // Independent signatures from Python's zlib.crc32 and sum over all
+    // preceding bytes, including the END record's validation scheme.
+    for (scheme, signature, what) in [
+        (1, 0xb808_a416u32, "CRC32 validation signature mismatch"),
+        (2, 0x0000_8305, "checksum32 validation signature mismatch"),
+    ] {
+        let mut bytes = stream(&records);
+        let signature_offset = bytes.len() - 4;
+        bytes.truncate(signature_offset - 2);
+        bytes.extend([0, scheme]); // terminate the padding string length
+        bytes.extend(signature.to_le_bytes());
+        assert_eq!(
+            Library::from_bytes(&bytes).unwrap().cells().next(),
+            Some("TOP")
+        );
+
+        for changed in [start(false).len() + records.len() - 1, signature_offset] {
+            let mut damaged = bytes.clone();
+            damaged[changed] ^= 1;
+            assert_eq!(
+                Library::from_bytes(&damaged).unwrap_err(),
+                Error::Invalid {
+                    offset: signature_offset,
+                    what,
+                }
+            );
+        }
+    }
 }
 
 #[test]

@@ -8,8 +8,8 @@
 //! twelve repetition encodings. The shared layout model accepts Manhattan
 //! paths and unit-scale, orthogonal placements. Circles and extension
 //! records report their record name. Properties and layer names are metadata.
-//! Offset tables can occur in START or END. The reader consumes validation
-//! signatures but does not verify their checksums.
+//! Offset tables can occur in START or END. The reader checks CRC32 and
+//! checksum32 END signatures over the original file bytes up to the signature.
 //!
 //! A file is limited to 1 GiB, including a separate 1 GiB budget for all
 //! inflated bytes. A CBLOCK (raw RFC 1951 DEFLATE) is limited to 256 MiB
@@ -377,32 +377,44 @@ impl Decoder {
         } else {
             None
         };
-        if info & 64 != 0 {
+        // Implied dimensions have no encoded field but update the geometry modals.
+        let (width_factor, height_factor) = match compact {
+            Some(16..=19 | 25) => (None, Some(1)),
+            Some(20 | 21) => (Some(2), None),
+            Some(22 | 23) => (None, Some(2)),
+            None if id == RECTANGLE && info & 128 != 0 => (None, Some(1)),
+            _ => (None, None),
+        };
+        let has_width = info & 64 != 0;
+        let has_height = info & 32 != 0;
+        if (has_width && width_factor.is_some()) || (has_height && height_factor.is_some()) {
+            return Err(Error::Invalid {
+                offset,
+                what: if id == RECTANGLE {
+                    "RECTANGLE square must omit height"
+                } else {
+                    "CTRAPEZOID must omit its implied dimension"
+                },
+            });
+        }
+        if has_width {
             m.width = Some(dimension(c)?);
         }
-        if info & 32 != 0 {
+        if has_height {
             m.height = Some(dimension(c)?);
         }
         let missing = Error::Invalid {
             offset,
             what: "use of undefined width or height",
         };
-        let (w, h) = match compact {
-            Some(16..=19 | 25) => {
-                let w = m.width.ok_or(missing)?;
-                (w, w)
-            }
-            Some(20 | 21) => {
+        let (w, h) = match (width_factor, height_factor) {
+            (Some(factor), _) => {
                 let h = m.height.ok_or(missing)?;
-                (coord(2 * i128::from(h), offset)?, h)
+                (coord(i128::from(factor) * i128::from(h), offset)?, h)
             }
-            Some(22 | 23) => {
+            (_, Some(factor)) => {
                 let w = m.width.ok_or(missing)?;
-                (w, coord(2 * i128::from(w), offset)?)
-            }
-            _ if id == RECTANGLE && info & 128 != 0 => {
-                let w = m.width.ok_or(missing)?;
-                (w, w)
+                (w, coord(i128::from(factor) * i128::from(w), offset)?)
             }
             _ => (
                 m.width.ok_or_else(|| missing.clone())?,
@@ -624,43 +636,65 @@ impl Decoder {
         self.segment(&mut Cursor::compressed(&bytes, offset))
     }
 
+    fn end(&self, c: &mut Cursor, offset: usize) -> Result<()> {
+        if c.block.is_some() || self.file_size - offset != 256 {
+            return Err(Error::Invalid {
+                offset,
+                what: "END must occupy the final 256 file bytes",
+            });
+        }
+        if self.offsets_in_end {
+            self.offsets(c)?;
+        }
+        c.bytes()?;
+        let scheme = c.uint()?;
+        let signature_offset = c.offset();
+        let signed_bytes = c.consumed();
+        let signature = match scheme {
+            0 => None,
+            1 | 2 => Some(u32::from_le_bytes(c.take(4)?.try_into().unwrap())),
+            _ => {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "unknown validation scheme",
+                });
+            }
+        };
+        if c.remaining() != 0 {
+            return Err(Error::Invalid {
+                offset,
+                what: "bytes after END",
+            });
+        }
+        if let Some(signature) = signature {
+            let (computed, what) = if scheme == 1 {
+                (
+                    crc32fast::hash(signed_bytes),
+                    "CRC32 validation signature mismatch",
+                )
+            } else {
+                let sum = signed_bytes
+                    .iter()
+                    .fold(0u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+                (sum, "checksum32 validation signature mismatch")
+            };
+            if computed != signature {
+                return Err(Error::Invalid {
+                    offset: signature_offset,
+                    what,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn segment(&mut self, c: &mut Cursor) -> Result<()> {
         while c.remaining() != 0 {
             let offset = c.offset();
             let id = c.uint()?;
             match id {
                 0 | 29 => {} // PAD or PROPERTY_REPEAT (metadata)
-                2 => {
-                    if c.block.is_some() || self.file_size - offset != 256 {
-                        return Err(Error::Invalid {
-                            offset,
-                            what: "END must occupy the final 256 file bytes",
-                        });
-                    }
-                    if self.offsets_in_end {
-                        self.offsets(c)?;
-                    }
-                    c.bytes()?;
-                    match c.uint()? {
-                        0 => {}
-                        1 | 2 => {
-                            c.take(4)?;
-                        }
-                        _ => {
-                            return Err(Error::Invalid {
-                                offset,
-                                what: "unknown validation scheme",
-                            })
-                        }
-                    }
-                    if c.remaining() != 0 {
-                        return Err(Error::Invalid {
-                            offset,
-                            what: "bytes after END",
-                        });
-                    }
-                    return Ok(());
-                }
+                2 => return self.end(c, offset),
                 3..=10 => {
                     // Name table pairs: implicit ID, then explicit ID.
                     self.in_cell = false;

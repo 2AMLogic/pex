@@ -35,6 +35,10 @@ impl<'a> Cursor<'a> {
         self.bytes.len() - self.pos
     }
 
+    pub fn consumed(&self) -> &'a [u8] {
+        &self.bytes[..self.pos]
+    }
+
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.remaining() {
             return Err(Error::Truncated {

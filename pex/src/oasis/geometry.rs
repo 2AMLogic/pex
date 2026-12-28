@@ -210,14 +210,13 @@ pub(super) fn compact_trapezoid(kind: u64, w: i64, h: i64, offset: usize) -> Res
                 18 => (w, 0),
                 _ => (-w, 0),
             };
-            trapezoid(false, w, w, a, b, offset)
+            trapezoid(false, w, h, a, b, offset)
         }
-        20 => trapezoid(false, 2 * h, h, h, -h, offset),
-        21 => trapezoid(false, 2 * h, h, -h, h, offset),
-        22 => trapezoid(true, w, 2 * w, -w, w, offset),
-        23 => trapezoid(true, w, 2 * w, w, -w, offset),
-        24 => trapezoid(false, w, h, 0, 0, offset),
-        25 => trapezoid(false, w, w, 0, 0, offset),
+        20 => trapezoid(false, w, h, h, -h, offset),
+        21 => trapezoid(false, w, h, -h, h, offset),
+        22 => trapezoid(true, w, h, -w, w, offset),
+        23 => trapezoid(true, w, h, w, -w, offset),
+        24 | 25 => trapezoid(false, w, h, 0, 0, offset),
         _ => Err(Error::Invalid {
             offset,
             what: "unknown CTRAPEZOID type",
