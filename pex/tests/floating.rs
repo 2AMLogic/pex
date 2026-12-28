@@ -1516,7 +1516,11 @@ fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
     );
 
     let directory = format!("{}/tests/fixtures/golden", env!("CARGO_MANIFEST_DIR"));
-    let read = |name: &str| std::fs::read_to_string(format!("{directory}/{name}")).unwrap();
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("{directory}/{name}")).unwrap_or_else(|error| {
+            panic!("golden {name} is unreadable: {error}; is it tracked by git?")
+        })
+    };
     let layout = Layout::from_json(&read("wires.json")).unwrap();
     let stackup = Stackup::from_toml(&read("stackup.toml")).unwrap();
     for (path, windowed) in [("dense", false), ("windowed", true)] {
