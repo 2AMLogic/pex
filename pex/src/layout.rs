@@ -725,8 +725,9 @@ fn on_segment(p: Point, s: Segment) -> bool {
         && p.y <= s.a.y.max(s.b.y)
 }
 
-/// The regions the shapes of `layer` merge to, for a caller that
-/// places a pin patch before the layout is resolved.
+/// The regions the shapes of `layer` merge to, built the one way for
+/// [`Layout::resolve`] and for a caller that places a pin patch before
+/// the layout is resolved.
 pub(crate) struct LayerRegions(Vec<MergedRegion>);
 
 impl LayerRegions {
@@ -738,12 +739,16 @@ impl LayerRegions {
             .enumerate()
             .filter(|(_, shape)| shape.layer == layer)
             .collect();
-        merge::merge(&on, layer)
-            .ok()?
+        Self::merge(&on, layer).ok()
+    }
+
+    /// The regions the indexed shapes of `layer` merge to, each validated,
+    /// in the order of [`merge::merge`].
+    fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Self, Error> {
+        merge::merge(shapes, layer)?
             .into_iter()
             .map(|entry| MergedRegion::new(layer, entry.region, entry.shapes))
             .collect::<Result<_, _>>()
-            .ok()
             .map(Self)
     }
 
@@ -755,6 +760,11 @@ impl LayerRegions {
             (Some(region), None) => region.shapes.iter().any(|shape| of.contains(shape)),
             _ => false,
         }
+    }
+
+    /// The validated regions, in the order of [`merge::merge`].
+    fn into_regions(self) -> Vec<MergedRegion> {
+        self.0
     }
 }
 
@@ -812,13 +822,13 @@ impl Layout {
         let mut region_of: Vec<Option<usize>> = vec![None; self.shapes.len()];
         let mut contacts: Vec<(usize, usize, Point)> = Vec::new();
         for (name, shapes) in &by_layer {
-            let merged = merge::merge(shapes, name)?;
+            let merged = LayerRegions::merge(shapes, name)?;
             let first = regions.len();
-            for entry in merged {
-                for &shape in &entry.shapes {
+            for region in merged.into_regions() {
+                for &shape in &region.shapes {
                     region_of[shape] = Some(regions.len());
                 }
-                regions.push(MergedRegion::new(name, entry.region, entry.shapes)?);
+                regions.push(region);
             }
             for a in first..regions.len() {
                 for b in a + 1..regions.len() {
