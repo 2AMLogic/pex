@@ -197,18 +197,20 @@ solver: conductive substrates, the stackups of a real process, and Magic
 reference runs.
 
 `cargo test --test geode_conduction -- --nocapture` compares the
-two-terminal resistance of `pex::resistance`, on one sheet and through one
-via cut, with `geode-fem` direct-current field solutions for an L bend, a
-slotted plate and two sheets joined by one via. The reference was solved
-with `geode` on tetrahedral meshes outside the test suite and is committed
-in `pex/tests/fixtures/geode-conduction.json`, with the script that
-regenerates it, `scripts/geode-conduction-reference.py`; the test calls
-neither program. The reference method reads a straight bar to `R_sq L / W`
-within 1e-9, and each case is held to `abs(R_pex - R_ref) <= error_pex +
-error_ref` in ohms, both errors derived from the solvers' own refinement
-series and neither from their difference. `pex` is 0.009 to 0.19 % above the
-reference, within the sum of the two errors. The table, the model of the
-via and the negative controls are in the documentation of
+two-terminal resistance of `pex::resistance`, on one sheet and through via
+cuts, with `geode-fem` direct-current field solutions for an L bend, a
+slotted plate, a taper, an oblique jog, and two sheets joined by one via or
+by a 2 by 3 via array, where the current in each cut is compared too. The
+reference was solved with `geode` on tetrahedral meshes outside the test
+suite, with nodes on the slanted edges, and is committed in
+`pex/tests/fixtures/geode-conduction.json`, with the script that regenerates
+it, `scripts/geode-conduction-reference.py`; the test calls neither program.
+The reference method reads a straight bar to `R_sq L / W` within 1e-9, and
+each case is held to `abs(R_pex - R_ref) <= error_pex + error_ref` in ohms,
+both errors derived from the solvers' own refinement series and neither from
+their difference. `pex` differs from the reference by -0.53 to +0.76 %,
+within the sum of the two errors. The table, the model of the vias and the
+negative controls are in the documentation of
 [`pex::resistance`](pex/src/resistance.rs).
 
 `cargo test --test resistance -- spice subckt subcircuit json ngspice` checks

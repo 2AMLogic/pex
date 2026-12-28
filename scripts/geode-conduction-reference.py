@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate the `geode-fem` conduction reference of `pex`.
 
-Solves the two-terminal resistance cases of `pex/tests/geode_conduction.rs`
+Solves the resistance cases of `pex/tests/geode_conduction.rs`
 with `geode conduction`, the direct-current conduction solve of geode-fem,
 outside the test suite, and writes the fixture the test reads,
 `pex/tests/fixtures/geode-conduction.json`. The test needs neither `geode`
@@ -13,7 +13,9 @@ nor a mesher; run this only to regenerate the fixture:
 
 Each sheet is a slab one element thick that `geode` solves in P1
 tetrahedra: every kept hex of a structured grid is written here as six
-tetrahedra about its long diagonal, in the MSH 4.1 format. The terminals
+tetrahedra about its long diagonal, in the MSH 4.1 format. For a trace
+with slanted edges the grid is mapped onto the trace, so that its nodes
+lie on the edges and no edge is meshed as steps. The terminals
 are the tagged faces of the full-thickness end contacts, every other
 exterior boundary insulating. The reference values are in ohms. The script
 solves a straight bar first and refuses to continue unless every mesh reads
@@ -54,6 +56,13 @@ LANDING = [
     [FOOTPRINT[2], FOOTPRINT[3], FOOTPRINT[0], FOOTPRINT[3]],
     [FOOTPRINT[0], FOOTPRINT[3], FOOTPRINT[0], FOOTPRINT[1]],
 ]
+
+# The via array: two rows of three square cuts of width CUT_W, each a
+# barrel of height VIA_H and resistance CUT_R.
+CUT_W = 2.0
+CUT_R = 0.05
+SIGMA_CUT = VIA_H * UNIT_M / (CUT_R * (CUT_W * UNIT_M) ** 2)
+CUT_CENTRES = [(x, y) for y in (3.0, 7.0) for x in (24.0, 28.0, 32.0)]
 
 # Relative tolerance of the straight-bar check of the reference method.
 BAR_TOLERANCE = 1e-9
@@ -178,7 +187,116 @@ def via():
     }
 
 
-CASES = [bar, bend, slotted, via]
+def box_of(centre, width):
+    x, y = centre
+    half = width / 2
+    return [x - half, y - half, x + half, y + half]
+
+
+def walls(box):
+    x0, y0, x1, y1 = box
+    return [[x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]]
+
+
+def via_array():
+    """A strip fed from its left end, a 2 by 3 array of cuts, and a sheet
+    that leaves at right angles, so that no two cuts are images of each
+    other."""
+    boxes = [box_of(c, CUT_W) for c in CUT_CENTRES]
+    return {
+        "name": "via-array",
+        "description": "a lower strip from x = 20 to 36, y = 0 to 10, with terminal a "
+                       "at x = 20, and an upper sheet from x = 22 to 34, y = 0 to 16, "
+                       "with terminal b at y = 16, joined by six cuts in two rows of "
+                       "three: each a 2 um square footprint held at its own landing "
+                       "potential in each sheet, and a barrel of height 1 um between "
+                       "its two landings",
+        "cut_centres": CUT_CENTRES,
+        "cut_width_um": CUT_W,
+        "cut_height_um": VIA_H,
+        "sigma_via_s_m": SIGMA_CUT,
+        "cut_resistance_ohm": CUT_R,
+        "parts": [
+            {
+                "name": "lower",
+                "description": "the lower strip: terminal a and the six landings",
+                "shape": "rectangle",
+                "extent": [20.0, 0.0, 36.0, 10.0],
+                "holes": boxes,
+                "terminals": [terminal("a", end(20.0, 0.0, 20.0, 10.0))]
+                             + [terminal(f"l{i}", walls(b)) for i, b in enumerate(boxes)],
+            },
+            {
+                "name": "barrel",
+                "description": "one of the six equal barrels",
+                "shape": "rectangle",
+                "extent": boxes[0],
+                "height": VIA_H,
+                "sigma_s_m": SIGMA_CUT,
+                "terminals": [terminal("lower_landing", walls(boxes[0]), "z0"),
+                              terminal("upper_landing", walls(boxes[0]), "z1")],
+            },
+            {
+                "name": "upper",
+                "description": "the upper sheet: the six landings and terminal b",
+                "shape": "rectangle",
+                "extent": [22.0, 0.0, 34.0, 16.0],
+                "holes": boxes,
+                "terminals": [terminal(f"u{i}", walls(b)) for i, b in enumerate(boxes)]
+                             + [terminal("b", end(22.0, 16.0, 34.0, 16.0))],
+            },
+        ],
+    }
+
+
+def band(name, description, lower, upper, across):
+    """A trace between two polylines `y(x)`, with end contacts `a` and `b`
+    across its ends and `across` cells per um of `across_um` between them."""
+    return {
+        "name": name,
+        "description": description,
+        "shape": "band",
+        "lower": lower,
+        "upper": upper,
+        "across_um": across,
+        "extent": [lower[0][0], min(y for _, y in lower),
+                   lower[-1][0], max(y for _, y in upper)],
+        "holes": [],
+        "terminals": [
+            terminal("a", end(lower[0][0], lower[0][1], upper[0][0], upper[0][1])),
+            terminal("b", end(lower[-1][0], lower[-1][1], upper[-1][0], upper[-1][1])),
+        ],
+    }
+
+
+def taper():
+    """The tapered trace of the resistance tests: 4 um to 10 um over 24 um."""
+    return band("taper",
+                "a trace 24 um long, symmetric about y = 0, widening from 4 um to "
+                "10 um, with full-width end contacts a (x = 0) and b (x = 24)",
+                [[0.0, -2.0], [24.0, -5.0]], [[0.0, 2.0], [24.0, 5.0]], 8.0)
+
+
+def oblique():
+    """A jog at atan(3/4), 36.87 degrees, between two horizontal leads."""
+    lower = [[0.0, 0.0], [10.0, 0.0], [30.0, 15.0], [40.0, 15.0]]
+    return band("oblique",
+                "a trace of two horizontal leads 10 um long and 5 um wide joined by "
+                "a segment rising 15 um over 20 um, at atan(3/4) = 36.87 degrees, "
+                "5 um tall and so 4 um wide, with full-width end contacts a (x = 0) "
+                "and b (x = 40)",
+                lower, [[x, y + 5.0] for x, y in lower], 5.0)
+
+
+CASES = [bar, bend, slotted, via, via_array, taper, oblique]
+
+
+def along(polyline, x):
+    """The height of an x-monotone polyline at `x`."""
+    for (x0, y0), (x1, y1) in zip(polyline, polyline[1:]):
+        if x0 - EPS <= x <= x1 + EPS:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    raise ValueError(f"x = {x} is off the polyline {polyline}")
 
 
 def inside(point, box):
@@ -230,14 +348,21 @@ def terminal_face(points, term, height):
 def mesh(part, n):
     """The structured tetrahedral mesh of one part at `n` cells per um in
     the plane and one cell through its thickness: the nodes, the tets, and
-    the boundary faces of every terminal."""
+    the boundary faces of every terminal. A band is meshed by mapping each
+    column of the grid onto the span between its two edges."""
     x0, y0, x1, y1 = part["extent"]
     height = part.get("height", THICKNESS_UM)
     h = 1.0 / n
-    nx, ny = int(round((x1 - x0) * n)), int(round((y1 - y0) * n))
+    band_part = part["shape"] == "band"
+    nx = int(round((x1 - x0) * n))
+    ny = int(round((part["across_um"] if band_part else y1 - y0) * n))
     xs = [x0 + i * h for i in range(nx + 1)]
     ys = [y0 + j * h for j in range(ny + 1)]
     zs = [0.0, height]
+    if band_part:
+        # Every vertex of an edge is a grid column, so the mesh follows it.
+        for x, _ in part["lower"] + part["upper"]:
+            assert any(abs(x - column) < EPS for column in xs), (part["name"], x)
 
     def node(i, j, k):
         return i + j * (nx + 1) + k * (nx + 1) * (ny + 1)
@@ -245,7 +370,8 @@ def mesh(part, n):
     used, tets = set(), []
     for j in range(ny):
         for i in range(nx):
-            if not carries_metal(part, ((xs[i] + xs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2)):
+            if not band_part and not carries_metal(
+                    part, ((xs[i] + xs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2)):
                 continue
             c = [node(i, j, 0), node(i + 1, j, 0), node(i + 1, j + 1, 0), node(i, j + 1, 0),
                  node(i, j, 1), node(i + 1, j, 1), node(i + 1, j + 1, 1), node(i, j + 1, 1)]
@@ -258,7 +384,11 @@ def mesh(part, n):
     for old in used:
         k, rest = divmod(old, (nx + 1) * (ny + 1))
         j, i = divmod(rest, nx + 1)
-        nodes.append([xs[i], ys[j], zs[k]])
+        if band_part:
+            low, high = along(part["lower"], xs[i]), along(part["upper"], xs[i])
+            nodes.append([xs[i], low + (high - low) * j / ny, zs[k]])
+        else:
+            nodes.append([xs[i], ys[j], zs[k]])
     tets = [[remap[v] for v in tet] for tet in tets]
 
     counts = {}
@@ -372,14 +502,15 @@ def solve_part(case_name, part, geode, work, threads, only=None, keep=False):
             "n_dof": report["conduction"]["n_dof"],
             "terminals": report["terminals"],
             "g_siemens": report["g_siemens"],
-            "resistance_ohm": report["resistance_ohm"],
+            # `geode` reports a resistance for two terminals only.
+            "resistance_ohm": report.get("resistance_ohm"),
             "max_rel_asymmetry": report["max_rel_asymmetry"],
             "max_rel_row_sum": report["max_rel_row_sum"],
             "max_rel_residual": report["solver"]["max_rel_residual"],
             "mesh_sha256": report["mesh"]["sha256"],
             "wall_time_s": round(elapsed, 2),
         })
-        print(stem, report["conduction"]["n_dof"], report["resistance_ohm"], flush=True)
+        print(stem, report["conduction"]["n_dof"], report.get("resistance_ohm"), flush=True)
         if not keep:
             shutil.rmtree(directory)
     return runs
@@ -432,7 +563,9 @@ def main():
             "sigma_sheet_s_m": SIGMA_S,
             "cells_through_thickness": 1,
             "terminals": "Dirichlet over the tagged faces of a full-thickness end "
-                         "contact, or of the four walls of the via footprint",
+                         "contact, or of the four walls of each via footprint",
+            "slanted_edges": "the structured grid is mapped onto the trace, nodes "
+                             "on its edges",
             "other_boundaries": "insulating",
             "tets_per_hex": 6,
         },
