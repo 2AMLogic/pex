@@ -356,24 +356,17 @@ impl<'a> Record<'a> {
     /// The four-byte integers of the record, as pairs `(x, y)`; a
     /// record of an odd count of them is a bad record.
     pub(crate) fn points(self) -> Result<Vec<(i64, i64)>, Error> {
-        let values: Vec<i64> = self
-            .typed(DataType::Int4, 4)?
-            .as_chunks::<4>()
+        Ok(self
+            .typed(DataType::Int4, 8)?
+            .as_chunks::<8>()
             .0
             .iter()
-            .map(|v| i32::from_be_bytes(*v) as i64)
-            .collect();
-        if !values.len().is_multiple_of(2) {
-            return Err(Error::BadBody {
-                offset: self.offset,
-                record: self.kind.name(),
-            });
-        }
-        Ok(values
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| (p[0], p[1]))
+            .map(|&[x0, x1, x2, x3, y0, y1, y2, y3]| {
+                (
+                    i64::from(i32::from_be_bytes([x0, x1, x2, x3])),
+                    i64::from(i32::from_be_bytes([y0, y1, y2, y3])),
+                )
+            })
             .collect())
     }
 
