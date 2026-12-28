@@ -12,6 +12,8 @@ __pycache__/
 *.fst
 *.raw
 *.spef
+# Committed test goldens, not scratch output.
+!pex/tests/fixtures/golden/*.spef
 
 # Environment
 .env

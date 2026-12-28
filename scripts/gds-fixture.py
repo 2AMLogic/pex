@@ -2,9 +2,10 @@
 """Writes the GDSII fixture of the layout reader, by hand, record by record.
 
     python3 scripts/gds-fixture.py --output pex/tests/fixtures/wires.gds
+    python3 scripts/gds-fixture.py --fixture fill --output pex/tests/fixtures/fill.gds
 
-The fixture is committed, and `pex/tests/gds.rs` builds the same stream
-with a writer of its own and holds the file to it byte for byte, so that
+The fixtures are committed, and `pex/tests/gds.rs` builds the same streams
+with a writer of its own and holds the files to them byte for byte, so that
 a change to either is a change to both. Nothing here needs a layout
 library: a record is its
 length in bytes, the four of its header included, its type, its data
@@ -32,6 +33,21 @@ What it draws, in a database unit of 1 nm:
 
 `WIRES` references every other cell, so it is the top cell; `CROSSING`
 is read by name for the reference case.
+
+The `fill` fixture (`--fixture fill`), in the same database unit:
+
+* `WIRE_A`: a bar on 68/20 from (0, 0) to (10, 0.5) um, with the texts
+  `A` on 68/5 at both of its ends.
+* `WIRE_B`: a bar on 68/20 from (0, 2) to (10, 2.5) um, with the texts
+  `B` on 68/5 at both of its ends.
+* `SQUARE`: a box on 68/21 of 1 um about the origin.
+* `FILL`: the two wires; a 5 by 1 array of `SQUARE` at x = 1, 3, 5, 7
+  and 9 um and y = 0.75 um, of a column spacing of 2 um (the record's
+  end over the count, as the reader takes it), dummy fill on a datatype
+  of its own, which
+  the layer map `pex/tests/fixtures/fill-map.json` names a fill layer of
+  `M1`; and a boundary on 64/20 under the wires, which maps to nothing
+  and is a warning.
 """
 
 import argparse
@@ -186,11 +202,42 @@ def wires():
     return library + bar_x + bar_y + via1 + run + crossing + top + record(ENDLIB, NO_DATA)
 
 
+def fill():
+    library = (
+        int2(HEADER, 600)
+        + int2(BGNLIB, *([0] * 12))
+        + string(LIBNAME, "fill")
+        + reals(UNITS, 0.001, 1e-9)
+    )
+    wire_a = cell(
+        "WIRE_A",
+        boundary(68, 20, (0, 0), (10000, 0), (10000, 500), (0, 500), (0, 0)),
+        text(68, 5, "A", (500, 250)),
+        text(68, 5, "A", (9500, 250)),
+    )
+    wire_b = cell(
+        "WIRE_B",
+        boundary(68, 20, (0, 2000), (10000, 2000), (10000, 2500), (0, 2500), (0, 2000)),
+        text(68, 5, "B", (500, 2250)),
+        text(68, 5, "B", (9500, 2250)),
+    )
+    square = cell("SQUARE", box(68, 21, (0, 0), (1000, 0), (1000, 1000), (0, 1000), (0, 0)))
+    top = cell(
+        "FILL",
+        sref("WIRE_A", (0, 0)),
+        sref("WIRE_B", (0, 0)),
+        aref("SQUARE", 5, 1, (1000, 750), (11000, 750), (1000, 750)),
+        boundary(64, 20, (0, -3000), (10000, -3000), (10000, -2000), (0, -2000), (0, -3000)),
+    )
+    return library + wire_a + wire_b + square + top + record(ENDLIB, NO_DATA)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", required=True, help="the stream to write")
+    parser.add_argument("--fixture", choices=["wires", "fill"], default="wires")
     args = parser.parse_args()
-    data = wires()
+    data = {"wires": wires, "fill": fill}[args.fixture]()
     with open(args.output, "wb") as stream:
         stream.write(data)
     digest = hashlib.sha256(data).hexdigest()

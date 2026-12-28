@@ -8,7 +8,7 @@
 //! with the elements they draw, `BOUNDARY`, `PATH`, `BOX`, `SREF`,
 //! `AREF` and `TEXT`. A `NODE` draws no geometry and is counted in a
 //! warning. The properties of an element, its `ELFLAGS` and its `PLEX`
-//! are read past: they name no geometry. OASIS is not read.
+//! are read past: they name no geometry. See [`crate::oasis`] for OASIS streams.
 //!
 //! # The model
 //!
@@ -16,13 +16,22 @@
 //! `gds_layer` and `gds_datatype`, as the stackup already names them.
 //! A via layer has no GDS layer of its own, so the layer map gives each
 //! one a pair. Each element there must have the square footprint of the
-//! via layer's `cut_width_um` and becomes one cut at its centre. A polygon
+//! via layer's `cut_width_um` and becomes one cut at its centre. A pair
+//! the map names a fill layer takes its polygons as
+//! [floating](crate::layout#floating-metal) shapes on the conductor
+//! layer the entry names: dummy fill is drawn on a datatype of its own,
+//! and nothing in the stream says which metal it lies on, so the entry
+//! says it. Such a shape is like any other on that conductor layer, which
+//! a text over it names like the rest, and floats in the capacitance
+//! solve as the layout model says. A polygon
 //! on any other pair is listed in a warning with its count, by layer and
 //! datatype; so is a text.
 //!
 //! A text on a pair the map names a label layer names the net under it:
-//! the conductor layer of the same GDS layer, and the shapes of it that
-//! hold the point of the text. The first text of a name binds a port of
+//! the conductor layer drawn or filled on the same GDS layer, and the
+//! shapes of it that hold the point of the text. A GDS layer that two
+//! conductor layers are drawn or filled on leaves the text ambiguous, and
+//! it is refused. The first text of a name binds a port of
 //! that name there, a square of `pin_patch_um` micrometres about the
 //! point, which adds no metal. A one-DBU patch uses a quadrant that
 //! lands on the region of the labelled metal and on no other. A later text of the same
@@ -131,11 +140,11 @@ use crate::resistance::{in_range, Point, RegionError, COORDINATE_LIMIT};
 use crate::stackup::Stackup;
 
 pub(crate) mod elements;
-pub(crate) mod flatten;
-pub(crate) mod map;
+mod flatten;
+mod map;
 pub(crate) mod records;
 
-pub use map::{LabelMap, ViaMap};
+pub use map::{FillMap, LabelMap, ViaMap};
 
 /// The limit of placed elements and instances when the map gives none.
 const EXPANSION_LIMIT: usize = 1 << 20;
@@ -164,8 +173,8 @@ pub struct Read {
 /// What a stream draws that the model takes neither.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Warning {
-    /// Polygons and texts on a pair that is no conductor, via or label
-    /// layer of the stackup and the map.
+    /// Polygons and texts on a pair that is no conductor, via, fill or
+    /// label layer of the stackup and the map.
     UnmappedLayer {
         /// The GDS layer.
         gds_layer: u32,
@@ -505,6 +514,37 @@ pub enum Error {
         /// The conductor.
         conductor: String,
     },
+    /// A fill layer of the map names no conductor layer of the stackup.
+    UnknownFillLayer {
+        /// The entry in the map.
+        fill: usize,
+        /// The conductor layer.
+        layer: String,
+    },
+    /// Two fill layers of the map share a pair.
+    DuplicateFillLayer {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+    },
+    /// A fill layer of the map shares a pair with a conductor of the
+    /// stackup, which already takes the polygons there.
+    FillOverConductor {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+        /// The conductor.
+        conductor: String,
+    },
+    /// A fill layer of the map shares a pair with a via of the map.
+    FillOverVia {
+        /// The GDS layer.
+        gds_layer: u32,
+        /// The GDS datatype.
+        gds_datatype: u32,
+    },
     /// Two label layers of the map share a pair.
     DuplicateLabelLayer {
         /// The GDS layer.
@@ -773,6 +813,35 @@ impl fmt::Display for Error {
                 "a via of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
                  with conductor `{conductor}`"
             ),
+            Self::UnknownFillLayer { fill, layer } => write!(
+                f,
+                "fill layer {fill} of the layer map names conductor layer `{layer}`, which the \
+                 stackup does not hold"
+            ),
+            Self::DuplicateFillLayer {
+                gds_layer,
+                gds_datatype,
+            } => write!(
+                f,
+                "two fill layers of the map share GDS layer/datatype {gds_layer}/{gds_datatype}"
+            ),
+            Self::FillOverConductor {
+                gds_layer,
+                gds_datatype,
+                conductor,
+            } => write!(
+                f,
+                "a fill layer of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
+                 with conductor `{conductor}`"
+            ),
+            Self::FillOverVia {
+                gds_layer,
+                gds_datatype,
+            } => write!(
+                f,
+                "a fill layer of the layer map shares GDS layer/datatype {gds_layer}/{gds_datatype} \
+                 with a via of the map"
+            ),
             Self::DuplicateLabelLayer {
                 gds_layer,
                 gds_datatype,
@@ -807,6 +876,7 @@ impl std::error::Error for Error {}
 /// { "cell": "TOP", "window_um": [0.0, 0.0, 20.0, 20.0], "pin_patch_um": 1.0,
 ///   "vias": [ { "via": 0, "gds_layer": 67, "gds_datatype": 44 } ],
 ///   "labels": [ { "gds_layer": 68, "gds_datatype": 5, "direction": "inout" } ],
+///   "fill": [ { "gds_layer": 68, "gds_datatype": 21, "layer": "M1" } ],
 ///   "pins": [ { "name": "A", "kind": "instance", "path": ["U1"], "direction": "input",
 ///               "layer": "M2", "min": [0, 0], "max": [1000, 1000] } ] }
 /// ```
@@ -829,6 +899,9 @@ pub struct LayerMap {
     pub vias: Vec<ViaMap>,
     /// The label layers.
     pub labels: Vec<LabelMap>,
+    /// The fill layers: the pairs whose polygons are floating shapes on
+    /// the conductor layer each entry names.
+    pub fill: Vec<FillMap>,
     /// The pins the caller supplies, added as they stand.
     pub pins: Vec<Pin>,
 }
@@ -905,6 +978,10 @@ impl Label {
 }
 
 impl Library {
+    pub(crate) fn from_cells(dbu_um: f64, cells: Vec<elements::Cell>) -> Self {
+        Self { dbu_um, cells }
+    }
+
     /// Reads a GDSII stream from its bytes.
     ///
     /// # Errors
@@ -939,278 +1016,313 @@ impl Library {
     /// [`Error::NoTop`] when every cell is referenced, and
     /// [`Error::AmbiguousTop`] when several are not.
     pub fn top(&self) -> Result<&str, Error> {
-        top_of(&self.cells)
+        if self.cells.is_empty() {
+            return Err(Error::NoCells);
+        }
+        let referenced: HashSet<&str> = self
+            .cells
+            .iter()
+            .flat_map(|cell| cell.elements.iter())
+            .filter_map(|element| match element {
+                elements::Element::Reference { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let candidates: Vec<&str> = self
+            .cells
+            .iter()
+            .map(|cell| cell.name.as_str())
+            .filter(|name| !referenced.contains(name))
+            .collect();
+        match candidates.as_slice() {
+            [top] => Ok(top),
+            [] => Err(Error::NoTop),
+            _ => Err(Error::AmbiguousTop {
+                candidates: candidates.iter().map(|c| (*c).to_owned()).collect(),
+            }),
+        }
     }
 
+    /// Reads the cell of the map, or the top cell, into the layout
+    /// model against `stackup`.
+    ///
+    /// # Errors
+    ///
+    /// An [`Error`] for an unknown cell, a map that names no via layer
+    /// of the stackup or repeats a pair, a transform or a path the grid
+    /// cannot hold, and every fault of the stream; the warnings of what
+    /// is left out come back with the layout.
     pub fn read(&self, stackup: &Stackup, map: &LayerMap) -> Result<Read, Error> {
-        read_cells(self.dbu_um, &self.cells, stackup, map)
-    }
-}
-
-/// The cell to read when the map names none, among `cells`.
-pub(crate) fn top_of(cells: &[elements::Cell]) -> Result<&str, Error> {
-    if cells.is_empty() {
-        return Err(Error::NoCells);
-    }
-    let referenced: HashSet<&str> = cells
-        .iter()
-        .flat_map(|cell| cell.elements.iter())
-        .filter_map(|element| match element {
-            elements::Element::Reference { name, .. } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let candidates: Vec<&str> = cells
-        .iter()
-        .map(|cell| cell.name.as_str())
-        .filter(|name| !referenced.contains(name))
-        .collect();
-    match candidates.as_slice() {
-        [top] => Ok(top),
-        [] => Err(Error::NoTop),
-        _ => Err(Error::AmbiguousTop {
-            candidates: candidates.iter().map(|c| (*c).to_owned()).collect(),
-        }),
-    }
-}
-
-/// The cells of a stream, in the order they are held, read into the
-/// layout model: the reader of every binary stream ends here, so a
-/// GDSII stream and an OASIS one that draw the same thing read the same.
-pub(crate) fn read_cells(
-    dbu_um: f64,
-    cells: &[elements::Cell],
-    stackup: &Stackup,
-    map: &LayerMap,
-) -> Result<Read, Error> {
-    let conductors: HashMap<(u32, u32), &str> = stackup
-        .conductors
-        .iter()
-        .map(|layer| ((layer.gds_layer, layer.gds_datatype), layer.name.as_str()))
-        .collect();
-    let mut vias: HashMap<(u32, u32), usize> = HashMap::new();
-    for entry in &map.vias {
-        if entry.via >= stackup.vias.len() {
-            return Err(Error::UnknownVia { via: entry.via });
+        let conductors: HashMap<(u32, u32), &str> = stackup
+            .conductors
+            .iter()
+            .map(|layer| ((layer.gds_layer, layer.gds_datatype), layer.name.as_str()))
+            .collect();
+        let mut vias: HashMap<(u32, u32), usize> = HashMap::new();
+        for entry in &map.vias {
+            if entry.via >= stackup.vias.len() {
+                return Err(Error::UnknownVia { via: entry.via });
+            }
+            let pair = (entry.gds_layer, entry.gds_datatype);
+            if let Some(conductor) = conductors.get(&pair) {
+                return Err(Error::ViaOverConductor {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                    conductor: (*conductor).to_owned(),
+                });
+            }
+            if vias.insert(pair, entry.via).is_some() {
+                return Err(Error::DuplicateViaLayer {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
         }
-        let pair = (entry.gds_layer, entry.gds_datatype);
-        if let Some(conductor) = conductors.get(&pair) {
-            return Err(Error::ViaOverConductor {
-                gds_layer: pair.0,
-                gds_datatype: pair.1,
-                conductor: (*conductor).to_owned(),
-            });
+        let mut fills: HashMap<(u32, u32), &str> = HashMap::new();
+        for (index, entry) in map.fill.iter().enumerate() {
+            let Some(layer) = stackup
+                .conductors
+                .iter()
+                .find(|layer| layer.name == entry.layer)
+            else {
+                return Err(Error::UnknownFillLayer {
+                    fill: index,
+                    layer: entry.layer.clone(),
+                });
+            };
+            let pair = (entry.gds_layer, entry.gds_datatype);
+            if let Some(conductor) = conductors.get(&pair) {
+                return Err(Error::FillOverConductor {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                    conductor: (*conductor).to_owned(),
+                });
+            }
+            if vias.contains_key(&pair) {
+                return Err(Error::FillOverVia {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
+            if fills.insert(pair, layer.name.as_str()).is_some() {
+                return Err(Error::DuplicateFillLayer {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
         }
-        if vias.insert(pair, entry.via).is_some() {
-            return Err(Error::DuplicateViaLayer {
-                gds_layer: pair.0,
-                gds_datatype: pair.1,
-            });
+        let mut labels: HashMap<(u32, u32), crate::spef::Direction> = HashMap::new();
+        for entry in &map.labels {
+            let pair = (entry.gds_layer, entry.gds_datatype);
+            if labels.insert(pair, entry.direction).is_some() {
+                return Err(Error::DuplicateLabelLayer {
+                    gds_layer: pair.0,
+                    gds_datatype: pair.1,
+                });
+            }
         }
-    }
-    let mut labels: HashMap<(u32, u32), crate::spef::Direction> = HashMap::new();
-    for entry in &map.labels {
-        let pair = (entry.gds_layer, entry.gds_datatype);
-        if labels.insert(pair, entry.direction).is_some() {
-            return Err(Error::DuplicateLabelLayer {
-                gds_layer: pair.0,
-                gds_datatype: pair.1,
-            });
-        }
-    }
-    // The conductor layers a text of GDS layer `l` can name: those
-    // drawn on `l`, whatever their datatype.
-    let mut text_layers: HashMap<u32, Vec<&str>> = HashMap::new();
-    for &(gds_layer, _) in conductors.keys() {
-        let names = text_layers.entry(gds_layer).or_default();
-        for (&(layer, _), &name) in conductors.iter() {
-            if layer == gds_layer && !names.contains(&name) {
+        // The conductor layers a text of GDS layer `l` can name: those
+        // drawn or filled on `l`, whatever the datatype, each once.
+        let mut text_layers: HashMap<u32, Vec<&str>> = HashMap::new();
+        for (&(gds_layer, _), &name) in conductors.iter().chain(&fills) {
+            let names = text_layers.entry(gds_layer).or_default();
+            if !names.contains(&name) {
                 names.push(name);
             }
         }
-    }
-    let window = match map.window_um {
-        None => None,
-        Some(window) => {
-            let [x0, y0, x1, y1] = window;
-            let valid = window.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
-            if !valid {
-                return Err(Error::InvalidWindow { window_um: window });
+        let window = match map.window_um {
+            None => None,
+            Some(window) => {
+                let [x0, y0, x1, y1] = window;
+                let valid = window.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
+                if !valid {
+                    return Err(Error::InvalidWindow { window_um: window });
+                }
+                let unit = |um: f64| i128::from((um / self.dbu_um).round() as i64);
+                Some((unit(x0), unit(y0), unit(x1), unit(y1)))
             }
-            let unit = |um: f64| i128::from((um / dbu_um).round() as i64);
-            Some((unit(x0), unit(y0), unit(x1), unit(y1)))
-        }
-    };
-    let top = match &map.cell {
-        Some(name) => cells
-            .iter()
-            .position(|cell| &cell.name == name)
-            .ok_or_else(|| Error::UnknownCell { name: name.clone() })?,
-        None => {
-            let top = top_of(cells)?;
-            cells
+        };
+        let top = match &map.cell {
+            Some(name) => self
+                .cells
                 .iter()
-                .position(|cell| cell.name == top)
-                .expect("the top cell")
-        }
-    };
-    let placed = flatten::flatten(
-        cells,
-        top,
-        window,
-        map.expansion_limit.unwrap_or(EXPANSION_LIMIT),
-    )?;
-
-    let mut shapes = Vec::new();
-    let mut cuts = Vec::new();
-    let mut texts = Vec::new();
-    let mut unmapped: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
-    let mut nodes = 0_usize;
-    for placed in placed {
-        match placed.kind {
-            flatten::PlacedKind::Polygon {
-                layer,
-                datatype,
-                outline,
-            } => {
-                let pair = (layer, datatype);
-                if let Some(name) = conductors.get(&pair) {
-                    shapes.push(Shape {
-                        layer: (*name).to_owned(),
-                        net: None,
-                        outline,
-                        holes: Vec::new(),
-                    });
-                } else if let Some(&via) = vias.get(&pair) {
-                    let (x0, y0, x1, y1) = extent(&outline);
-                    if (x0 + x1) % 2 != 0 || (y0 + y1) % 2 != 0 {
-                        return Err(Error::HalfUnitCut {
-                            place: placed.place,
-                        });
-                    }
-                    let width_um = stackup.vias[via].cut_width_um;
-                    if !is_square(&outline, width_um, dbu_um) {
-                        return Err(Error::CutFootprint {
-                            place: placed.place,
-                            cut_width_um: width_um,
-                        });
-                    }
-                    cuts.push(Cut {
-                        via,
-                        centre: Point::new((x0 + x1) / 2, (y0 + y1) / 2),
-                    });
-                } else {
-                    unmapped.entry(pair).or_default().0 += 1;
-                }
+                .position(|cell| &cell.name == name)
+                .ok_or_else(|| Error::UnknownCell { name: name.clone() })?,
+            None => {
+                let top = self.top()?;
+                self.cells
+                    .iter()
+                    .position(|cell| cell.name == top)
+                    .expect("the top cell")
             }
-            flatten::PlacedKind::Text {
-                layer,
-                texttype,
-                at,
-                text,
-            } => {
-                let pair = (layer, texttype);
-                let named = labels.get(&pair).copied();
-                let under = text_layers.get(&layer).map(Vec::as_slice);
-                match (named, under) {
-                    (Some(direction), Some([conductor])) => texts.push(Label {
-                        text,
-                        direction,
-                        layer: (*conductor).to_owned(),
-                        at,
-                        place: placed.place,
-                    }),
-                    (Some(_), Some(_)) => {
-                        return Err(Error::AmbiguousLabelLayer { gds_layer: layer });
-                    }
-                    _ => {
-                        unmapped.entry(pair).or_default().1 += 1;
+        };
+        let placed = flatten::flatten(
+            &self.cells,
+            top,
+            window,
+            map.expansion_limit.unwrap_or(EXPANSION_LIMIT),
+        )?;
+
+        let mut shapes = Vec::new();
+        let mut cuts = Vec::new();
+        let mut texts = Vec::new();
+        let mut unmapped: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
+        let mut nodes = 0_usize;
+        for placed in placed {
+            match placed.kind {
+                flatten::PlacedKind::Polygon {
+                    layer,
+                    datatype,
+                    outline,
+                } => {
+                    let pair = (layer, datatype);
+                    if let Some(name) = conductors.get(&pair) {
+                        shapes.push(Shape {
+                            layer: (*name).to_owned(),
+                            net: None,
+                            floating: false,
+                            outline,
+                            holes: Vec::new(),
+                        });
+                    } else if let Some(layer) = fills.get(&pair) {
+                        shapes.push(Shape {
+                            layer: (*layer).to_owned(),
+                            net: None,
+                            floating: true,
+                            outline,
+                            holes: Vec::new(),
+                        });
+                    } else if let Some(&via) = vias.get(&pair) {
+                        let (x0, y0, x1, y1) = extent(&outline);
+                        if (x0 + x1) % 2 != 0 || (y0 + y1) % 2 != 0 {
+                            return Err(Error::HalfUnitCut {
+                                place: placed.place,
+                            });
+                        }
+                        let width_um = stackup.vias[via].cut_width_um;
+                        if !is_square(&outline, width_um, self.dbu_um) {
+                            return Err(Error::CutFootprint {
+                                place: placed.place,
+                                cut_width_um: width_um,
+                            });
+                        }
+                        cuts.push(Cut {
+                            via,
+                            centre: Point::new((x0 + x1) / 2, (y0 + y1) / 2),
+                        });
+                    } else {
+                        unmapped.entry(pair).or_default().0 += 1;
                     }
                 }
+                flatten::PlacedKind::Text {
+                    layer,
+                    texttype,
+                    at,
+                    text,
+                } => {
+                    let pair = (layer, texttype);
+                    let named = labels.get(&pair).copied();
+                    let under = text_layers.get(&layer).map(Vec::as_slice);
+                    match (named, under) {
+                        (Some(direction), Some([conductor])) => texts.push(Label {
+                            text,
+                            direction,
+                            layer: (*conductor).to_owned(),
+                            at,
+                            place: placed.place,
+                        }),
+                        (Some(_), Some(_)) => {
+                            return Err(Error::AmbiguousLabelLayer { gds_layer: layer });
+                        }
+                        _ => {
+                            unmapped.entry(pair).or_default().1 += 1;
+                        }
+                    }
+                }
+                flatten::PlacedKind::Node => nodes += 1,
             }
-            flatten::PlacedKind::Node => nodes += 1,
         }
-    }
 
-    // The pins of the caller are kept as they stand, those within
-    // the window.
-    let mut pins: Vec<Pin> = map
-        .pins
-        .iter()
-        .filter(|pin| {
-            flatten::Extent::of_corners(
-                pin.min.x.min(pin.max.x),
-                pin.min.y.min(pin.max.y),
-                pin.min.x.max(pin.max.x),
-                pin.min.y.max(pin.max.y),
-            )
-            .within(window)
-        })
-        .cloned()
-        .collect();
-    // By node name: a port and a pin of an instance of one name are
-    // two terminals.
-    let mut bound: HashSet<String> = pins.iter().map(Pin::node_name).collect();
-    let mut warnings = Vec::new();
-    let mut lost = Vec::new();
-    // The texts whose name a pin of the map already takes.
-    let given: HashSet<String> = bound.clone();
-    let mut taken = Vec::new();
-    let mut regions = HashMap::new();
-    let patch_um = map.pin_patch_um.unwrap_or(PIN_PATCH_UM);
-    for label in texts {
-        let mut metal = Vec::new();
-        for (index, shape) in shapes.iter_mut().enumerate() {
-            if shape.layer != label.layer || !contains(&shape.outline, label.at) {
+        // The pins of the caller are kept as they stand, those within
+        // the window.
+        let mut pins: Vec<Pin> = map
+            .pins
+            .iter()
+            .filter(|pin| {
+                flatten::Extent::of_corners(
+                    pin.min.x.min(pin.max.x),
+                    pin.min.y.min(pin.max.y),
+                    pin.min.x.max(pin.max.x),
+                    pin.min.y.max(pin.max.y),
+                )
+                .within(window)
+            })
+            .cloned()
+            .collect();
+        // By node name: a port and a pin of an instance of one name are
+        // two terminals.
+        let mut bound: HashSet<String> = pins.iter().map(Pin::node_name).collect();
+        let mut warnings = Vec::new();
+        let mut lost = Vec::new();
+        // The texts whose name a pin of the map already takes.
+        let given: HashSet<String> = bound.clone();
+        let mut taken = Vec::new();
+        let mut regions = HashMap::new();
+        let patch_um = map.pin_patch_um.unwrap_or(PIN_PATCH_UM);
+        for label in texts {
+            let mut metal = Vec::new();
+            for (index, shape) in shapes.iter_mut().enumerate() {
+                if shape.layer != label.layer || !contains(&shape.outline, label.at) {
+                    continue;
+                }
+                match &shape.net {
+                    Some(name) if name != &label.text => {
+                        return Err(Error::Short {
+                            place: label.place,
+                            first: name.clone(),
+                            second: label.text,
+                        });
+                    }
+                    Some(_) => {}
+                    None => shape.net = Some(label.text.clone()),
+                }
+                metal.push(index);
+            }
+            if metal.is_empty() {
+                lost.push(Warning::LabelOffMetal {
+                    text: label.text,
+                    layer: label.layer,
+                    at: label.at,
+                });
                 continue;
             }
-            match &shape.net {
-                Some(name) if name != &label.text => {
-                    return Err(Error::Short {
-                        place: label.place,
-                        first: name.clone(),
-                        second: label.text,
-                    });
-                }
-                Some(_) => {}
-                None => shape.net = Some(label.text.clone()),
+            if given.contains(&label.text) {
+                taken.push((label.place, label.text));
+            } else if bound.insert(label.text.clone()) {
+                pins.push(label.port(patch_um, self.dbu_um, &metal, &shapes, &mut regions)?);
             }
-            metal.push(index);
         }
-        if metal.is_empty() {
-            lost.push(Warning::LabelOffMetal {
-                text: label.text,
-                layer: label.layer,
-                at: label.at,
+        for ((gds_layer, gds_datatype), (polygons, texts)) in unmapped {
+            warnings.push(Warning::UnmappedLayer {
+                gds_layer,
+                gds_datatype,
+                polygons,
+                texts,
             });
-            continue;
         }
-        if given.contains(&label.text) {
-            taken.push((label.place, label.text));
-        } else if bound.insert(label.text.clone()) {
-            pins.push(label.port(patch_um, dbu_um, &metal, &shapes, &mut regions)?);
+        if nodes > 0 {
+            warnings.push(Warning::Nodes { count: nodes });
         }
+        warnings.extend(lost);
+        let layout = Layout {
+            dbu_um: self.dbu_um,
+            shapes,
+            cuts,
+            pins,
+        };
+        check_taken(&layout, stackup, taken)?;
+        Ok(Read { layout, warnings })
     }
-    for ((gds_layer, gds_datatype), (polygons, texts)) in unmapped {
-        warnings.push(Warning::UnmappedLayer {
-            gds_layer,
-            gds_datatype,
-            polygons,
-            texts,
-        });
-    }
-    if nodes > 0 {
-        warnings.push(Warning::Nodes { count: nodes });
-    }
-    warnings.extend(lost);
-    let layout = Layout {
-        dbu_um: dbu_um,
-        shapes,
-        cuts,
-        pins,
-    };
-    check_taken(&layout, stackup, taken)?;
-    Ok(Read { layout, warnings })
 }
 
 /// Checks that each text of `taken` names the net the pin of the map of

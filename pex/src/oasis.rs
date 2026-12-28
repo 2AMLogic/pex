@@ -72,10 +72,7 @@ pub const SIGNATURE: &[u8; 14] = b"%SEMI-OASIS%\r\n";
 
 /// An OASIS library: its resolution and its cells, as the stream holds them.
 #[derive(Debug)]
-pub struct Library {
-    dbu_um: f64,
-    cells: Vec<Cell>,
-}
+pub struct Library(crate::gds::Library);
 
 /// Whether the bytes open an OASIS stream.
 pub fn is_oasis(bytes: &[u8]) -> bool {
@@ -1035,20 +1032,17 @@ impl Library {
             });
         }
         parser.segment(0, 0)?;
-        Ok(Self {
-            dbu_um,
-            cells: parser.cells,
-        })
+        Ok(Self(crate::gds::Library::from_cells(dbu_um, parser.cells)))
     }
 
     /// Length of one coordinate unit, in micrometres.
     pub fn dbu_um(&self) -> f64 {
-        self.dbu_um
+        self.0.dbu_um()
     }
 
     /// The names of the cells, in the order of the stream.
     pub fn cells(&self) -> impl Iterator<Item = &str> {
-        self.cells.iter().map(|cell| cell.name.as_str())
+        self.0.cells()
     }
 
     /// Reads the cell of the map, or the top cell, into the layout
@@ -1063,6 +1057,6 @@ impl Library {
         stackup: &Stackup,
         map: &LayerMap,
     ) -> std::result::Result<Read, crate::gds::Error> {
-        crate::gds::read_cells(self.dbu_um, &self.cells, stackup, map)
+        self.0.read(stackup, map)
     }
 }

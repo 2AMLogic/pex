@@ -55,6 +55,7 @@ fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
 fn shape(layer: &str, net: Option<&str>, outline: Vec<Point>) -> Shape {
     Shape {
         layer: layer.into(),
+        floating: false,
         net: net.map(str::to_owned),
         outline,
         holes: vec![],
@@ -289,6 +290,7 @@ fn holes_of_shapes_merge_and_orientation_does_not_matter() {
     square.reverse();
     let with_hole = Shape {
         layer: "M1".into(),
+        floating: false,
         net: None,
         outline: square.clone(),
         holes: vec![rect(200, 200, 800, 800)],
@@ -1214,6 +1216,7 @@ fn the_etch_bias_is_applied_once() {
         stackup: &stack,
         dbu_um: 0.001,
         surface: SurfaceConvention::FiniteThickness,
+        floating: Default::default(),
         shapes: etched,
     };
     let reference = capacitance::mesh(
@@ -1474,4 +1477,162 @@ fn a_footprint_that_only_touches_metal_does_not_land() {
     assert_eq!(nets.nets().len(), 1);
     assert_eq!(nets.nets()[0].regions.len(), 2);
     assert_eq!(nets.nets()[0].cuts.len(), 1);
+}
+
+/// A shape marked floating, on `layer` and `outline`.
+fn floating(layer: &str, outline: Vec<Point>) -> Shape {
+    Shape {
+        floating: true,
+        ..shape(layer, None, outline)
+    }
+}
+
+#[test]
+fn floating_metal_is_marked_by_its_shapes_and_joins_the_net_it_touches() {
+    let stack = stackup(0.0);
+    let wire = shape("M1", Some("a"), rect(0, 0, 1000, 200));
+    // Three squares of fill beside the wire: three floating nets, derived
+    // their names, given none, holding no pin, and the conductors of the
+    // geometry the solve floats.
+    let fill = |x: i64| floating("M1", rect(x, 400, x + 100, 500));
+    let nets = layout(
+        vec![wire.clone(), fill(100), fill(300), fill(500)],
+        vec![],
+        vec![
+            pin("a0", "M1", 0, 0, 100, 100),
+            pin("a1", "M1", 900, 0, 1000, 100),
+        ],
+    )
+    .resolve(&stack)
+    .unwrap();
+    let names: Vec<&str> = nets.nets().iter().map(|net| net.name.as_str()).collect();
+    assert_eq!(names, ["a", "net0", "net1", "net2"]);
+    for net in nets.nets() {
+        assert_eq!(net.floating, net.name != "a", "{net:?}");
+        assert_eq!(net.given, net.name == "a", "{net:?}");
+    }
+    assert_eq!(
+        nets.floating(),
+        ["net0", "net1", "net2"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    let geometry = nets.geometry(SurfaceConvention::ThinSheet);
+    assert_eq!(geometry.floating, nets.floating());
+    assert_eq!(geometry.shapes.len(), 4);
+    assert!(geometry
+        .shapes
+        .iter()
+        .all(|shape| !shape.outline.is_empty()));
+
+    // A marked shape that touches the wire, overlaps it, or is joined to
+    // it by a cut, is part of the net: the net is named, so it floats
+    // never, and the mark is spent.
+    let (touching, overlapping) = (
+        floating("M1", rect(100, 200, 200, 300)),
+        floating("M1", rect(300, 100, 400, 250)),
+    );
+    for (marked, with) in [(touching, 1), (overlapping, 1)] {
+        let nets = layout(vec![wire.clone(), marked], vec![], vec![])
+            .resolve(&stack)
+            .unwrap();
+        assert_eq!(nets.nets().len(), with);
+        assert!(!nets.nets()[0].floating && nets.nets()[0].given);
+        assert_eq!(nets.nets()[0].regions.len(), 1);
+        assert!(nets.floating().is_empty());
+    }
+    // A marked shape that carries a net name is that net.
+    let named = Shape {
+        net: Some("f".into()),
+        ..floating("M1", rect(0, 400, 100, 500))
+    };
+    let nets = layout(vec![wire.clone(), named], vec![], vec![])
+        .resolve(&stack)
+        .unwrap();
+    assert_eq!(nets.nets().len(), 2);
+    assert!(nets.nets().iter().all(|net| net.given && !net.floating));
+    // A marked shape on M2 over the wire, joined by a cut: part of `a`.
+    let over = floating("M2", rect(200, 0, 300, 100));
+    let nets = layout(vec![wire.clone(), over], vec![cut(0, 250, 50)], vec![])
+        .resolve(&stack)
+        .unwrap();
+    assert_eq!(nets.nets().len(), 1);
+    assert_eq!(nets.nets()[0].name, "a");
+    assert_eq!(nets.nets()[0].regions.len(), 2);
+    assert!(!nets.nets()[0].floating);
+    // A group of marked shapes with one unmarked among them is a net,
+    // derived its name: the mark does not carry over to it.
+    let unmarked = shape("M1", None, rect(700, 400, 800, 500));
+    let nets = layout(
+        vec![
+            wire.clone(),
+            floating("M1", rect(500, 400, 600, 500)),
+            floating("M1", rect(600, 400, 700, 500)),
+            unmarked,
+        ],
+        vec![],
+        vec![],
+    )
+    .resolve(&stack)
+    .unwrap();
+    assert_eq!(nets.nets().len(), 2);
+    assert_eq!(nets.nets()[1].name, "net0");
+    assert!(!nets.nets()[1].floating && !nets.nets()[1].given);
+    assert!(nets.floating().is_empty());
+    // A pin on floating metal is refused by name: no node names the metal.
+    let error = layout(
+        vec![wire.clone(), fill(100)],
+        vec![],
+        vec![
+            pin("a0", "M1", 0, 0, 100, 100),
+            instance_pin("U1:z", &["U1"], 100, 400, 200, 500),
+        ],
+    )
+    .resolve(&stack)
+    .unwrap_err();
+    assert_eq!(error, Error::PinOnFloating { pin: 1 });
+    assert_eq!(
+        error.to_string(),
+        "pin 1 lies on floating metal, which no net holds and no node names: unmark the metal \
+         or move the pin"
+    );
+    // A name reserved before the derived ones: `net0` given to the wire
+    // leaves the fill `net1` upwards.
+    let wire = shape("M1", Some("net0"), rect(0, 0, 1000, 200));
+    let nets = layout(vec![wire, fill(100)], vec![], vec![])
+        .resolve(&stack)
+        .unwrap();
+    assert_eq!(
+        nets.nets()
+            .iter()
+            .map(|net| net.name.as_str())
+            .collect::<Vec<_>>(),
+        ["net0", "net1"]
+    );
+    assert!(nets.nets()[1].floating);
+}
+
+#[test]
+fn the_json_form_marks_a_shape_floating() {
+    let layout = Layout::from_json(
+        r#"{ "dbu_um": 0.001, "shapes": [
+              { "layer": "M1", "outline": [[0, 0], [10, 0], [10, 2], [0, 2]] },
+              { "layer": "M1", "floating": true, "outline": [[0, 4], [1, 4], [1, 5], [0, 5]] },
+              { "layer": "M1", "floating": false, "outline": [[0, 6], [1, 6], [1, 7], [0, 7]] }
+            ] }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        layout
+            .shapes
+            .iter()
+            .map(|shape| shape.floating)
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    assert!(Layout::from_json(
+        r#"{ "dbu_um": 0.001, "shapes": [ { "layer": "M1", "floating": "yes", "outline": [[0, 0], [10, 0], [10, 2], [0, 2]] } ] }"#
+    )
+    .is_err());
 }

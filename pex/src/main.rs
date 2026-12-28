@@ -11,7 +11,7 @@
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
 //!     [--max-cell <units>] [--threshold <s>]
-//!     [--windowed [--halo <um>] [--section <um>]]
+//!     [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
 //!     [--design <name>] [--subckt <name>]
 //! ```
 //!
@@ -47,6 +47,13 @@
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
+//!
+//! A shape marked floating in the layout, or drawn on a pair the layer
+//! map names a fill layer of a stream, is dummy metal: it carries no net
+//! charge in the capacitance solve, has no node in any file, and the JSON
+//! summary counts it under `floating`. With `--float-unnamed` every
+//! conductor that no net names and no pin bounds floats as well. Without
+//! either, such metal is held at zero volts, as it always was.
 //!
 //! Every file is written once the extraction is over, through a staging
 //! file beside it, so a layout that fails, on a window above the dense
@@ -88,7 +95,7 @@ USAGE:
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
         [--max-cell <units>] [--threshold <s>]
-        [--windowed [--halo <um>] [--section <um>]]
+        [--windowed [--halo <um>] [--section <um>]] [--float-unnamed]
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
@@ -117,6 +124,8 @@ OPTIONS:
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
     --section <um>         Side of the tiles that divide a net into sections (default 10;
                            inf leaves each net whole)
+    --float-unnamed        Let every conductor that no net names and no pin bounds float in the
+                           capacitance solve, as marked fill does; held at zero volts without it
     --design <name>        The design name of the SPEF file (default top)
     --subckt <name>        The subcircuit name (default extracted_rc)
     -h, --help             Print this help
@@ -167,6 +176,7 @@ struct Args {
     windowed: bool,
     halo: Option<f64>,
     section: Option<f64>,
+    float_unnamed: bool,
 }
 
 /// The command line read one option at a time: `next` is the value of
@@ -252,6 +262,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             "--windowed" => parsed.windowed = true,
             "--halo" => parsed.halo = Some(reader.number(&flag)?),
             "--section" => parsed.section = Some(reader.number(&flag)?),
+            "--float-unnamed" => parsed.float_unnamed = true,
             _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
         }
     }
@@ -539,6 +550,7 @@ fn options(args: &Args) -> Options {
     if let Some(section_um) = args.section {
         options.windows.section_um = section_um;
     }
+    options.float_unnamed = args.float_unnamed;
     options
 }
 
@@ -595,6 +607,21 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     }
     for warning in &extraction.summary.warnings {
         eprintln!("pex: warning: {}: {warning}", warning.code);
+    }
+    let floating = &extraction.summary.floating;
+    if !floating.cut.is_empty() {
+        eprintln!(
+            "pex: warning: floating_cut: {} floating conductor{} a window held only in part, \
+             eliminated through the panels inside it: {}; widen the halo to take them whole",
+            floating.cut.len(),
+            if floating.cut.len() == 1 { "" } else { "s" },
+            floating
+                .cut
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     let mut files = Vec::new();
