@@ -2141,6 +2141,9 @@ fn opensta_annotates_every_net_of_the_spef_file() {
     };
     let extracted = model();
     let spef = extracted.spef().unwrap();
+    // CI PROBE, to be dropped before review: one capacitance of the file
+    // is damaged, and the opensta job must fail on it.
+    let spef = spef.replacen("1 out:1 0.0993", "1 out:1 9.0993", 1);
     let output = openroad_output(
         &[
             ("tech.lef", LEF),
