@@ -11,24 +11,52 @@
 //! first and returns, printing that it is skipped, when the program is
 //! not installed: the reader check is reproduced where `openroad` is on
 //! `PATH`, and elsewhere the committed capture of a run stands in for
-//! it.
+//! it. Where it is required, as in CI, which installs the pinned build
+//! of the committed captures, `PEX_REQUIRE_OPENROAD` turns that skip
+//! into a failure that names the variable: a skipped test prints `ok`
+//! as a test that ran does.
+//!
+//! A run that exits non-zero is refused by [`openroad_output`]: with
+//! `-exit`, the program exits with 1 on every error of the script, a
+//! command it does not know, a file it cannot read or a line of the SPEF
+//! file it cannot parse. A warning does not stop it, as for a net of the
+//! file the design does not have, nor does a report of nothing: both are
+//! left to the caller's check of the report, which refuses a warning, an
+//! error, a net not reported and another capacitance.
 
 use std::fs;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The version `openroad -version` prints, or `None` when the program is
-/// not on `PATH`.
+/// not on `PATH`. When it is not found and `PEX_REQUIRE_OPENROAD` is
+/// set, panics with a message that names the variable; when it exits
+/// non-zero, panics with what it wrote.
 pub fn openroad_version() -> Option<String> {
-    match Command::new("openroad")
+    let output = match Command::new("openroad")
         .arg("-version")
         .stdin(Stdio::null())
         .output()
     {
-        Ok(output) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("PEX_REQUIRE_OPENROAD").is_none(),
+                "openroad is not on PATH and PEX_REQUIRE_OPENROAD is set: install openroad, or \
+                 unset the variable to skip the OpenSTA checks"
+            );
+            return None;
+        }
         Err(error) => panic!("cannot start openroad: {error}"),
-    }
+    };
+    assert!(
+        output.status.success(),
+        "openroad -version exited with {}:\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Runs the Tcl script `script` by `openroad -no_splash -exit` in a
@@ -36,7 +64,8 @@ pub fn openroad_version() -> Option<String> {
 /// afterwards, and returns what the program wrote to its standard output
 /// and then to its standard error. The script names the files as given:
 /// the output then holds no path, so that it can be compared with a
-/// committed capture.
+/// committed capture. Panics with what the program wrote when it exited
+/// non-zero.
 pub fn openroad_output(files: &[(&str, &str)], script: &str) -> String {
     static RUN: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -59,6 +88,11 @@ pub fn openroad_output(files: &[(&str, &str)], script: &str) -> String {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        output.status.success(),
+        "openroad exited with {}:\n{text}",
+        output.status
+    );
     text
 }
 
@@ -164,4 +198,105 @@ pub fn liberty() -> String {
     }
     text.push_str(LIBERTY_END);
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// The mark of the run of the test binary that each test of this
+    /// module starts, where the function under test is called alone under
+    /// the environment the parent chose: `PATH` and the variables are
+    /// process-wide, so they are set in a child.
+    const CHILD: &str = "PEX_OPENROAD_HARNESS_CHILD";
+
+    /// Runs the test of this module named `test` in a child whose `PATH`
+    /// is `dir`, marked by `CHILD` with `test`, with `PEX_REQUIRE_OPENROAD`
+    /// set when `required` is set, and returns whether the child passed
+    /// with what it wrote.
+    fn run_child(test: &str, dir: &Path, required: bool) -> (bool, String) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &format!("openroad::tests::{test}")])
+            .env("PATH", dir)
+            .env(CHILD, test)
+            .env_remove("PEX_REQUIRE_OPENROAD");
+        if required {
+            command.env("PEX_REQUIRE_OPENROAD", "1");
+        }
+        let output = command.output().unwrap();
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+
+    #[test]
+    fn a_missing_openroad_fails_only_when_it_is_required() {
+        if std::env::var_os(CHILD).is_some() {
+            openroad_version();
+            return;
+        }
+        // An empty directory, the whole of the `PATH` of each run started
+        // below.
+        let empty = std::env::temp_dir().join(format!("pex-no-openroad-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let test = "a_missing_openroad_fails_only_when_it_is_required";
+        let skipped = run_child(test, &empty, false);
+        let refused = run_child(test, &empty, true);
+        fs::remove_dir_all(&empty).unwrap();
+        assert!(skipped.0 && skipped.1.contains("1 passed"), "{}", skipped.1);
+        assert!(
+            !refused.0 && refused.1.contains("1 failed"),
+            "{}",
+            refused.1
+        );
+        assert!(refused.1.contains("PEX_REQUIRE_OPENROAD"), "{}", refused.1);
+    }
+
+    /// A directory holding an `openroad` that writes `output` and exits
+    /// with `status`: the whole of the `PATH` of the run started below.
+    #[cfg(unix)]
+    fn broken_openroad(output: &str, status: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pex-broken-openroad-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("openroad");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho '{output}' >&2\nexit {status}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_exits_non_zero_is_refused() {
+        if std::env::var_os(CHILD).is_some() {
+            openroad_output(&[], "report_net in");
+            return;
+        }
+        let dir = broken_openroad("[ERROR STA-0001] a broken run", 1);
+        let test = "a_run_that_exits_non_zero_is_refused";
+        let refused = run_child(test, &dir, false);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !refused.0 && refused.1.contains("1 failed"),
+            "{}",
+            refused.1
+        );
+        assert!(
+            refused.1.contains("openroad exited with")
+                && refused.1.contains("[ERROR STA-0001] a broken run"),
+            "{}",
+            refused.1
+        );
+    }
 }

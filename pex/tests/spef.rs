@@ -19,8 +19,14 @@
 //! of the round trip does not suit it.
 //! The capture of the run at the committed version is
 //! `fixtures/opensta-spef.txt`: it is checked everywhere, and where the
-//! program is present the live run is checked against it and against the
-//! network. The design has no capacitance between two nodes of one net:
+//! program is present the live run is checked against the network and,
+//! when the program is of the committed version, byte for byte against
+//! the capture. With `--nocapture`, the test prints the version, whether
+//! that comparison ran, and each net's wire capacitance beside the total
+//! of its block. The test skips where `openroad` is not on `PATH`, unless
+//! `PEX_REQUIRE_OPENROAD` is set, as in CI, which installs the pinned
+//! build of the committed version.
+//! The design has no capacitance between two nodes of one net:
 //! the reference reader counts such a capacitance at both of its ends,
 //! where the total of the block counts it once.
 //!
@@ -1439,7 +1445,8 @@ fn the_first_fault_in_the_documented_order_is_named() {
 
 /// Checks the output of an OpenSTA run: no warning or error, a version on
 /// the first line, and the wire capacitance of every net within `1e-6`
-/// relative of the total of its block.
+/// relative of the total of its block. Prints each net's wire capacitance
+/// beside that total.
 fn check_capture(capture: &str, network: &Network, design: &Design) {
     let mut lines = capture.lines();
     let version = lines.next().expect("a version on the first line");
@@ -1476,6 +1483,10 @@ fn check_capture(capture: &str, network: &Network, design: &Design) {
                 )
             });
         let actual: f64 = wire.parse().unwrap();
+        eprintln!(
+            "net {}: wire capacitance {actual} fF, the total of its block {expected} fF",
+            description.name
+        );
         assert!(
             (actual - expected).abs() <= 1e-6 * expected,
             "net {net}: OpenSTA reads {actual} for {expected}"
@@ -1487,6 +1498,29 @@ fn check_capture(capture: &str, network: &Network, design: &Design) {
 fn the_committed_opensta_capture_is_clean() {
     let (network, design) = sta();
     check_capture(include_str!("fixtures/opensta-spef.txt"), &network, &design);
+}
+
+/// A run that exits with zero is refused by the check of its report when
+/// it reported nothing, reported a net under another name, warned, or
+/// read another capacitance: the committed capture damaged in each way.
+#[test]
+fn a_capture_without_a_report_a_warning_or_another_capacitance_is_refused() {
+    let (network, design) = sta();
+    let committed = include_str!("fixtures/opensta-spef.txt");
+    let version = committed.lines().next().unwrap();
+    let damaged = [
+        format!("{version}\n"),
+        committed.replace("Net n2\n", "Net nX\n"),
+        format!("{committed}[WARNING SPEF-0001] a damaged file\n"),
+        committed.replace("Wire capacitance: 4.734568", "Wire capacitance: 4.834568"),
+    ];
+    for capture in &damaged {
+        assert!(
+            std::panic::catch_unwind(|| check_capture(capture, &network, &design)).is_err(),
+            "{capture}"
+        );
+    }
+    check_capture(committed, &network, &design);
 }
 
 #[test]
@@ -1515,6 +1549,7 @@ fn opensta_reads_the_file_without_a_warning() {
     let committed = include_str!("fixtures/opensta-spef.txt");
     let committed_version = committed.lines().next().unwrap();
     if version == committed_version {
+        eprintln!("openroad {version} is the committed version: the live capture is compared with the committed one byte for byte");
         assert_eq!(capture, committed);
     } else {
         eprintln!("openroad {version} is not the committed {committed_version}: the live capture is not compared");
