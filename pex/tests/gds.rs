@@ -1201,11 +1201,10 @@ fn a_text_over_fill_names_it_and_it_floats_no_more() {
     assert!(!nets.nets()[1].given);
     let extraction = extract(&read.layout, &stackup, &options());
     assert_eq!(extraction.summary.floating.conductors, 1);
-    assert_eq!(extraction.summary.net_count, 0);
-    assert!(matches!(
-        extraction.summary.warnings.as_slice(),
-        [pex::pipeline::Warning::TooFewPins { net, .. }] if net == "A"
-    ));
+    // The named net has one pin, so it is extracted.
+    assert_eq!(extraction.summary.net_count, 1);
+    assert_eq!(extraction.summary.nets[0].name, "A");
+    assert!(extraction.summary.warnings.is_empty());
 }
 
 #[test]

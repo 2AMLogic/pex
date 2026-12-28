@@ -18,7 +18,7 @@
 //! held at zero volts, as [`rc`](crate::rc) says, unless it is
 //! [floating metal](#floating-metal), which the solve eliminates.
 //!
-//! Each net with two pins or more has its sheets from [`Nets::conductors`],
+//! Each net with a pin has its sheets from [`Nets::conductors`],
 //! etched, and its cuts, and [`resistance::extract_multilayer_mesh`] keeps
 //! the mesh of each; the sheets and the charges are joined into one
 //! network, whose unknowns are named `<net>:<layer>:<k>` and whose kept
@@ -30,16 +30,27 @@
 //! pins as its ports. Each file is written by its writer and refuses what
 //! the writer refuses.
 //!
-//! # Nets with fewer than two pins
+//! # Nets with one pin or none
 //!
-//! Resistance extraction needs two terminals, so a net with no pin or one
-//! has no network: it is left out of every file and named in a
-//! [`Summary::warnings`] entry instead. Its metal stays in the capacitance
-//! solve, where it is held at zero volts, so its capacitance is counted as
-//! its neighbours' capacitance to ground and its own pin has none: a net
-//! that matters is to have its pins. The pins of a layout are unique, so
-//! the nets in the files, the nets in the warnings and the floating
-//! conductors are the nets of the layout without rest.
+//! A net with one pin, a gate, a stub or a port seen from one side, is
+//! extracted as any other: a distributed network from its one pin, the
+//! mesh of its sheets with every cell a node, the pin kept and each cell's
+//! capacitance at that cell. No current flows between pins, so no terminal
+//! matrix is solved, its [`NetSummary::resistance_ohm`] is empty and the
+//! resistances are in the SPEF and SPICE files alone; a reduction treats
+//! its nodes as those of any net. Its coupling to another extracted net is
+//! in the blocks of both, and no longer in that net's capacitance to ground.
+//! As a net with more pins, it is to be joined: shapes of one name that no
+//! cut or overlap connects are an [`Error::Resistance`], and the join
+//! refuses a negative share at one of its nodes as at any other.
+//!
+//! A net with no pin has no node to hang a network from: it is left out of
+//! every file and named in a [`Summary::warnings`] entry instead. Its metal
+//! stays in the capacitance solve, where it is held at zero volts, so its
+//! capacitance is counted as its neighbours' capacitance to ground. The
+//! pins of a layout are unique, so the nets in the files, the nets in the
+//! warnings and the floating conductors are the nets of the layout without
+//! rest.
 //!
 //! # Floating metal
 //!
@@ -390,7 +401,7 @@ pub enum Dielectric {
 /// the SPEF writer takes, and the summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
-    /// The network of every net with two pins or more, reduced.
+    /// The network of every net with a pin, reduced.
     pub network: Network,
     /// The design the SPEF file names: its nets, their nodes and pins.
     pub design: spef::Design,
@@ -466,7 +477,7 @@ pub struct Summary {
     pub panels: usize,
     /// Which capacitance solve ran, and what the windowed one reports.
     pub solve: Solve,
-    /// The nets in the files: those with two pins or more.
+    /// The nets in the files: those with a pin.
     pub net_count: usize,
     /// The pins of those nets, the ports of the SPICE subcircuit.
     pub port_count: usize,
@@ -670,7 +681,7 @@ pub struct NetSummary {
     pub coupling_capacitance_f: BTreeMap<String, f64>,
     /// The resistance in ohms between each pair of the net's pins, the
     /// others floating: the resistance extraction's own, which the
-    /// reduction keeps at direct current.
+    /// reduction keeps at direct current. Empty for a net with one pin.
     pub resistance_ohm: Vec<Resistance>,
 }
 
@@ -689,11 +700,11 @@ pub struct Resistance {
 /// a layer of the stackup that a temperature leaves as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warning {
-    /// The net has no pin or one, so no network.
+    /// The net has no pin, so no network.
     TooFewPins {
         /// The name of the net.
         net: String,
-        /// How many pins the net has.
+        /// How many pins the net has: zero in a warning of [`extract`].
         pins: usize,
     },
     /// A temperature was asked for and the conductor or via layer carries
@@ -721,7 +732,7 @@ impl Warning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// The net has no pin or one, so no network.
+    /// The net has no pin, so no network.
     TooFewPins,
     /// A temperature was asked for and the layer carries no temperature
     /// coefficient, so its resistance is as written.
@@ -1022,7 +1033,7 @@ fn partition(nets: &Nets<'_>, float_unnamed: bool) -> (Vec<usize>, Vec<Warning>)
             continue;
         }
         let pins = net.pins().count();
-        if pins < 2 {
+        if pins == 0 {
             warnings.push(Warning::TooFewPins {
                 net: net.name.clone(),
                 pins,
