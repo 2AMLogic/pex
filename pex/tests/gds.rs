@@ -3156,6 +3156,41 @@ fn a_short_flush_leg_does_not_add_metal_beyond_its_end() {
 }
 
 #[test]
+fn labels_at_a_round_end_follow_its_grid_polygon() {
+    use gds::*;
+    // Both texts lie inside the radius-20 semicircle about (60, 80).
+    // At x = 54 the rounded chord from (49, 98) to (66, 101) passes
+    // between y = 98 and y = 99.
+    let stream = one(&[
+        path(68, Some(1), Some(40), None, &[(0, 0), (60, 80)]),
+        text(68, 5, "A", (54, 98)),
+        text(68, 5, "B", (54, 99)),
+    ]);
+    let stackup = stackup();
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &labels_only())
+        .unwrap();
+    assert_eq!(
+        read.warnings,
+        [Warning::LabelOffMetal {
+            text: "B".to_owned(),
+            layer: "M1".to_owned(),
+            at: Point::new(54, 99),
+        }]
+    );
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(
+        nets.net("A")
+            .unwrap()
+            .pins()
+            .map(|pin| pin.node_name())
+            .collect::<Vec<_>>(),
+        ["A"]
+    );
+}
+
+#[test]
 fn a_text_at_an_edge_places_its_port_on_the_metal_it_names() {
     use gds::*;
     let stream = one(&[

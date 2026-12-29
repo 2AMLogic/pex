@@ -383,6 +383,41 @@ fn a_45_degree_path_crosses_manhattan_pads_on_the_grid() {
 }
 
 #[test]
+fn a_narrow_bend_connects_to_a_pad_on_the_outgoing_leg() {
+    let bend = Path {
+        width: 8,
+        ..path(0, &[(0, 0), (100, 0), (101, 100)])
+    };
+    let pad = [(97, 9), (98, 9), (98, 11), (97, 11)];
+    let gds = gds_library(&[("TOP", vec![gds_path(&bend), gds_boundary(&pad)])]);
+    let mut records = oasis_path(&bend);
+    records.extend([20, 0x7b, 68, 20, 1, 2]); // M1 rectangle of width 1 and height 2.
+    records.extend(sint(97));
+    records.extend(sint(9));
+
+    let stackup = stackup();
+    let map = LayerMap::default();
+    let from_gds = read_gds(&gds, &map).unwrap();
+    let from_oasis = oasis::Library::from_bytes(&oasis_stream(&records))
+        .unwrap()
+        .read(&stackup, &map)
+        .unwrap()
+        .layout;
+    for layout in [from_gds, from_oasis] {
+        let nets = layout.resolve(&stackup).unwrap();
+        assert_eq!(nets.nets().len(), 1);
+        // The outgoing rails meet the horizontal rails at their rounded mitres.
+        assert_eq!(
+            outlines(&layout),
+            [
+                vec![(0, -4), (104, -4), (105, 100), (97, 100), (96, 4), (0, 4)],
+                pad.to_vec()
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_turn_beyond_120_degrees_is_bevelled() {
     assert_eq!(
         stroked(&path(0, &[(0, 0), (1000, 0), (0, 600)])),
@@ -422,6 +457,19 @@ fn a_near_straight_joint_takes_one_vertex_at_the_offset() {
             (200_000, -99),
             (200_000, 101),
             (100_000, 100),
+            (0, 100),
+        ]
+    );
+    // A one-unit change in the rounded normal would put the intersection
+    // of the rails 501 units behind the joint on one side.
+    assert_eq!(
+        stroked(&path(0, &[(0, 0), (100_000, 500), (200_000, 1001)])),
+        [
+            (0, -100),
+            (100_001, 400),
+            (200_001, 901),
+            (199_999, 1101),
+            (99_999, 600),
             (0, 100),
         ]
     );

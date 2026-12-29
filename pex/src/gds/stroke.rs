@@ -12,10 +12,10 @@
 //! The offset of a segment of direction `d` is the normal of length half
 //! the width, each component rounded to the nearest database unit, and
 //! an end extension is the vector of its length along `d`, rounded the
-//! same way. Both are exact for an axis-aligned segment. Both edges of a
-//! segment between two joints are integer translates of it, so they
-//! keep its slope exactly. A rounded component is never halfway between
-//! two units.
+//! same way. Both are exact for an axis-aligned segment. A rounded
+//! component is never halfway between two units. Axis-aligned and 45
+//! degree rails keep their slopes through joints. At other slopes,
+//! rounding the joints independently can change the slope of a rail.
 //!
 //! # Joints
 //!
@@ -26,15 +26,19 @@
 //! when neither segment is one; two 45 degree or axis-aligned edges of
 //! one path always cross on the grid. A turn of more than 120 degrees,
 //! where the mitre would reach beyond twice the half width, is bevelled
-//! on its outer side. A turn so slight that half the width times the
-//! sine of its angle is at most 4 database units takes one vertex at the
-//! offset, since the crossing of two nearly parallel rounded lines can
-//! lie far from the joint.
+//! on its outer side. Nearly parallel rounded lines can cross far from
+//! the joint. For a forward turn with tangent at most 1/16 in magnitude
+//! (about 3.6 degrees), use the offset at the vertex if half the width
+//! times that tangent is at most 4 database units. An axis-aligned or
+//! 45 degree rail supplies the offset if present, otherwise take the
+//! rounded mean of the two offsets.
 //!
 //! # Ends
 //!
-//! A round end (PATHTYPE 1) is the half of the octagon circumscribed
-//! about the circle of the half width: it holds the whole round end.
+//! A round end (PATHTYPE 1) approximates a semicircle with half of a
+//! regular circumscribed octagon. Its chamfer length and projected
+//! offsets are rounded to the grid. A chord can therefore cut inside
+//! the semicircle. Label containment uses the resulting polygon.
 
 use super::flatten::{place_of, placed_point, Placement, Where};
 use super::Error;
@@ -133,10 +137,11 @@ fn gcd(a: i128, b: i128) -> i128 {
 /// `m` and `n` from their common vertex, meet, relative to that vertex.
 /// `None` when that is farther than any database point.
 fn mitre(a: Vector, m: Vector, b: Vector, n: Vector, half: i128) -> Option<Vector> {
-    let turn = cross(a, b);
-    let slight = square(half.unsigned_abs() * turn.unsigned_abs())
-        <= wide(16 * dot(a, a).unsigned_abs(), dot(b, b).unsigned_abs());
-    if dot(a, b) > 0 && slight && !(octilinear(a) && octilinear(b)) {
+    let turn = cross(a, b).abs();
+    let forward = dot(a, b);
+    // |tan(angle)| = |cross| / dot on a forward turn. Limit both the
+    // angle and its effect across the half width, even on narrow paths.
+    if 16 * turn <= forward && half * turn <= 4 * forward {
         return Some(if octilinear(a) {
             m
         } else if octilinear(b) {

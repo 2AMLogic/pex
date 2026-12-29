@@ -61,10 +61,9 @@
 //! the placements along the tree compose into one, in integer
 //! arithmetic. A magnification other than one, an angle that is not a
 //! multiple of 90 degrees, and an absolute magnification or angle are
-//! refused where they are drawn: the outline would leave the database
-//! grid, and nothing is snapped (the offsets of an oblique `PATH` are the
-//! one exception, below). A coordinate beyond the limit of the
-//! engines is refused as well.
+//! refused where they are drawn, so placed vertices stay on the database
+//! grid. Rounding applies when constructing a `PATH` outline as described
+//! below. A coordinate beyond the limit of the engines is refused as well.
 //!
 //! With a window, in micrometres rounded to the database unit, a cell
 //! whose extent misses it is not entered, an element is kept whole when
@@ -75,17 +74,19 @@
 //! A `PATH` becomes one outline from its offset edges, joints and end
 //! extensions, for centrelines of any slope. Its width must be even in
 //! database units. A turn of more than 120 degrees is bevelled, a
-//! sharper mitre being longer than twice the half width, and a round end
-//! (`PATHTYPE` 1) is read as half of the octagon circumscribed about it.
-//! The offsets of an oblique segment are not database points in general:
-//! each is rounded to the nearest one, the one exception to the rule
-//! that nothing is snapped, and both edges of a segment between two
-//! joints keep its slope, 45 degrees exactly. A path that doubles back,
-//! one with an oblique segment and a segment too short for its joints,
-//! and one whose outline, once the vertices that bound no area are
-//! dropped, is no simple ring, are refused. An oblique outline is
-//! subject to the rules of the model: it merges where its edges cross
-//! other shapes on the grid, and takes no etch bias. A `BOX` is a closed walk around the
+//! sharper mitre being longer than twice the half width. A round end
+//! (`PATHTYPE` 1) approximates a semicircle with half an octagon. Grid
+//! rounding can move a chord inside the semicircle. A label over only
+//! that excluded area gives [`Warning::LabelOffMetal`]. Oblique offsets
+//! are rounded per component to the nearest database unit. Axis-aligned
+//! and 45 degree edges keep their slopes through joints. At other slopes,
+//! rounding each joint can change the direction of an edge.
+//!
+//! The reader rejects a path that doubles back. If a path has an oblique
+//! segment, every leg must be long enough for its joints. After dropping
+//! vertices that bound no area, the outline must form a simple ring.
+//! An oblique outline merges where its edges cross other shapes on the
+//! grid and takes no etch bias. A `BOX` is a closed walk around the
 //! four corners of a rectangle. A `BOUNDARY` is read without its
 //! closing point and without a vertex repeated next to itself, and is
 //! to be a simple ring.
