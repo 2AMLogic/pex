@@ -50,6 +50,16 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
+`--refine <n>` also extracts at `n` finer meshes, each with every cell cut in
+two along each axis, and writes to the `--json` summary how much every net's
+capacitances and resistances changed between the two finest.
+`--refine-target <fraction>` refines until the largest change is within the
+fraction, or writes nothing and fails before a mesh above `--max-panels`
+(32768) is solved. The files are those of the finest mesh. A change is not a
+bound on the error: on the parallel-plate benchmark the capacitance changes by
+up to twenty times less than it is off. The rules and the measured table are in
+[`pex::pipeline`](pex/src/pipeline.rs) under *Refinement*.
+
 `--corners <file> --corner <name>` extracts at a process corner: see
 [Process corners](#process-corners). `pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
 the JSON layout format. [`pex::oasis`](pex/src/oasis.rs) recognizes an OASIS
@@ -117,7 +127,7 @@ grow with the depth to the substrate's ground, and over a substrate with none
 no short halo is accurate. A coupling the halo drops has no branch, so it is
 also not checked for a negative one.
 
-The pipeline solves capacitance in one dense solve up to 8192 panels.
+The pipeline solves electrostatic capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
 run the windowed solver below the limit too. The JSON summary records

@@ -681,12 +681,17 @@ fn the_command_extracts_a_narrowband_network_from_either_stack_form() {
     for (arguments, part) in [
         ("--frequency -1", "finite and not negative"),
         ("--frequency nan", "finite and not negative"),
+        (
+            "--frequency 1e10 --windowed --refine 1 --json bad.json",
+            "mesh refinement does not measure substrate conductances",
+        ),
     ] {
         let (ok, stderr) = pex(&format!(
             "--stackup native.toml {arguments} --spice bad.spice"
         ));
         assert!(!ok && stderr.contains(part), "{arguments}: {stderr}");
         assert!(!dir.join("bad.spice").exists());
+        assert!(!dir.join("bad.json").exists());
     }
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -324,9 +324,11 @@
 //! [`extract_windowed_multilayer_admittance`], files the two parts of each
 //! complex charge as two sets of shares, and scales the capacitances to the
 //! windowed `C_eff` and the conductances to the windowed `G` by (3). With an
-//! infinite halo it is the dense narrowband network within 1e-9 of its
-//! largest conductance and capacitance (`cargo test --test
-//! windowed_narrowband`). A negative branch is refused as in the dense join.
+//! infinite halo, `cargo test --test windowed_narrowband` compares each
+//! branch with the dense network to within 1e-9 of the largest substrate
+//! conductance diagonal for substrate branches, the largest capacitance
+//! for capacitors and the link's own conductance for metal links.
+//! A negative branch is refused as in the dense join.
 //!
 //! # Errors
 //!

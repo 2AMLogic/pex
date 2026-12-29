@@ -17,7 +17,11 @@ pub(super) struct Interval {
 }
 
 /// Every input coordinate is a base grid line, even when it lies outside metal.
-fn grid_axes(conductor: &Conductor, mesh: &MeshControl) -> Result<[Vec<Interval>; 2], Error> {
+fn grid_axes(
+    conductor: &Conductor,
+    mesh: &MeshControl,
+    split: usize,
+) -> Result<[Vec<Interval>; 2], Error> {
     let mut xs = std::collections::BTreeSet::new();
     let mut ys = std::collections::BTreeSet::new();
     for p in &conductor.outline {
@@ -68,6 +72,10 @@ fn grid_axes(conductor: &Conductor, mesh: &MeshControl) -> Result<[Vec<Interval>
         for j in base_intervals(&ys, region.min.y, region.max.y) {
             div_y[j] = div_y[j].max(divisions(ys[j + 1] - ys[j], region.max_cell));
         }
+    }
+    // A finer mesh of the same control: every interval in `split` as many.
+    for div in div_x.iter_mut().chain(&mut div_y) {
+        *div = div.saturating_mul(split).min(MAX_CELLS);
     }
     let cells = div_x
         .iter()
@@ -1043,10 +1051,11 @@ pub(super) fn build_mesh(
     conductor: &Conductor,
     boundaries: &[Segment],
     control: &MeshControl,
+    split: usize,
     landings: &mut [Landing],
 ) -> Result<Mesh, Error> {
     OVERFLOWED.with(|flag| flag.set(false));
-    let [xs, ys] = grid_axes(conductor, control)?;
+    let [xs, ys] = grid_axes(conductor, control, split)?;
     let edges = edge_ports(conductor, boundaries)?;
     // A slab contains no input vertex. From bottom to top, alternate
     // crossings enter and leave metal, independent of winding and holes.
