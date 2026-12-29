@@ -16,8 +16,8 @@ pub(super) fn route(reader: &mut Reader, net: &Net, special: bool) -> Result<(),
         let mut current: String = segment.layer.clone();
         let mut layer = current.as_str();
         let mut previous: Option<&RoutePoint> = None;
-        // The direction of the stroke before, in the run since the last via.
-        let mut incoming: Option<(i64, i64)> = None;
+        // The straight arm before, in the run since the last via.
+        let mut incoming: Option<Arm> = None;
         for point in &segment.points {
             let (x, y) = point.location;
             let at = Place::Wire {
@@ -43,7 +43,9 @@ pub(super) fn route(reader: &mut Reader, net: &Net, special: bool) -> Result<(),
             for via in &point.vias {
                 current = vias::place(reader, &net.name, via, point.location, layer)?;
                 layer = current.as_str();
-                incoming = None;
+                if let Some(arm) = incoming.take() {
+                    arm.check()?;
+                }
             }
             for patch in &point.patches {
                 let [dx1, dy1, dx2, dy2] = *patch;
@@ -66,8 +68,38 @@ pub(super) fn route(reader: &mut Reader, net: &Net, special: bool) -> Result<(),
             }
             previous = Some(point);
         }
+        if let Some(arm) = incoming {
+            arm.check()?;
+        }
     }
     Ok(())
+}
+
+/// A straight run of strokes, as far as the joins at its ends need it.
+struct Arm {
+    /// The direction of its last stroke.
+    direction: (i64, i64),
+    /// Its length from point to point.
+    length: i128,
+    /// Half the width of its wire.
+    half: i64,
+    /// The first bend at an end of it that a square fills.
+    bend: Option<Place>,
+}
+
+impl Arm {
+    /// The square at a bend lies within the metal of the two arms only
+    /// when each is at least half the width long: a shorter arm would
+    /// leave the square reaching past its far end.
+    fn check(self) -> Result<(), Error> {
+        match self.bend {
+            Some(at) if self.length < i128::from(self.half) => Err(Error::Unsupported {
+                what: "a bend of a special wire with an arm shorter than half its width",
+                at,
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The width of the wire in database units, even and positive, and the
@@ -150,8 +182,8 @@ fn rule_layer<'a>(
 
 /// The metal of the wire from `from` to `to`, of width `width`, on
 /// `layer`: its body, a square at a bend of a special wire, or a square
-/// for a wire of one point. `incoming` is the direction of the stroke
-/// before on the run, which the stroke replaces.
+/// for a wire of one point. `incoming` is the straight arm before on the
+/// run, which the stroke extends or replaces.
 #[allow(clippy::too_many_arguments)]
 fn stroke(
     reader: &mut Reader,
@@ -162,7 +194,7 @@ fn stroke(
     extension: Option<i64>,
     special: bool,
     layer: &str,
-    incoming: &mut Option<(i64, i64)>,
+    incoming: &mut Option<Arm>,
 ) -> Result<(), Error> {
     let (x0, y0) = from.location;
     let (x1, y1) = to.location;
@@ -215,16 +247,40 @@ fn stroke(
     // before: a square fills a bend, and a stroke that doubles back is
     // capped.
     let mut before = before;
-    if special && from.extension.is_none() {
-        if let Some(last) = *incoming {
-            if (last.0 == 0) != (dx == 0) {
-                reader.rect(layer, net, square, &at)?;
-            } else if last.0.signum() != dx.signum() || last.1.signum() != dy.signum() {
+    let mut arm = Arm {
+        direction: (dx, dy),
+        length: i128::from(dx).abs() + i128::from(dy).abs(),
+        half,
+        bend: None,
+    };
+    if let Some(mut last) = incoming.take() {
+        let joins = special && from.extension.is_none();
+        let turns = (last.direction.0 == 0) != (dx == 0);
+        let onward = !turns
+            && last.direction.0.signum() == dx.signum()
+            && last.direction.1.signum() == dy.signum();
+        if onward {
+            arm.length += last.length;
+            arm.bend = last.bend;
+        } else {
+            if joins && turns {
+                let bend = Place::Wire {
+                    net: net.to_owned(),
+                    layer: layer.to_owned(),
+                    at: (x0, y0),
+                };
+                arm.bend = Some(bend.clone());
+                last.bend.get_or_insert(bend);
+            } else if joins {
                 before = half;
+            }
+            last.check()?;
+            if arm.bend.is_some() {
+                reader.rect(layer, net, square, &at)?;
             }
         }
     }
-    *incoming = Some((dx, dy));
+    *incoming = Some(arm);
     let rect = if dy == 0 {
         let (lo, hi) = if x0 < x1 {
             (

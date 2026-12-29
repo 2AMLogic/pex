@@ -656,9 +656,7 @@ fn read_def(text: &str, stackup: &Stackup, lef: &[PathBuf]) -> Result<Input, Fau
             .map_err(|e| Fault::Lef(Box::new(e)))?;
     }
     let design = Design::parse(text, &library).map_err(|e| Fault::Def(Box::new(e)))?;
-    let read = design
-        .read(&library, stackup)
-        .map_err(|e| Fault::Def(Box::new(e)))?;
+    let read = design.read(stackup).map_err(|e| Fault::Def(Box::new(e)))?;
     Ok(Input {
         layout: read.layout,
         warnings: read.warnings.iter().map(ToString::to_string).collect(),

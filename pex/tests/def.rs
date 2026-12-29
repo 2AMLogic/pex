@@ -62,7 +62,7 @@ fn library() -> Library {
 fn read() -> Read {
     Design::parse(DEF, &library())
         .unwrap()
-        .read(&library(), &stackup())
+        .read(&stackup())
         .unwrap()
 }
 
@@ -546,7 +546,7 @@ fn with(text: &str, from: &str, to: &str) -> String {
 fn read_with(def: &str, lef: &str, cells: &str, stackup: &Stackup) -> Result<Read, Error> {
     let mut library = Library::parse(lef)?;
     library.load_cells(cells)?;
-    Design::parse(def, &library)?.read(&library, stackup)
+    Design::parse(def, &library)?.read(stackup)
 }
 
 #[test]
@@ -571,7 +571,7 @@ fn units_follow_the_def_and_layers_the_stackup_names() {
     assert_eq!(design.dbu_per_micron(), Some(2000));
     let stackup =
         Stackup::from_toml(&with(STACKUP, "cut_width_um = 0.2", "cut_width_um = 0.2")).unwrap();
-    let read = design.read(&library, &stackup).unwrap();
+    let read = design.read(&stackup).unwrap();
     let layout = read.layout;
     assert_eq!(layout.dbu_um, 0.0005);
     // The wire on m2, 0.1 µm wide, reaches half its width past its ends;
@@ -605,7 +605,7 @@ fn units_follow_the_def_and_layers_the_stackup_names() {
         .replace("upper = \"m2\"", "upper = \"Met2\""),
     )
     .unwrap();
-    let error = design.read(&library, &other).unwrap_err();
+    let error = design.read(&other).unwrap_err();
     assert_eq!(
         error,
         Error::UnknownLayer {
@@ -633,7 +633,7 @@ fn units_follow_the_def_and_layers_the_stackup_names() {
     // A design that states no units, and so no coordinate, has no length.
     let bare = Design::parse("VERSION 5.8 ;\nDESIGN bare ;\nEND DESIGN\n", &library).unwrap();
     assert_eq!(bare.dbu_per_micron(), None);
-    let error = bare.read(&library, &stackup).unwrap_err();
+    let error = bare.read(&stackup).unwrap_err();
     assert_eq!(error, Error::NoUnits);
 }
 
@@ -2051,4 +2051,127 @@ fn the_command_reads_a_design_with_its_library() {
     let (ok, stderr) = run("routed.def", &["--lef", "missing.lef", "--spef", "x.spef"]);
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("pex: cannot read missing.lef:"), "{stderr}");
+}
+
+/// A design of the special nets given, at 1000 units per micron.
+fn special(nets: &str) -> String {
+    format!(
+        "VERSION 5.8 ;\nDESIGN bends ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+         SPECIALNETS 1 ;\n  - vdd + ROUTED m1 200 {nets} ;\nEND SPECIALNETS\nEND DESIGN\n"
+    )
+}
+
+#[test]
+fn a_bend_with_an_arm_shorter_than_half_the_width_is_refused() {
+    let stackup = stackup();
+    let refused = |at: (i64, i64)| Error::Unsupported {
+        what: "a bend of a special wire with an arm shorter than half its width",
+        at: Place::Wire {
+            net: "vdd".to_owned(),
+            layer: "m1".to_owned(),
+            at,
+        },
+    };
+    // The square at the bend would reach past the far end of the arm.
+    for (path, at) in [
+        ("( 0 0 ) ( 50 0 ) ( 50 1000 )", (50, 0)),
+        ("( 0 0 ) ( 1000 0 ) ( 1000 50 )", (1000, 0)),
+        ("( 0 0 ) ( 1000 0 ) ( 950 0 ) ( 950 1000 )", (950, 0)),
+    ] {
+        let error = read_with(&special(path), LEF, CELLS, &stackup).unwrap_err();
+        assert_eq!(error, refused(at), "{path}");
+    }
+    // Arms of exactly half the width, and arms that are long enough in two
+    // strokes, are read.
+    for path in [
+        "( 0 0 ) ( 100 0 ) ( 100 100 )",
+        "( 0 0 ) ( 50 0 ) ( 1000 0 ) ( 1000 1000 )",
+        "( 0 0 ) ( 1000 0 ) ( 1000 50 ) ( 1000 1000 )",
+    ] {
+        read_with(&special(path), LEF, CELLS, &stackup).expect(path);
+    }
+}
+
+#[test]
+fn a_via_reads_the_same_in_any_order_of_its_shapes() {
+    let lef = "VERSION 5.8 ;\n\
+               UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+               LAYER m1\n  TYPE ROUTING ;\n  DIRECTION HORIZONTAL ;\n  PITCH 0.34 ;\n  WIDTH 0.14 ;\nEND m1\n\
+               LAYER via1\n  TYPE CUT ;\nEND via1\n\
+               LAYER m2\n  TYPE ROUTING ;\n  DIRECTION VERTICAL ;\n  PITCH 0.34 ;\n  WIDTH 0.14 ;\nEND m2\n\
+               LAYER via2\n  TYPE CUT ;\nEND via2\n\
+               LAYER m3\n  TYPE ROUTING ;\n  DIRECTION HORIZONTAL ;\n  PITCH 0.34 ;\n  WIDTH 0.1 ;\nEND m3\n\
+               END LIBRARY\n";
+    let stackup = Stackup::from_toml(&format!(
+        "{STACKUP}\n[[conductors]]\nname = \"m3\"\ngds_layer = 70\ngds_datatype = 20\n\
+         z_bottom_um = 1.8\nthickness_um = 0.3\nsheet_resistance_ohm_per_sq = 0.05\n\
+         etch_bias_um = 0.0\n\n[[vias]]\nlower = \"m2\"\nupper = \"m3\"\n\
+         resistance_per_cut_ohm = 2.0\ncut_width_um = 0.2\n"
+    ))
+    .unwrap();
+    let mut layers = ["m1", "via1", "m2", "via2", "m3"];
+    let mut reads = Vec::new();
+    for _ in 0..2 {
+        let rects: String = layers
+            .iter()
+            .map(|layer| format!(" + RECT {layer} ( -100 -100 ) ( 100 100 )"))
+            .collect();
+        let def = format!(
+            "VERSION 5.8 ;\nDESIGN stack ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+             VIAS 1 ;\n  - tall{rects} ;\nEND VIAS\n\
+             NETS 1 ;\n  - a + ROUTED m1 ( 0 0 ) ( 1000 0 ) tall ( 2000 0 ) ;\nEND NETS\n\
+             END DESIGN\n"
+        );
+        let layout = read_with(&def, lef, "VERSION 5.8 ;\nEND LIBRARY\n", &stackup)
+            .unwrap()
+            .layout;
+        let mut vias: Vec<usize> = layout.cuts.iter().map(|cut| cut.via).collect();
+        vias.sort_unstable();
+        assert_eq!(vias, [0, 1]);
+        // The wire goes on from m1 on m3, 0.1 µm wide.
+        assert_eq!(
+            rectangles(&layout, "a", "m3"),
+            [(900, -100, 1100, 100), (950, -50, 2050, 50)]
+        );
+        reads.push(cuts(&layout));
+        layers.reverse();
+    }
+    assert_eq!(reads[0], reads[1]);
+}
+
+#[test]
+fn a_pin_reference_that_cannot_hold_is_refused() {
+    let stackup = stackup();
+    let def = with(DEF, "NETS 4 ;", "NETS 5 ;\n  - extra ( * NOT_A_PIN ) ;");
+    let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "net `extra` connects pin `NOT_A_PIN` of component `*`, but no component's cell has a \
+         pin of that name"
+    );
+    let def = with(DEF, "NETS 4 ;", "NETS 5 ;\n  - extra ( PIN in ) ;");
+    let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+    assert_eq!(
+        error,
+        Error::PinNetMismatch {
+            pin: "in".to_owned(),
+            declared: "in".to_owned(),
+            net: "extra".to_owned(),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "net `extra` connects pin `in`, which `PINS` puts on net `in`"
+    );
+}
+
+#[test]
+fn a_design_is_read_with_the_library_it_was_checked_against() {
+    let mut library = library();
+    let design = Design::parse(DEF, &library).unwrap();
+    // The library changes, or goes, after the design was checked.
+    library = Library::parse(&with(LEF, "MICRONS 1000", "MICRONS 2000")).unwrap();
+    assert_eq!(library.dbu_per_micron(), 2000);
+    drop(library);
+    assert_eq!(design.read(&stackup()).unwrap(), read());
 }

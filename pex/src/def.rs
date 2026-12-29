@@ -42,7 +42,8 @@
 //! rule's `WIDTH` for the layer. A special wire states its width. A wire
 //! reaches past each end by its point's extension when the point states
 //! one, else by half its width, or by the rule's `WIREEXTENSION`; a
-//! special wire by nothing, and a square fills each of its bends. The
+//! special wire by nothing, and a square fills each of its bends; a bend
+//! with an arm shorter than half the width is [`Error::Unsupported`]. The
 //! extension at a point with a via belongs to the wire arriving there;
 //! the wire leaving is on the via's other layer. A `RECT` patch is metal
 //! about its point, on the layer after the point's vias. The width must
@@ -66,7 +67,9 @@
 //! corner, `ORIGIN` added, then moved to the component's location; the
 //! first rectangle is the terminal, named `compName:pinName` as a SPEF
 //! file writes it. A connection that names no placed component pin is
-//! [`Error::UnknownPin`]. The pins of a component that no net connects
+//! [`Error::UnknownPin`], as is a `*` pin that no component's cell has; a
+//! `( PIN name )` on another net than `PINS` gives it is
+//! [`Error::PinNetMismatch`]. The pins of a component that no net connects
 //! add no metal.
 //!
 //! Nothing else is read: `BLOCKAGES`, `OBS`, rows, tracks, sites and
@@ -101,7 +104,7 @@
 //! let design = Design::parse(include_str!("../tests/fixtures/routed.def"), &library).unwrap();
 //! assert_eq!(design.name(), "routed");
 //! let stackup = Stackup::from_toml(include_str!("../tests/fixtures/routed-stackup.toml")).unwrap();
-//! let read = design.read(&library, &stackup).unwrap();
+//! let read = design.read(&stackup).unwrap();
 //! assert_eq!(read.layout.dbu_um, 0.001);
 //! // The pin `A` of the cell, lower left in its LEF, lies where each
 //! // placement puts it: turned with `W`, mirrored with `FS`.
@@ -149,10 +152,12 @@ pub struct Library {
     technology: lef::Technology,
 }
 
-/// A DEF 5.8 design checked against a [`Library`].
+/// A DEF 5.8 design checked against a [`Library`], which it keeps: the
+/// design is read with the library it was checked against and no other.
 #[derive(Debug, Clone)]
 pub struct Design {
     design: def::Design,
+    technology: lef::Technology,
 }
 
 /// What [`Design::read`] returns: the layout, and the warnings of what
@@ -335,6 +340,15 @@ pub enum Error {
         /// What is missing.
         why: &'static str,
     },
+    /// A net connects a pin of `PINS` that is declared on another net.
+    PinNetMismatch {
+        /// The pin.
+        pin: String,
+        /// The net `PINS` gives it.
+        declared: String,
+        /// The net that connects it.
+        net: String,
+    },
     /// A construct outside the subset read.
     Unsupported {
         /// The construct.
@@ -432,6 +446,10 @@ impl fmt::Display for Error {
                 f,
                 "net `{net}` connects pin `{pin}` of component `{component}`, but {why}"
             ),
+            Self::PinNetMismatch { pin, declared, net } => write!(
+                f,
+                "net `{net}` connects pin `{pin}`, which `PINS` puts on net `{declared}`"
+            ),
             Self::Unsupported { what, at } => write!(f, "{at} is {what}, outside the subset read"),
             Self::OddWireWidth { net, layer, width } => write!(
                 f,
@@ -523,7 +541,10 @@ impl Design {
     /// token at fault.
     pub fn parse(source: &str, library: &Library) -> Result<Self, Error> {
         def::validate(source, &library.technology)
-            .map(|design| Self { design })
+            .map(|design| Self {
+                design,
+                technology: library.technology.clone(),
+            })
             .map_err(Error::Def)
     }
 
@@ -539,14 +560,14 @@ impl Design {
     }
 
     /// Reads the routes, vias and pins of the design into the layout
-    /// model against `stackup`, the library it was parsed with.
+    /// model against `stackup`, with the library it was parsed with.
     ///
     /// # Errors
     ///
     /// An [`Error`] for an unresolved layer, via, rule or pin, for a
     /// construct outside the subset, and for geometry the grid cannot
     /// hold; the warnings of what is left out come back with the layout.
-    pub fn read(&self, library: &Library, stackup: &Stackup) -> Result<Read, Error> {
+    pub fn read(&self, stackup: &Stackup) -> Result<Read, Error> {
         // The scales agree: [`Design::parse`] checked them.
         let scale = self.design.scale.ok_or(Error::NoUnits)?;
         let conductors: HashMap<&str, usize> = stackup
@@ -556,7 +577,7 @@ impl Design {
             .map(|(index, layer)| (layer.name.as_str(), index))
             .collect();
         let mut reader = Reader {
-            technology: &library.technology,
+            technology: &self.technology,
             design: &self.design,
             stackup,
             dbu_um: 1.0 / scale.dbu_per_micron() as f64,

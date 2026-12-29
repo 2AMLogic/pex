@@ -88,20 +88,23 @@ pub(super) fn place(
             }
         }
     }
+    // Stack order, whatever order the via lists its shapes in.
+    conductors.sort_unstable_by_key(|&(index, _)| index);
     let from_index = conductors
         .iter()
-        .position(|(_, name)| *name == from)
+        .find(|(_, name)| *name == from)
+        .map(|&(index, _)| index)
         .ok_or_else(|| Error::Unsupported {
             what: "a via that does not lead on from the layer of its wire",
             at: place.clone(),
         })?;
-    // The wire goes on to the conductor of the via farthest from `from`.
+    // The wire goes on to the conductor of the via farthest from `from`
+    // in the LEF's stack, the upper one of two as far.
     let next = conductors
         .iter()
-        .enumerate()
         .filter(|(index, _)| *index != from_index)
         .max_by_key(|(index, _)| index.abs_diff(from_index))
-        .map(|(_, (_, name))| (*name).to_owned())
+        .map(|(_, name)| (*name).to_owned())
         .ok_or_else(|| Error::Unsupported {
             what: "a via that leads on to no other conductor",
             at: place.clone(),

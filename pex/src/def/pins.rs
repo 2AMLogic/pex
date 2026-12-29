@@ -99,11 +99,19 @@ pub(super) fn connections(reader: &mut Reader) -> Result<(), Error> {
         for connection in &net.connections {
             match connection {
                 Connection::Pin(name) => {
-                    if !reader.design.pins.iter().any(|pin| pin.name == *name) {
-                        reader.warnings.push(Warning::NoPort {
+                    match reader.design.pins.iter().find(|pin| pin.name == *name) {
+                        None => reader.warnings.push(Warning::NoPort {
                             net: net.name.clone(),
                             pin: name.clone(),
-                        });
+                        }),
+                        Some(declared) if declared.net != net.name => {
+                            return Err(Error::PinNetMismatch {
+                                pin: name.clone(),
+                                declared: declared.net.clone(),
+                                net: net.name.clone(),
+                            });
+                        }
+                        Some(_) => {}
                     }
                 }
                 Connection::Component { component, pin } => {
@@ -118,7 +126,12 @@ pub(super) fn connections(reader: &mut Reader) -> Result<(), Error> {
                                         macro_.pins.iter().any(|declared| declared.name == pin)
                                     })
                             })
-                            .unwrap_or_default()
+                            .ok_or_else(|| Error::UnknownPin {
+                                component: component.clone(),
+                                pin: pin.clone(),
+                                net: net.name.clone(),
+                                why: "no component's cell has a pin of that name",
+                            })?
                     } else {
                         match reader
                             .design
