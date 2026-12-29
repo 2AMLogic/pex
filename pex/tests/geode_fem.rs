@@ -150,17 +150,7 @@ fn wires(case: &str) -> Vec<(&'static str, [f64; 6])> {
                     .find(|conductor| conductor.name == layer)
                     .unwrap();
                 let bottom = conductor.z_bottom_um;
-                (
-                    name,
-                    [
-                        a,
-                        b,
-                        c,
-                        d,
-                        bottom,
-                        bottom + conductor.thickness_um,
-                    ],
-                )
+                (name, [a, b, c, d, bottom, bottom + conductor.thickness_um])
             })
             .collect();
     }
@@ -923,14 +913,12 @@ fn the_sky130_stackup_loads() {
     assert_eq!(names, ["li1", "met1", "met2", "met3", "met4", "met5"]);
     assert_eq!(stackup.vias.len(), 5);
     assert_eq!(stackup.dielectrics.len(), 10);
-    for (conductor, gds) in stackup.conductors.iter().zip([
-        (67, 20),
-        (68, 20),
-        (69, 20),
-        (70, 20),
-        (71, 20),
-        (72, 20),
-    ]) {
+    for (conductor, gds) in
+        stackup
+            .conductors
+            .iter()
+            .zip([(67, 20), (68, 20), (69, 20), (70, 20), (71, 20), (72, 20)])
+    {
         assert_eq!(
             (conductor.gds_layer, conductor.gds_datatype),
             gds,

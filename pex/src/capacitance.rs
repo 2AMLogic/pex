@@ -508,6 +508,14 @@
 //! committed series. Lengths are micrometres, capacitances femtofarads;
 //! the ground plane is at zero and `ε_r` 3.9 below.
 //!
+//! The fixture also holds three cases on the SKY130 stack of
+//! `pex/tests/fixtures/sky130-stackup.toml`, which the same test holds the
+//! stratified solve to; the table and the meshes described here are those
+//! of the other three. Theirs are 0.2, 0.1 and 0.05 µm, meshed with the
+//! Delaunay 2D algorithm of Gmsh and graded only from 0.5 to 10 µm off the
+//! conductors: with the Frontal-Delaunay algorithm and the grading of the
+//! other cases the matrices on this stack are erratic under refinement.
+//!
 //! | Case | Wires | Panels | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
 //! |------|-------|--------|-------|-------|-------------|------------|-------------|------------|-----------|
 //! | Parallel | two 10 by 1 by 0.5, 1 apart, 0.5 over ground | 560, 1056, 1648 | self | 2.0367 | 2.0696 | −1.59 % | 0.41 % | 3.7 % | 0.05 % |
