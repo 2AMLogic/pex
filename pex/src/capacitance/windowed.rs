@@ -6,7 +6,8 @@
 //! matrix of a [`PanelMesh`] from many small dense solves.
 //! [`solve_windowed_admittance`] does the same for the complex admittance
 //! of [`solve_admittance`](super::solve_admittance) over
-//! [conducting slabs](#conducting-slabs); what follows up to there is said
+//! [conducting slabs](#conducting-slabs), and over slabs with a dielectric
+//! loss, to which that section applies as well; what follows up to there is said
 //! of the electrostatic solve and holds for both unless that section says
 //! otherwise.
 //!
@@ -230,8 +231,8 @@
 //! panels, and `P̃` is complex symmetric, so reciprocity gives the row of a
 //! section from the section's excitation as before. `G` and `C_eff` are each
 //! the mean of their two estimates, and the pairs listed in
-//! [`WindowedAdmittance::dropped`] read zero in both. With no conductivity,
-//! or at zero frequency, the solve is [`solve_windowed_stratified`] and `G`
+//! [`WindowedAdmittance::dropped`] read zero in both. With no conductivity
+//! and no dielectric loss, or at zero frequency, the solve is [`solve_windowed_stratified`] and `G`
 //! is zero.
 //!
 //! *Invariants.* The entries carry no sign rule, as in the dense solve. The
@@ -635,8 +636,8 @@ impl WindowedAdmittance {
 
 /// [`solve_admittance`](super::solve_admittance) window by window, as the
 /// [module documentation](self#conducting-slabs) describes: for a mesh above
-/// the limit of one complex dense solve. With no conductivity, or at zero
-/// frequency, this is [`solve_windowed_stratified`] with `G` exactly zero.
+/// the limit of one complex dense solve. With no conductivity and no
+/// dielectric loss, or at zero frequency, this is [`solve_windowed_stratified`] with `G` exactly zero.
 ///
 /// # Errors
 ///
@@ -890,7 +891,10 @@ pub(crate) fn solve_retaining(
                     retain,
                 );
             }
-            let eps = medium.regions().map(|(epsilon_r, _)| epsilon_r).collect();
+            let eps = medium
+                .regions()
+                .map(|(epsilon_r, _, _)| epsilon_r)
+                .collect();
             lossless(
                 mesh,
                 window,

@@ -35,12 +35,13 @@
 //! half space of `--top-epsilon-r` (1.0, air) and over an open backside of
 //! `--open-epsilon-r` (1.0) or a grounded one.
 //!
-//! `--frequency` in hertz, with `--stratified`, takes the conductivity of
-//! the slabs into a [narrowband](pex::pipeline#narrowband) network of
+//! `--frequency` in hertz, with `--stratified`, takes the conductivity and
+//! the dielectric loss of the slabs into a [narrowband](pex::pipeline#narrowband) network of
 //! metal resistances, capacitances and substrate conductances. SPICE and
 //! JSON carry it; `--spef` refuses the conductances, and then no output is
 //! written. Without it, or at `--frequency 0`, the extraction is
-//! electrostatic and warns `conductivity_ignored` when a slab conducts.
+//! electrostatic and warns `conductivity_ignored` when a slab conducts and
+//! `dielectric_loss_ignored` when one has a dielectric loss.
 //!
 //! The surfaces of a shape are thick by default, a top face, a bottom face
 //! and walls, or thin, one sheet at its mid-height. The panels are cut to
@@ -181,10 +182,10 @@ OPTIONS:
     --threshold <s>        Reduce at a time constant below s seconds (none by default)
     --temperature <C>      Scale every sheet and cut resistance of a layer with a temperature
                            coefficient to C degrees Celsius (as written by default)
-    --frequency <Hz>       With --stratified: include the conductivity of the slabs at this
-                           frequency, a complex solve, windowed above 5792 panels; the
-                           SPICE and JSON outputs carry the substrate conductances, which
-                           --spef refuses. 0 is electrostatic, as without it
+    --frequency <Hz>       With --stratified: include the conductivity and dielectric loss
+                           of the slabs at this frequency, a complex solve, windowed above
+                           5792 panels; the SPICE and JSON outputs carry the conductances,
+                           which --spef refuses. 0 is electrostatic, as without it
     --refine <n>           Also extract at n finer meshes, each with every cell cut in two along
                            each axis, and write the changes to --json, which it needs; the
                            files are of the finest

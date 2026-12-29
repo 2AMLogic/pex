@@ -40,8 +40,10 @@
 //!   [`solve_admittance`](crate::capacitance::solve_admittance) at a
 //!   positive frequency and nothing else, exactly as from a `pex` document.
 //! * **R5, permittivity.** `eps_r` is `[re, im]`. `re` must be positive and
-//!   `im` zero, of either sign: `pex` has nowhere to put a dielectric loss,
-//!   and does not read past one.
+//!   `im` zero or negative: a negative `im` is the dielectric loss
+//!   `ε'' = −im`, kept as the
+//!   [`loss_tangent`](DielectricLayer::loss_tangent) `−im / re`; a positive
+//!   one is gain, which no passive slab has.
 //! * **R6, material.** `pex` resolves no material library. A layer with a
 //!   `material` and no `eps_r` is refused; one with a `material` and no
 //!   `conductivity_s_m` is an insulator in `pex`, and is named in
@@ -177,8 +179,9 @@ pub enum LayerError {
     ConductivityNotPositive(f64),
     /// The real part of `eps_r` is not positive.
     RealPermittivityNotPositive(f64),
-    /// The imaginary part of `eps_r` is not zero, of either sign.
-    ImaginaryPermittivityNotZero(f64),
+    /// The imaginary part of `eps_r` is positive, or is not finite, or its
+    /// loss tangent `-im / re` is not.
+    ImaginaryPermittivityNotPassive(f64),
     /// The layer has neither `material` nor `eps_r`.
     NeitherMaterialNorPermittivity,
     /// The layer has a `material` and no `eps_r`, and `pex` resolves no
@@ -358,10 +361,12 @@ fn dielectrics(
                 LayerError::RealPermittivityNotPositive(re),
             ));
         }
-        if im != 0.0 {
+        // `0.0 - im` rather than `-im`: either zero gives `+0.0`.
+        let loss_tangent = (0.0 - im) / re;
+        if !(im <= 0.0 && loss_tangent.is_finite()) {
             return Err(layer_error(
                 &name,
-                LayerError::ImaginaryPermittivityNotZero(im),
+                LayerError::ImaginaryPermittivityNotPassive(im),
             ));
         }
         let conductivity_s_per_m = match conductivity_s_m {
@@ -414,6 +419,7 @@ fn dielectrics(
             thickness_um,
             epsilon_r: re,
             conductivity_s_per_m,
+            loss_tangent,
         });
     }
     Ok((dielectrics, non_conducting_material_layers))
@@ -600,10 +606,10 @@ impl fmt::Display for LayerError {
             LayerError::RealPermittivityNotPositive(value) => {
                 write!(f, "`eps_r` must have a real part > 0, got {value}")
             }
-            LayerError::ImaginaryPermittivityNotZero(value) => write!(
+            LayerError::ImaginaryPermittivityNotPassive(value) => write!(
                 f,
-                "`eps_r` must have an imaginary part of 0, got {value}: pex carries no \
-                 dielectric loss"
+                "`eps_r` must have a finite imaginary part <= 0 and a finite loss tangent, got \
+                 {value}"
             ),
             LayerError::NeitherMaterialNorPermittivity => {
                 f.write_str("has neither `material` nor `eps_r`")
@@ -724,6 +730,7 @@ mod tests {
             thickness_um,
             epsilon_r,
             conductivity_s_per_m,
+            loss_tangent: 0.0,
         }
     }
 
@@ -1284,31 +1291,24 @@ tc1 = 0.0005
                 layer_error(
                     refused(&text),
                     name,
-                    LayerError::ImaginaryPermittivityNotZero(im),
+                    LayerError::ImaginaryPermittivityNotPassive(im),
                 );
             }
         }
     }
 
     #[test]
-    fn r5_a_negative_imaginary_part_is_refused_with_or_without_a_conductivity() {
-        for (index, name) in [(0, "silicon"), (1, "oxide")] {
+    fn r5_a_negative_imaginary_part_is_a_loss_with_or_without_a_conductivity() {
+        let reference = ok(FILE).stackup;
+        for index in [0, 1] {
+            let re = reference.dielectrics[index].epsilon_r;
             let text = edited(FILE, |document| {
-                document["layers"][index]["eps_r"] = json!([3.9, -0.01])
+                document["layers"][index]["eps_r"] = json!([re, -0.25 * re])
             });
-            layer_error(
-                refused(&text),
-                name,
-                LayerError::ImaginaryPermittivityNotZero(-0.01),
-            );
+            let mut expected = reference.clone();
+            expected.dielectrics[index].loss_tangent = 0.25;
+            assert_eq!(ok(&text).stackup, expected);
         }
-        assert_eq!(
-            refused(&edited(FILE, |document| document["layers"][0]["eps_r"] =
-                json!([11.9, -0.5])))
-            .to_string(),
-            "layer `silicon`: `eps_r` must have an imaginary part of 0, got -0.5: pex carries no \
-             dielectric loss"
-        );
         // The real part is checked first.
         layer_error(
             refused(&edited(FILE, |document| {
@@ -1316,6 +1316,18 @@ tc1 = 0.0005
             })),
             "oxide",
             LayerError::RealPermittivityNotPositive(-3.9),
+        );
+    }
+
+    #[test]
+    fn r5_a_loss_tangent_that_overflows_is_refused() {
+        let text = edited(FILE, |document| {
+            document["layers"][1]["eps_r"] = json!([1e-300, -1e300])
+        });
+        layer_error(
+            refused(&text),
+            "oxide",
+            LayerError::ImaginaryPermittivityNotPassive(-1e300),
         );
     }
 

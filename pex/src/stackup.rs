@@ -13,6 +13,8 @@
 //! * a dielectric's `conductivity_s_per_m` is zero or positive, and its
 //!   `resistivity_ohm_cm` is positive;
 //! * a dielectric gives at most one of those two keys;
+//! * a dielectric's `loss_tangent` and `epsilon_r_loss` are zero or
+//!   positive, and it gives at most one of them;
 //! * conductor names are unique, and so is every `(gds_layer, gds_datatype)`
 //!   pair;
 //! * a via names two existing, distinct conductors in `lower` and `upper`.
@@ -73,6 +75,20 @@
 //! assert_eq!(stackup.dielectrics[0].conductivity_s_per_m, 10.0);
 //! assert_eq!(stackup.dielectrics[1].conductivity_s_per_m, 0.0);
 //! ```
+//!
+//! # Dielectric loss
+//!
+//! Polarization loss is separate from conduction, and a slab may have both.
+//! It is written as the loss tangent `loss_tangent`, `tan δ`, or as
+//! `epsilon_r_loss`, the loss part `ε'' = ε_r tan δ` of the relative
+//! permittivity `ε_r − jε''`: both are non-negative and finite, a slab
+//! without either is lossless, and one that writes both is a
+//! [`StackupError::ConflictingDielectricLoss`]. Either loads into
+//! [`DielectricLayer::loss_tangent`], so a [corner] that changes
+//! `epsilon_r` keeps `tan δ` and scales `ε''` with it, whichever key the
+//! document wrote. The loss is taken as constant over frequency and reaches
+//! [`solve_admittance`](crate::capacitance::solve_admittance) at a positive
+//! frequency alone.
 //!
 //! All lengths are in micrometres. `z_bottom_um` is the height of a layer's
 //! bottom face above the stackup origin and may be negative; its top face is at
@@ -314,6 +330,13 @@ pub struct DielectricLayer {
     /// `conductivity_s_per_m`, or as `resistivity_ohm_cm`, which loads as
     /// `100 / resistivity_ohm_cm`.
     pub conductivity_s_per_m: f64,
+    /// Dielectric loss tangent `tan δ`: the permittivity is
+    /// `epsilon_r · (1 − j tan δ)`, beside any conduction. Zero for a
+    /// lossless slab, and never negative on a loaded stackup. A document
+    /// writes it as `loss_tangent`, or as `epsilon_r_loss`, the imaginary
+    /// part `ε'' = epsilon_r · tan δ`, which loads as
+    /// `epsilon_r_loss / epsilon_r`.
+    pub loss_tangent: f64,
 }
 
 /// A drawn conductor layer.
@@ -641,6 +664,15 @@ pub enum StackupError {
         /// The `resistivity_ohm_cm` as written.
         resistivity_ohm_cm: f64,
     },
+    /// A dielectric writes both `loss_tangent` and `epsilon_r_loss`.
+    ConflictingDielectricLoss {
+        /// Position of the dielectric in `dielectrics`.
+        index: usize,
+        /// The `loss_tangent` as written.
+        loss_tangent: f64,
+        /// The `epsilon_r_loss` as written.
+        epsilon_r_loss: f64,
+    },
     /// Two conductors have the same name.
     DuplicateConductorName {
         /// The repeated name.
@@ -724,6 +756,15 @@ impl fmt::Display for StackupError {
                 "dielectrics[{index}]: `conductivity_s_per_m` ({conductivity_s_per_m}) and \
                  `resistivity_ohm_cm` ({resistivity_ohm_cm}) are both given; write one"
             ),
+            StackupError::ConflictingDielectricLoss {
+                index,
+                loss_tangent,
+                epsilon_r_loss,
+            } => write!(
+                f,
+                "dielectrics[{index}]: `loss_tangent` ({loss_tangent}) and `epsilon_r_loss` \
+                 ({epsilon_r_loss}) are both given; write one"
+            ),
             StackupError::DuplicateConductorName {
                 name,
                 first,
@@ -802,6 +843,10 @@ struct RawDielectric {
     conductivity_s_per_m: Option<f64>,
     #[serde(default)]
     resistivity_ohm_cm: Option<f64>,
+    #[serde(default)]
+    loss_tangent: Option<f64>,
+    #[serde(default)]
+    epsilon_r_loss: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -907,11 +952,28 @@ fn checked_dielectric(index: usize, raw: RawDielectric) -> Result<DielectricLaye
             })
         }
     };
+    let loss_tangent = match (raw.loss_tangent, raw.epsilon_r_loss) {
+        (None, None) => 0.0,
+        (Some(tangent), None) => non_negative(kind, index, "loss_tangent", tangent)?,
+        (None, Some(loss)) => {
+            let loss = non_negative(kind, index, "epsilon_r_loss", loss)?;
+            finite(kind, index, "loss_tangent", loss / epsilon_r)?
+        }
+        (Some(loss_tangent), Some(epsilon_r_loss)) => {
+            return Err(StackupError::ConflictingDielectricLoss {
+                index,
+                loss_tangent,
+                epsilon_r_loss,
+            })
+        }
+    };
     Ok(DielectricLayer {
         z_bottom_um,
         thickness_um,
         epsilon_r,
         conductivity_s_per_m,
+        // A written `-0.0` loads as the zero of a slab without the key.
+        loss_tangent: loss_tangent + 0.0,
     })
 }
 
@@ -1243,6 +1305,7 @@ cut_width_um = 0.2
                 thickness_um: 0.5,
                 epsilon_r: 4.0,
                 conductivity_s_per_m: 0.0,
+                loss_tangent: 0.0,
             }]
         );
         assert_eq!(
@@ -1325,6 +1388,79 @@ cut_width_um = 0.2
                 assert_eq!(explicit, implicit, "{format}: {zero}");
                 assert_eq!(explicit.dielectrics[0].conductivity_s_per_m.to_bits(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_dielectric_loss_loads_as_its_loss_tangent() {
+        for format in [StackupFormat::Toml, StackupFormat::Json] {
+            for (field, text, tangent) in [
+                ("loss_tangent", "0.02", 0.02),
+                ("epsilon_r_loss", "0.5", 0.125),
+                ("loss_tangent", "0.0", 0.0),
+                ("loss_tangent", "-0.0", 0.0),
+                ("epsilon_r_loss", "0.0", 0.0),
+            ] {
+                let document = with_dielectric_keys(format, &[(field, text)]);
+                let layer = &load(format, &document).unwrap().dielectrics[0];
+                assert_eq!(layer.loss_tangent.to_bits(), f64::to_bits(tangent));
+                assert_eq!(layer.conductivity_s_per_m, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_negative_dielectric_loss_is_refused() {
+        for format in [StackupFormat::Toml, StackupFormat::Json] {
+            for field in ["loss_tangent", "epsilon_r_loss"] {
+                let document = with_dielectric_keys(format, &[(field, "-0.01")]);
+                assert_eq!(
+                    load(format, &document),
+                    Err(StackupError::Negative {
+                        kind: LayerKind::Dielectric,
+                        index: 0,
+                        field,
+                        value: -0.01,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_finite_dielectric_loss_is_refused() {
+        for field in ["loss_tangent", "epsilon_r_loss"] {
+            for text in ["inf", "-inf", "nan"] {
+                let document = with_dielectric_keys(StackupFormat::Toml, &[(field, text)]);
+                assert!(matches!(
+                    load(StackupFormat::Toml, &document),
+                    Err(StackupError::NonFinite { field: found, .. }) if found == field
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_dielectric_with_both_loss_keys_is_refused() {
+        for format in [StackupFormat::Toml, StackupFormat::Json] {
+            let document = with_dielectric_keys(
+                format,
+                &[("loss_tangent", "0.25"), ("epsilon_r_loss", "1.0")],
+            );
+            let error = load(format, &document).unwrap_err();
+            assert_eq!(
+                error,
+                StackupError::ConflictingDielectricLoss {
+                    index: 0,
+                    loss_tangent: 0.25,
+                    epsilon_r_loss: 1.0,
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                "dielectrics[0]: `loss_tangent` (0.25) and `epsilon_r_loss` (1) are both given; \
+                 write one"
+            );
         }
     }
 

@@ -21,9 +21,10 @@ mod common;
 use common::{ngspice_on_path, ngspice_raw, parse_raw, Raw};
 use pex::benchmarks::{suite, Inputs};
 use pex::capacitance::{
-    mesh, solve, solve_admittance, solve_stratified, Admittance, Backside, Boundary, Error,
-    Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape, SolveControl, SolveError,
-    StratifiedMedium, Surface, SurfaceConvention, EPSILON_0,
+    mesh, solve, solve_admittance, solve_stratified, solve_windowed_admittance, Admittance,
+    Backside, Boundary, Error, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
+    SolveControl, SolveError, StratifiedMedium, Surface, SurfaceConvention, WindowControl,
+    EPSILON_0,
 };
 use pex::resistance::Point;
 use pex::spice::{node_names, write_rc_subckt, Error as SpiceError, Shunt};
@@ -3183,6 +3184,7 @@ fn dielectric_stack(spec: &[(f64, f64, f64)]) -> Stackup {
                     thickness_um,
                     epsilon_r,
                     conductivity_s_per_m: 0.0,
+                    loss_tangent: 0.0,
                 },
             )
             .collect(),
@@ -3592,6 +3594,7 @@ fn conductive_stack(spec: &[(f64, f64, f64, f64)]) -> Stackup {
                         thickness_um,
                         epsilon_r,
                         conductivity_s_per_m,
+                        loss_tangent: 0.0,
                     }
                 },
             )
@@ -3873,6 +3876,170 @@ fn lossy_guarded_plate_meets_the_series_admittance_under_refinement() {
     );
     eprintln!("lossy guarded plate without its roof: relative error {excess:.3e}");
     assert!(excess > 0.01, "{excess:e}");
+}
+
+/// [`conductive_stack`] with the loss tangent of each slab set.
+fn lossy_stack(spec: &[(f64, f64, f64, f64)], tangents: &[f64]) -> Stackup {
+    let mut stack = conductive_stack(spec);
+    assert_eq!(stack.dielectrics.len(), tangents.len());
+    for (slab, &tangent) in stack.dielectrics.iter_mut().zip(tangents) {
+        slab.loss_tangent = tangent;
+    }
+    stack
+}
+
+#[test]
+fn dielectric_loss_guarded_plate_meets_the_parallel_plate_admittance() {
+    // One 1 µm slab on a ground plane, air above, under the guarded
+    // electrode on 34 panels: G = ω C₀ ε_r tan δ + σ A / d and
+    // C_eff = C₀ ε_r, with C₀ = ε₀ A / d and A to mid-gap.
+    let thickness = 1.0;
+    let area = m2((GUARDED_WIDTH + GUARDED_GAP).powi(2));
+    let plate = EPSILON_0 * area / m(thickness);
+    let panels = guarded_plate(thickness, 4, true);
+    assert_eq!(panels.panels.len(), 34);
+    let mut worst = 0.0_f64;
+    for (sigma, tangent) in [(0.0, 0.02), (0.5, 0.0), (0.5, 0.02), (0.0, 2.0)] {
+        let stack = lossy_stack(&[(0.0, thickness, OXIDE, sigma)], &[tangent]);
+        let medium = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+        for frequency_hz in [1e8, 1e9, 1e10, 1e11] {
+            let what = format!("σ {sigma}, tan δ {tangent}, {frequency_hz} Hz");
+            let y = lossy_solve(&panels, &medium, frequency_hz);
+            check_admittance(&panels, &y, frequency_hz, true, &what);
+            let current = guarded_current(&y);
+            let omega = y.omega();
+            let conductance = omega * plate * OXIDE * tangent + sigma * area / m(thickness);
+            let errors = [
+                relative_error(current[0], conductance),
+                relative_error(current[1] / omega, plate * OXIDE),
+            ];
+            eprintln!("dielectric loss plate, {what}: G, C_eff errors {errors:?}");
+            for error in errors {
+                assert!(error < 5e-4, "{what}: {errors:?}");
+                worst = worst.max(error);
+            }
+        }
+    }
+    eprintln!("dielectric loss plate: largest relative error {worst:.3e}");
+}
+
+#[test]
+fn dielectric_loss_of_two_slabs_meets_the_series_admittance() {
+    // Eq. (5) of the admittance module with complex permittivities:
+    // Y = jω ε₀ A / Σ dᵢ / (ε_r,ᵢ (1 − j tan δᵢ)).
+    let (lower, upper) = ((2.0, 7.0, 0.3), (1.0, OXIDE, 0.01));
+    let stack = lossy_stack(
+        &[
+            (0.0, lower.0, lower.1, 0.0),
+            (lower.0, upper.0, upper.1, 0.0),
+        ],
+        &[lower.2, upper.2],
+    );
+    let medium = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+    let panels = guarded_plate(lower.0 + upper.0, 4, true);
+    let area = m2((GUARDED_WIDTH + GUARDED_GAP).powi(2));
+    for frequency_hz in [1e8, 1e10] {
+        let omega = 2.0 * PI * frequency_hz;
+        let mut impedance = [0.0, 0.0];
+        for (thickness, epsilon_r, tangent) in [lower, upper] {
+            let slab = phasor_div(
+                [m(thickness), 0.0],
+                [
+                    omega * EPSILON_0 * epsilon_r * tangent,
+                    omega * EPSILON_0 * epsilon_r,
+                ],
+            );
+            impedance = [impedance[0] + slab[0], impedance[1] + slab[1]];
+        }
+        let expected = phasor_div([area, 0.0], impedance);
+        let y = lossy_solve(&panels, &medium, frequency_hz);
+        check_admittance(&panels, &y, frequency_hz, true, "two lossy slabs");
+        let current = guarded_current(&y);
+        let errors = [
+            relative_error(current[0], expected[0]),
+            relative_error(current[1], expected[1]),
+        ];
+        eprintln!("two lossy slabs at {frequency_hz} Hz: G, ωC errors {errors:?}");
+        assert!(errors.iter().all(|&error| error < 5e-4), "{errors:?}");
+    }
+}
+
+#[test]
+fn dielectric_loss_multiport_is_passive_and_windowed_agrees_with_dense() {
+    // The three ports of `three_ports` over lossy slabs that do not conduct.
+    let panels = three_ports();
+    let spec = [
+        (0.0, 4.0, SILICON, 0.0),
+        (4.0, 1.0, OXIDE, 0.0),
+        (5.0, 0.6, 7.0, 0.0),
+    ];
+    let medium = StratifiedMedium::new(
+        &lossy_stack(&spec, &[0.1, 0.002, 0.03]),
+        1.0,
+        Backside::Ground,
+    )
+    .unwrap();
+    let everything = WindowControl {
+        halo_um: 100.0,
+        section_um: f64::INFINITY,
+        threads: 1,
+    };
+    for frequency_hz in [1e8, 1e10] {
+        let dense = lossy_solve(&panels, &medium, frequency_hz);
+        check_admittance(&panels, &dense, frequency_hz, true, "dielectric loss");
+        let windowed = solve_windowed_admittance(
+            &panels,
+            &medium,
+            frequency_hz,
+            &everything,
+            &SolveControl::default(),
+        )
+        .unwrap();
+        assert!(windowed.complete);
+        let windowed = windowed.admittance;
+        // The windowed solve orders its ports by name.
+        let order: Vec<usize> = windowed
+            .conductors
+            .iter()
+            .map(|name| dense.conductors.iter().position(|d| d == name).unwrap())
+            .collect();
+        for (found, whole) in [
+            (&windowed.conductance, &dense.conductance),
+            (&windowed.capacitance, &dense.capacitance),
+        ] {
+            for (i, &row) in order.iter().enumerate() {
+                for (j, &column) in order.iter().enumerate() {
+                    let scale = (whole[row][row] * whole[column][column]).sqrt();
+                    assert!(
+                        (found[i][j] - whole[row][column]).abs() <= 1e-9 * scale,
+                        "{frequency_hz} Hz, {i} {j}: {} against {}",
+                        found[i][j],
+                        whole[row][column]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dielectric_loss_is_left_out_of_the_electrostatic_solve_bit_for_bit() {
+    let panels = three_ports();
+    let lossless = StratifiedMedium::new(&three_port_stack(0.0), 1.0, Backside::Ground).unwrap();
+    let mut stack = three_port_stack(0.0);
+    for (slab, tangent) in stack.dielectrics.iter_mut().zip([0.1, 0.0, 0.3]) {
+        slab.loss_tangent = tangent;
+    }
+    let lossy = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+    let control = SolveControl::default();
+    let maxwell = solve_stratified(&panels, &lossless, &control).unwrap();
+    assert_eq!(
+        solve_stratified(&panels, &lossy, &control).unwrap(),
+        maxwell
+    );
+    let y = lossy_solve(&panels, &lossy, 0.0);
+    assert!(y.conductance.iter().flatten().all(|&g| g == 0.0));
+    assert_eq!(y.capacitance, maxwell.matrix);
 }
 
 /// Slabs under the three ports of [`three_ports`]: 4 µm of silicon of
@@ -5448,6 +5615,19 @@ fn ngspice_ac_port_currents_match_the_admittance_columns() {
             three_port_stack(SIGMA_10_OHM_CM),
             Backside::Ground,
             relaxation,
+        ),
+        (
+            "dielectric loss, three sheets over ground, 1 GHz",
+            three_sheets(),
+            {
+                let mut stack = three_port_stack(0.0);
+                for slab in &mut stack.dielectrics {
+                    slab.loss_tangent = 0.05;
+                }
+                stack
+            },
+            Backside::Ground,
+            1e9,
         ),
         (
             "lossy two sheets over ground, 1 GHz",

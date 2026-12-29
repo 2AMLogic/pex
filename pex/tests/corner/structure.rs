@@ -309,16 +309,14 @@ fn invalid_structure_inputs_preserve_every_destination() {
         );
     }
     file = structure();
-    for im in [-0.1, 0.1] {
-        file["layers"][1]["eps_r"][1] = json!(im);
-        dir.write("structure.json", &file.to_string());
-        refused(
-            "process.toml",
-            &input,
-            1,
-            "layer `oxide`: `eps_r` must have an imaginary part of 0",
-        );
-    }
+    file["layers"][1]["eps_r"][1] = json!(0.1);
+    dir.write("structure.json", &file.to_string());
+    refused(
+        "process.toml",
+        &input,
+        1,
+        "layer `oxide`: `eps_r` must have a finite imaginary part <= 0",
+    );
     file["layers"][1].as_object_mut().unwrap().remove("eps_r");
     file["layers"][1]["material"] = json!({"key": "example"});
     dir.write("structure.json", &file.to_string());

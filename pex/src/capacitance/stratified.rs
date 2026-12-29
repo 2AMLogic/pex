@@ -1,7 +1,8 @@
 //! Electrostatic Green function for a stack of planar lossless dielectrics.
 //!
 //! The same recursion on complex permittivities gives the quasi-static
-//! Green function of slabs that conduct, the model of
+//! Green function of slabs that conduct or have a dielectric loss, the model
+//! of
 //! [`crate::capacitance::admittance`]. Everything below is written for
 //! real permittivities and holds for complex ones with the same formulas.
 //!
@@ -139,6 +140,9 @@ pub struct StratifiedMedium {
     pub(super) eps: Vec<f64>,
     // Conductivity of each region in S/m; zero in both exterior half-spaces.
     sigma: Vec<f64>,
+    // Dielectric loss ε'' = ε_r tan δ of each region; zero in both exterior
+    // half-spaces.
+    loss: Vec<f64>,
     pub(super) ground: Option<f64>,
 }
 
@@ -150,10 +154,12 @@ impl StratifiedMedium {
     /// Resolve the dielectric slabs in a stackup and the two exterior conditions.
     /// Adjacent faces may differ by 16 machine epsilons times the larger of
     /// 1 µm and their absolute heights. The upper slab's bottom fixes the
-    /// shared height. Neighbors equal in permittivity and in conductivity
-    /// form one region. Both exterior half-spaces are lossless. A slab's
-    /// `conductivity_s_per_m` must be finite and not negative, or the stack
-    /// is a [`SolveError::InvalidConductivity`].
+    /// shared height. Neighbors equal in permittivity, in conductivity and
+    /// in dielectric loss form one region. Both exterior half-spaces are
+    /// lossless. A slab's `conductivity_s_per_m` must be finite and not
+    /// negative, or the stack is a [`SolveError::InvalidConductivity`]; its
+    /// `loss_tangent`, and `epsilon_r` times it, likewise, or the stack is a
+    /// [`SolveError::InvalidLossTangent`].
     pub fn new(
         stackup: &Stackup,
         top_epsilon_r: f64,
@@ -170,17 +176,19 @@ impl StratifiedMedium {
         let mut slabs: Vec<_> = stackup.dielectrics.iter().enumerate().collect();
         slabs.sort_by(|a, b| a.1.z_bottom_um.total_cmp(&b.1.z_bottom_um));
         let (_, first) = slabs.first().ok_or(SolveError::NoDielectrics)?;
-        let (base, base_sigma, ground) = match backside {
-            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, 0.0, None),
+        let (base, base_sigma, base_loss, ground) = match backside {
+            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, 0.0, 0.0, None),
             Backside::Ground => (
                 first.epsilon_r,
                 first.conductivity_s_per_m,
+                first.epsilon_r * first.loss_tangent,
                 Some(first.z_bottom_um * MICROMETRE),
             ),
         };
         let mut medium = Self {
             eps: vec![base],
             sigma: vec![base_sigma],
+            loss: vec![base_loss],
             bounds: vec![],
             ground,
         };
@@ -191,6 +199,11 @@ impl StratifiedMedium {
             let sigma = slab.conductivity_s_per_m;
             if !(sigma.is_finite() && sigma >= 0.0) {
                 return Err(SolveError::InvalidConductivity(sigma));
+            }
+            let tangent = slab.loss_tangent;
+            let loss = slab.epsilon_r * tangent;
+            if !(loss.is_finite() && tangent >= 0.0) {
+                return Err(SolveError::InvalidLossTangent(tangent));
             }
             let bottom = slab.z_bottom_um * MICROMETRE;
             let top = (slab.z_bottom_um + slab.thickness_um) * MICROMETRE;
@@ -206,49 +219,70 @@ impl StratifiedMedium {
                     });
                 }
             }
-            medium.interface(bottom, slab.epsilon_r, sigma);
+            medium.interface(bottom, slab.epsilon_r, sigma, loss);
             previous_bottom = bottom;
             previous = Some(top);
         }
-        medium.interface(previous.unwrap(), top_epsilon_r, 0.0);
+        medium.interface(previous.unwrap(), top_epsilon_r, 0.0, 0.0);
         Ok(medium)
     }
 
     // Epi and bulk silicon share a permittivity and differ in conductivity
-    // alone, so a face is dropped only when neither changes across it.
-    fn interface(&mut self, z: f64, epsilon: f64, sigma: f64) {
-        if Some(&epsilon) != self.eps.last() || Some(&sigma) != self.sigma.last() {
+    // alone, and two slabs may differ in dielectric loss alone, so a face is
+    // dropped only when none of the three changes across it.
+    fn interface(&mut self, z: f64, epsilon: f64, sigma: f64, loss: f64) {
+        if Some(&epsilon) != self.eps.last()
+            || Some(&sigma) != self.sigma.last()
+            || Some(&loss) != self.loss.last()
+        {
             self.bounds.push(z);
             self.eps.push(epsilon);
             self.sigma.push(sigma);
+            self.loss.push(loss);
         }
     }
 
     /// Whether no region conducts.
-    pub(crate) fn is_lossless(&self) -> bool {
+    pub(crate) fn is_insulating(&self) -> bool {
         self.sigma.iter().all(|&sigma| sigma == 0.0)
     }
 
-    /// The same stack with every conductivity set to zero: the regions an
-    /// electrostatic solve sees, in which neighbors of one permittivity are
-    /// one region whatever they conducted.
+    /// Whether some region has a dielectric loss.
+    pub(crate) fn has_dielectric_loss(&self) -> bool {
+        self.loss.iter().any(|&loss| loss != 0.0)
+    }
+
+    /// Whether every region has a real permittivity at every frequency: none
+    /// conducts and none has a dielectric loss.
+    pub(crate) fn is_lossless(&self) -> bool {
+        self.is_insulating() && !self.has_dielectric_loss()
+    }
+
+    /// The same stack with every conductivity and dielectric loss set to
+    /// zero: the regions an electrostatic solve sees, in which neighbors of
+    /// one permittivity are one region whatever their losses.
     pub(super) fn electrostatic(&self) -> Self {
         let mut medium = Self {
             eps: vec![self.eps[0]],
             sigma: vec![0.0],
+            loss: vec![0.0],
             bounds: vec![],
             ground: self.ground,
         };
         for (i, &z) in self.bounds.iter().enumerate() {
-            medium.interface(z, self.eps[i + 1], 0.0);
+            medium.interface(z, self.eps[i + 1], 0.0, 0.0);
         }
         medium
     }
 
-    /// Relative permittivity and conductivity in S/m of each region, from
-    /// the lowest up.
-    pub(super) fn regions(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
-        self.eps.iter().copied().zip(self.sigma.iter().copied())
+    /// Relative permittivity, conductivity in S/m and dielectric loss `ε''`
+    /// of each region, from the lowest up.
+    pub(super) fn regions(&self) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.eps
+            .iter()
+            .zip(&self.sigma)
+            .zip(&self.loss)
+            .map(|((&eps, &sigma), &loss)| (eps, sigma, loss))
     }
 
     pub(super) fn ground(&self) -> Option<f64> {
@@ -312,8 +346,8 @@ impl StratifiedMedium {
 /// slabs with the same permittivity form a single dielectric region.
 ///
 /// This is the electrostatic solve with the real permittivities. A slab's
-/// conductivity is ignored, and with it a face across which the
-/// conductivity alone changes.
+/// conductivity and dielectric loss are ignored, and with them a face across
+/// which they alone change.
 /// [`solve_admittance`](crate::capacitance::solve_admittance) accounts for
 /// conduction at a positive frequency.
 pub fn solve_stratified(
@@ -954,6 +988,7 @@ mod tests {
     fn medium(bounds: Vec<f64>, eps: Vec<f64>, ground: Option<f64>) -> StratifiedMedium {
         StratifiedMedium {
             sigma: vec![0.0; eps.len()],
+            loss: vec![0.0; eps.len()],
             bounds,
             eps,
             ground,
@@ -1249,6 +1284,7 @@ mod tests {
                             thickness_um,
                             epsilon_r,
                             conductivity_s_per_m,
+                            loss_tangent: 0.0,
                         }
                     },
                 )
@@ -1263,7 +1299,12 @@ mod tests {
         assert_eq!(m.bounds, [3., 5., 6.].map(|z| z * MICROMETRE));
         assert_eq!(
             m.regions().collect::<Vec<_>>(),
-            [(11.9, 1e4), (11.9, 10.), (3.9, 0.), (1., 0.)]
+            [
+                (11.9, 1e4, 0.),
+                (11.9, 10., 0.),
+                (3.9, 0., 0.),
+                (1., 0., 0.)
+            ]
         );
         assert_eq!(m.ground(), Some(0.));
         assert!(!m.is_lossless());
@@ -1272,7 +1313,7 @@ mod tests {
         assert_eq!(insulating.bounds, [5., 6.].map(|z| z * MICROMETRE));
         assert_eq!(
             insulating.regions().collect::<Vec<_>>(),
-            [(11.9, 0.), (3.9, 0.), (1., 0.)]
+            [(11.9, 0., 0.), (3.9, 0., 0.), (1., 0., 0.)]
         );
         assert!(insulating.is_lossless());
 
@@ -1283,7 +1324,7 @@ mod tests {
         assert_eq!(m.bounds, [0., 2. * MICROMETRE]);
         assert_eq!(
             m.regions().collect::<Vec<_>>(),
-            [(11.9, 0.), (11.9, 10.), (11.9, 0.)]
+            [(11.9, 0., 0.), (11.9, 10., 0.), (11.9, 0., 0.)]
         );
         assert!(m.electrostatic().bounds.is_empty());
 
@@ -1293,6 +1334,41 @@ mod tests {
             assert!(
                 matches!(error, SolveError::InvalidConductivity(s) if s.to_bits() == sigma.to_bits()),
                 "{sigma}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slabs_that_differ_in_dielectric_loss_alone_stay_apart() {
+        let slab = |z_bottom_um, loss_tangent| DielectricLayer {
+            z_bottom_um,
+            thickness_um: 1.,
+            epsilon_r: 4.,
+            conductivity_s_per_m: 0.,
+            loss_tangent,
+        };
+        let mut stack = Stackup {
+            dielectrics: vec![slab(0., 0.5), slab(1., 0.25), slab(2., 0.25)],
+            conductors: vec![],
+            vias: vec![],
+            reference_temperature_c: None,
+        };
+        let m = StratifiedMedium::new(&stack, 4., Backside::Ground).unwrap();
+        assert_eq!(m.bounds, [1., 3.].map(|z| z * MICROMETRE));
+        assert_eq!(
+            m.regions().collect::<Vec<_>>(),
+            [(4., 0., 2.), (4., 0., 1.), (4., 0., 0.)]
+        );
+        assert!(m.is_insulating() && m.has_dielectric_loss() && !m.is_lossless());
+        let insulating = m.electrostatic();
+        assert!(insulating.bounds.is_empty() && insulating.is_lossless());
+
+        for tangent in [-1., -1e-300, f64::NAN, f64::INFINITY, f64::MAX] {
+            stack.dielectrics = vec![slab(0., tangent)];
+            let error = StratifiedMedium::new(&stack, 1., Backside::Ground).unwrap_err();
+            assert!(
+                matches!(error, SolveError::InvalidLossTangent(t) if t.to_bits() == tangent.to_bits()),
+                "{tangent}: {error:?}"
             );
         }
     }
