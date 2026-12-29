@@ -85,6 +85,7 @@ fn net(name: &str, nodes: &[&str], connections: Vec<Connection>) -> Net {
 fn design(name: &str, nets: Vec<Net>) -> Design {
     Design {
         name: name.to_string(),
+        comments: Vec::new(),
         nets,
     }
 }
@@ -700,6 +701,52 @@ fn a_small_design_is_written_as_documented() {
              *END\n",
             env!("CARGO_PKG_VERSION")
         )
+    );
+}
+
+#[test]
+fn comments_follow_the_header_and_must_be_lines() {
+    let (network, mut design) = coupled();
+    let plain = write(&network, &design).unwrap();
+    design.comments = vec!["resistances at 125 C (reference 25 C)".to_string()];
+    let text = write(&network, &design).unwrap();
+    // One line after the header, before the blank line of the first block;
+    // the rest of the file is byte for byte the same.
+    let header = "*L_UNIT 1 HENRY\n";
+    let (before, after) = plain.split_once(header).unwrap();
+    assert_eq!(
+        text,
+        format!("{before}{header}// resistances at 125 C (reference 25 C)\n{after}")
+    );
+    round_trip(&network, &design, &text).unwrap();
+    assert_eq!(read(&text).unwrap().header.len(), 15);
+    // Several, in order, as written.
+    design.comments = vec!["one".to_string(), "  two  words ".to_string()];
+    assert!(write(&network, &design)
+        .unwrap()
+        .contains("*L_UNIT 1 HENRY\n// one\n//   two  words \n\n*D_NET n1 "));
+    // A comment that is not a line of the graphic ASCII range and spaces
+    // is refused, the first such one by its index.
+    for (comments, index) in [
+        (vec![""], 0),
+        (vec!["fine", "two\nlines"], 1),
+        (vec!["a tab\t"], 0),
+        (vec!["caf\u{e9}"], 0),
+        (vec!["carriage\r"], 0),
+        (vec!["back\u{8}"], 0),
+    ] {
+        design.comments = comments.into_iter().map(String::from).collect();
+        assert_eq!(
+            fault(&network, &design),
+            Error::InvalidComment { index },
+            "{:?}",
+            design.comments
+        );
+    }
+    assert_eq!(
+        Error::InvalidComment { index: 1 }.to_string(),
+        "comment 1 cannot be written: it must be a line of the graphic ASCII range and spaces, \
+         and not empty"
     );
 }
 

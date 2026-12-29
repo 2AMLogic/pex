@@ -32,8 +32,8 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 |---|---|---|
 | 1. Analytic benchmark harness | Implemented | `pex::benchmarks`, `pex::verify`, [`pex/benchmarks/analytic-rc.json`](pex/benchmarks/analytic-rc.json), #2 |
 | 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate, and the shared dielectric structure file (JSON, format version 1) is read into a stackup together with a process table of conductors and vias. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4, #142 |
-| 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts | `pex::resistance`, #5, #6, #30, #7 |
-| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of the lossless matrix takes a mesh past the dense limit; a conductor marked floating, dummy fill, is eliminated with no net charge in every solve; 3D is not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
+| 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts; held to `geode-fem` conduction references on an L bend, a slotted plate, a taper, an oblique jog, one via and a 2 by 3 via array | `pex::resistance`, #5, #6, #30, #7, #156, #167 |
+| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of either matrix takes a mesh past its dense limit; a conductor marked floating, dummy fill, is eliminated with no net charge in every solve; 3D is not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve, dense or windowed above the dense panel limit, into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86, #119 |
 | 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, its capacitance dense below the panel limit and windowed above it, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117, #141 |
 
@@ -45,19 +45,36 @@ Not yet on `main`, although the README names them:
 - GDS/OASIS and DEF/LEF ingestion (plan item 2, #118 and #120) is not
   started. The `pex` command reads the layout model in its JSON form until
   the readers land.
-- Validation against Magic reference runs
+- Validation against field solutions beyond the cases below
   ([README §Correctness](README.md#correctness)). The only external
   programs the tests call today are ngspice, for the written subcircuits,
-  and OpenSTA, for the written SPEF file. The field solutions of
+  and OpenSTA, for the written SPEF file. One layout on a SKY130 stackup is
+  held to a committed run beside Magic (#175, `pex/tests/magic.rs`), with
+  thin sheets in the slabs; on two couplings cut down to 1 µm, Magic is
+  60 to 62 % under a thick-wall `pex` reference, unexplained. The field
+  solutions of
   `geode-fem` for thick wires, a pair over a ground plane in one and in
   two dielectrics and a pair crossing on two layers, are a committed
   reference the capacitance solve is held to (#91,
   `pex/tests/fixtures/geode-fem.json`); they were solved outside the test
   suite and are agreed with to 1.3 to 2.4 % on the self entries, as far
-  as the reference's mesh error of about 4 % allows. Thin sheets are
-  covered by closed forms and published strip values. Not yet compared
-  with a field solver: conductive substrates, the stackups of a real
-  process, and resistance.
+  as the reference's mesh error of about 4 % allows. The same fixture
+  holds a met1 pair, a met1/met2 crossing and a met1 wire between neighbours
+  on the planar sky130A stack (#155, #162). The stratified solve agrees
+  on every entry within the sum of its panel, mesh and box errors
+  (`cargo test --test geode_fem sky130 -- --nocapture`). Thin sheets are
+  covered by closed forms and published strip values. The direct-current
+  solutions of `geode-fem` for an L bend, a slotted plate, a taper, an
+  oblique jog, one via and a 2 by 3 via array (with its cut currents) are a
+  committed reference the resistance solve is held to (#156, #167, `pex/tests/fixtures/geode-conduction.json`): -0.53 to
+  +0.76 % from the reference, within the sum of the two refinement errors. The
+  `geode eqs` solutions for thick wires over conductive silicon, one trace
+  and a pair with the backside grounded and open, are a committed reference
+  the complex admittance is held to (#186,
+  `cargo test --test geode_admittance`,
+  `pex/tests/fixtures/geode-admittance.json`): every entry of `G` and `C_eff`
+  is within the panel, mesh and box errors, `G` from -4.4 to +8.2 % and
+  `C_eff` from -2.4 to +4.4 % of the reference.
 - [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
   `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
   not exist. Nothing has needed the spec route so far.
@@ -100,10 +117,9 @@ from a file.
 - **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
   fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
-  electrostatic solves (conductive substrates, the stackups of a real
-  process, and a finer reference mesh than the about 4 % of #91) and Magic /
-  ngspice reference runs, plus passivity, conservation, reciprocity and
-  mesh-refinement convergence for every kernel
+  electrostatic solves (finer reference meshes than those of #91 and #186),
+  further Magic / ngspice reference runs, plus passivity, conservation,
+  reciprocity and mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
 - **Remaining resistance work.** Plan item 3 is still marked partially
   implemented; the README's kernel list includes via arrays, and no open

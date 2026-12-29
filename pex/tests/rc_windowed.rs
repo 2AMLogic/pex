@@ -125,6 +125,7 @@ fn window(halo_um: f64, section_um: f64) -> WindowControl {
     WindowControl {
         halo_um,
         section_um,
+        threads: 1,
     }
 }
 
@@ -1068,6 +1069,75 @@ fn the_network_does_not_depend_on_the_order_of_the_shapes_or_of_the_nets() {
     assert!(error <= TOLERANCE, "{error:e}");
     assert_eq!(swapped.solve, first.solve);
     check(&swapped.extraction.network);
+}
+
+#[test]
+fn the_network_and_the_solve_are_the_same_bits_on_every_thread_count() {
+    // Four lines of 4 µm in sections of 1 µm at a halo of 1.5 µm: sixteen
+    // windows, each holding a section and the lines within the halo; the
+    // first three lines are nets and the fourth is held at zero volts. In
+    // one dielectric and in the slabs, zero, two and eight threads give
+    // the network and the solve of one thread, bit for bit: the charges
+    // reach the join in the order of the sections.
+    let panels = thin(bus(4, 4.0, 0.5, 1.0), 0.5);
+    let ids = ids(&[0, 1, 2]);
+    let sheets = sheets(&[0, 1, 2], 4.0, 0.5, 1.0, 1.0);
+    let nets = nets(&ids, &sheets);
+    let control = SolveControl::default();
+    let medium = StratifiedMedium::new(stackup(), 3.0, Backside::Ground).unwrap();
+    let window = |threads| WindowControl {
+        halo_um: 1.5,
+        section_um: 1.0,
+        threads,
+    };
+    for stratified in [false, true] {
+        let run = |threads: usize| {
+            if stratified {
+                extract_windowed_stratified(
+                    &nets,
+                    &panels,
+                    &medium,
+                    &window(threads),
+                    &control,
+                    DBU_UM,
+                )
+            } else {
+                extract_windowed(
+                    &nets,
+                    &panels,
+                    &GROUNDED,
+                    &window(threads),
+                    &control,
+                    DBU_UM,
+                )
+            }
+            .unwrap()
+        };
+        let one = run(1);
+        assert_eq!(one.solve.windows, 16);
+        assert!(!one.solve.complete);
+        sums_to_matrix(&one, &ids);
+        for threads in [0, 2, 8] {
+            let other = run(threads);
+            assert_eq!(
+                bits(&other),
+                bits(&one),
+                "stratified {stratified}, {threads} threads"
+            );
+            assert_eq!(
+                names(&other.extraction.network),
+                names(&one.extraction.network)
+            );
+            assert_eq!(other.extraction.nets, one.extraction.nets);
+            // The solve with the control it was given, threads apart.
+            let mut solve = other.solve.clone();
+            solve.control = one.solve.control;
+            assert_eq!(
+                solve, one.solve,
+                "stratified {stratified}, {threads} threads"
+            );
+        }
+    }
 }
 
 mod multilayer {

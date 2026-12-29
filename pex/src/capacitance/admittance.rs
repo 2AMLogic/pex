@@ -1,4 +1,5 @@
-//! Complex shunt admittance of conductors over conductive dielectric slabs.
+//! Complex shunt admittance of conductors over conductive and lossy
+//! dielectric slabs.
 //!
 //! A silicon substrate is neither an insulator nor a ground plane. A slab
 //! of permittivity `ε` and conductivity `σ` carries the displacement
@@ -11,9 +12,21 @@
 //! ```
 //!
 //! (J. D. Jackson, *Classical Electrodynamics*, 3rd ed., Wiley 1999,
-//! section 7.5, written there for `exp(−iωt)`). [`solve_admittance`]
+//! section 7.5, written there for `exp(−iωt)`). The polarization of a
+//! dielectric may lag the field too, a loss written as the loss tangent
+//! `tan δ = ε'' / ε_r` (the same section), and the two add:
+//!
+//! ```text
+//!   ε̃(ω) / ε₀ = ε_r − j (ε'' + σ / (ω ε₀)),        ε'' = ε_r tan δ.
+//! ```
+//!
+//! `ε''` is taken as constant over frequency, the value the stack gives, so
+//! its conductance grows as `ω` while that of `σ` does not. Such a material
+//! is not causal over all frequencies; give `tan δ` as measured near the
+//! frequency of the solve. [`solve_admittance`]
 //! takes the slabs of a [`StratifiedMedium`], each with the
-//! `conductivity_s_per_m` of its [`crate::stackup::DielectricLayer`], and
+//! `conductivity_s_per_m` and `loss_tangent` of its
+//! [`crate::stackup::DielectricLayer`], and
 //! a frequency in hertz, and returns the admittance matrix of the
 //! conductors
 //!
@@ -65,7 +78,7 @@
 //! divergence theorem give
 //!
 //! ```text
-//!   qᴴ P̃ q = ∫ ε̃* |E|² dV = ∫ ε |E|² dV + j ∫ (σ/ω) |E|² dV,              (4)
+//!   qᴴ P̃ q = ∫ ε̃* |E|² dV = ∫ ε |E|² dV + j ∫ (ε₀ε'' + σ/ω) |E|² dV,     (4)
 //! ```
 //!
 //! a real part in proportion to the stored electric energy and an
@@ -77,7 +90,7 @@
 //! By (3) `C_eff` is therefore positive definite and `G` positive
 //! semidefinite: the network stores energy for every excitation and
 //! generates none. `G` is positive definite when every excitation drives
-//! a field through a conductive slab, as over a grounded lossy substrate.
+//! a field through a conductive or lossy slab, as over a grounded lossy substrate.
 //! A discretisation by charges constant on panels restricts (4) to a
 //! subspace and keeps both properties, as far as the integrals are exact.
 //! The solve checks them on its result and refuses one that breaks them
@@ -95,13 +108,14 @@
 //!
 //! # Zero frequency and lossless stacks
 //!
-//! With every conductivity zero, (1) is real at any frequency. The solve
+//! With every conductivity and loss tangent zero, the permittivities are
+//! real at any frequency. The solve
 //! is then [`solve_stratified`] itself, `C_eff` is its Maxwell matrix bit
 //! for bit and every entry of `G` is exactly zero.
 //!
 //! At `frequency_hz = 0` the result is the same electrostatic matrix of
 //! the real permittivities, with `G` exactly zero, whatever the slabs
-//! conduct. That is the limit `ω → ∞` of `C_eff`, where displacement
+//! conduct or lose. That is the limit `ω → ∞` of `C_eff`, where displacement
 //! current swamps conduction, and it is *not* the limit `ω → 0⁺` of (2).
 //! A conductive solve at DC obeys `∇·(σ ∇φ) = 0` inside a conductive
 //! slab, which then holds no field of its own: a grounded substrate acts
@@ -147,7 +161,9 @@
 //! charges and must meet [`SolveControl::potential_tolerance`], with up
 //! to [`SolveControl::max_refinements`] steps of iterative refinement,
 //! exactly as in the real solve. The matrix holds two doubles per pair of
-//! panels, so a mesh above 5792 panels is a [`SolveError::TooManyPanels`].
+//! panels, so a mesh above 5792 panels is a [`SolveError::TooManyPanels`];
+//! [`solve_windowed_admittance`](crate::capacitance::solve_windowed_admittance) takes
+//! such a mesh window by window.
 //!
 //! # Verification
 //!
@@ -207,17 +223,122 @@
 //! Every solve in the table also passes the passivity checks above. The
 //! figures at 1.5 THz test the formulas far above relaxation; the
 //! quasi-static model itself does not hold for a real wafer there.
+//!
+//! *Dielectric loss.* `cargo test --test capacitance dielectric_loss --
+//! --nocapture` reproduces these with the default [`SolveControl`], on the
+//! guarded electrode above at 34 panels over a grounded backside with air
+//! above. One 1 µm slab of ε_r 3.9, `(σ in S/m, tan δ)` of `(0, 0.02)`,
+//! `(0.5, 0)`, `(0.5, 0.02)` and `(0, 2)`, at 0.1, 1, 10 and 100 GHz:
+//! `G` is within 4.3e-5 of `ω C₀ ε_r tan δ + σ A / d` and `C_eff` within
+//! 5.6e-5 of `C₀ ε_r`, with `C₀ = ε₀ A / d` and `A` to mid-gap. Two slabs,
+//! 2 µm of ε_r 7 and `tan δ` 0.3 under 1 µm of ε_r 3.9 and `tan δ` 0.01, at
+//! 0.1 and 10 GHz: (5) with complex permittivities, `G` within 1.1e-4 and
+//! `C_eff` within 6.1e-5. On the three ports of the table with a different
+//! `tan δ` in each slab, at 0.1 and 10 GHz, the windowed solve with a halo
+//! that takes everything agrees with the dense one within 1e-9 of
+//! `√(M[i][i] M[j][j])` for `M` either matrix. These are checks against
+//! one-dimensional closed forms and between the two solves; no field solver
+//! has been run with a dielectric loss.
+//!
+//! # Field-solver reference
+//!
+//! `cargo test --test geode_admittance -- --nocapture` compares `G` and
+//! `C_eff` with `geode-fem` field solutions for thick conductors, which
+//! the plate fixtures above do not cover: fringing and lateral coupling
+//! through the substrate. The reference is
+//! `pex/tests/fixtures/geode-admittance.json`, solved with `geode eqs`
+//! 0.10.0 (`2241f4cb7492`, complex block, direct LU) on Gmsh 5.0.0
+//! tetrahedral meshes by `scripts/geode-admittance-reference.py`; the test
+//! calls neither program.
+//!
+//! *Cases.* Wires 10 by 1 by 0.5 µm, their bottom faces 0.5 µm above
+//! 4 µm of silicon (`ε_r` 11.9), in oxide (`ε_r` 3.9). *Trace:* one wire,
+//! 100 S/m, grounded backside. *Pair:* two wires 1 µm apart, 10 S/m, over
+//! a grounded backside and over an open one with air below the silicon.
+//! Each at 0.01, 1 and 100 times `f_p = σ / (2π (ε_si + ε_ox d_si / d_ox))`
+//! with `d_ox` 0.5 µm, the pole of (5): 41.7 GHz at 100 S/m and 4.17 GHz at
+//! 10 S/m.
+//!
+//! *Meshes and boxes.* Element sizes on the conductors of 0.4, 0.2 and
+//! 0.1 µm (trace) and 0.5, 0.25 and 0.125 µm (pair), every other size in
+//! proportion. Grounded backside: side and top walls 8 and 12 µm from the
+//! wires, grounded and natural, the backside contact at zero. Open
+//! backside: every wall grounded, at 200 µm, 2 mm, 20 mm and 200 mm, the
+//! element size growing with distance; the lowest frequency needs
+//! millimetres. *Panels:* cells of at most 2 µm graded once and twice
+//! towards every edge; `pex` values are those of the second.
+//!
+//! The reference value is a Richardson extrapolation in the mesh, the
+//! mean of the two wall conditions or the 20 mm value moved to the 200 mm
+//! box. Its mesh error is the last change of the series; a `*` marks a
+//! series that does not converge regularly, not extrapolated, with the
+//! larger of its two changes as the error. The box error is the larger of
+//! the half-difference of the wall conditions and the near-to-far change,
+//! or the 20 to 200 mm step. The panel error is twice the change between
+//! gradings. The difference must be within the sum of the three errors.
+//! Each panel error must also stay below a fixed limit from the PEX-only
+//! refinement study in `pex/tests/geode_admittance.rs`, so a faulty fine
+//! solve cannot raise its own allowance. One coupling of each symmetric
+//! pair is listed. Errors and differences are percentages of the reference
+//! value.
+//!
+//! | Case | `f / f_p` | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
+//! |------|-----------|-------|-------|-------------|------------|-------------|------------|-----------|
+//! | Trace | 0.01 | `G` self, nS | 8.9859 | 9.2239 | −2.6 % | 2.4 % | 3.8 % | 2.1 % |
+//! | Trace | 0.01 | `C` self, fF | 1.9577 | 1.9760 | −0.9 % | 1.5 % | 3.9 % | 0.4 % |
+//! | Trace | 1 | `G` self, µS | 70.0459 | 71.7772 | −2.4 % | 2.2 % | 3.9 % | 2.4 % |
+//! | Trace | 1 | `C` self, fF | 1.8159 | 1.8293 | −0.7 % | 1.4 % | 4.0 % | 0.6 % |
+//! | Trace | 100 | `G` self, µS | 323.2240 | 330.0740 | −2.1 % | 1.7 % | 4.5 % | 5.2 % |
+//! | Trace | 100 | `C` self, fF | 1.3099 | 1.3116 | −0.1 % | 1.2 % | 4.0 % | 2.2 % |
+//! | Pair, grounded | 0.01 | `G` self, nS | 0.7787 | 0.8132 | −4.2 % | 2.2 % | 18.7 % \* | 1.4 % |
+//! | Pair, grounded | 0.01 | `G` coupling, nS | 0.3614 | 0.3764 | −4.0 % | 2.5 % | 2.9 % | 3.1 % |
+//! | Pair, grounded | 0.01 | `C` self, fF | 2.0274 | 2.0610 | −1.6 % | 1.6 % | 5.2 % | 0.3 % |
+//! | Pair, grounded | 0.01 | `C` coupling, fF | −0.3037 | −0.3171 | +4.2 % | 2.7 % | 8.3 % | 1.4 % |
+//! | Pair, grounded | 1 | `G` self, µS | 5.8955 | 6.1525 | −4.2 % | 2.0 % | 15.6 % \* | 1.5 % |
+//! | Pair, grounded | 1 | `G` coupling, µS | 2.4278 | 2.5278 | −4.0 % | 2.1 % | 3.0 % | 3.5 % |
+//! | Pair, grounded | 1 | `C` self, fF | 1.9011 | 1.9386 | −1.9 % | 1.5 % | 5.3 % | 0.3 % |
+//! | Pair, grounded | 1 | `C` coupling, fF | −0.3702 | −0.3862 | +4.1 % | 2.7 % | 7.3 % | 1.5 % |
+//! | Pair, grounded | 100 | `G` self, µS | 26.0144 | 27.1983 | −4.4 % | 1.5 % | 5.8 % \* | 2.6 % |
+//! | Pair, grounded | 100 | `G` coupling, µS | 5.4540 | 5.6888 | −4.1 % | 1.2 % | 2.9 % | 9.8 % |
+//! | Pair, grounded | 100 | `C` self, fF | 1.4910 | 1.5279 | −2.4 % | 1.5 % | 5.2 % | 1.0 % |
+//! | Pair, grounded | 100 | `C` coupling, fF | −0.4868 | −0.5091 | +4.4 % | 2.4 % | 6.2 % | 2.5 % |
+//! | Pair, open | 0.01 | `G` self, nS | 5.8025 | 5.9821 | −3.0 % | 2.6 % | 5.9 % | 0.6 % |
+//! | Pair, open | 0.01 | `G` coupling, nS | 5.3420 | 5.4692 | −2.3 % | 2.7 % | 5.8 % | 0.3 % |
+//! | Pair, open | 0.01 | `C` self, fF | 2.0219 | 2.0447 | −1.1 % | 1.6 % | 4.7 % | 0.0 % |
+//! | Pair, open | 0.01 | `C` coupling, fF | −0.3091 | −0.3180 | +2.8 % | 2.8 % | 8.4 % | 0.0 % |
+//! | Pair, open | 1 | `G` self, µS | 6.9443 | 7.0480 | −1.5 % | 1.5 % | 5.0 % | 0.1 % |
+//! | Pair, open | 1 | `G` coupling, µS | 3.1926 | 3.2374 | −1.4 % | 1.0 % | 1.7 % \* | 0.2 % |
+//! | Pair, open | 1 | `C` self, fF | 1.5775 | 1.5940 | −1.0 % | 1.4 % | 4.4 % | 0.0 % |
+//! | Pair, open | 1 | `C` coupling, fF | −0.6856 | −0.6971 | +1.6 % | 2.4 % | 6.7 % | 0.1 % |
+//! | Pair, open | 100 | `G` self, µS | 19.0830 | 19.3769 | −1.5 % | 1.3 % | 5.0 % | 0.1 % |
+//! | Pair, open | 100 | `G` coupling, µS | −1.6851 | −1.8348 | +8.2 % | 5.0 % | 24.1 % | 0.2 % |
+//! | Pair, open | 100 | `C` self, fF | 1.2864 | 1.2975 | −0.9 % | 1.5 % | 4.3 % | 0.0 % |
+//! | Pair, open | 100 | `C` coupling, fF | −0.6728 | −0.6817 | +1.3 % | 2.2 % | 5.7 % | 0.1 % |
+//!
+//! As found, every entry of `G` and `C_eff` at every frequency is within
+//! its bound, the largest at 0.49 of it. `pex` is 0.1 to 4.4 % under the
+//! reference in magnitude on the self entries, and within 4.4 % on the
+//! couplings except the open pair's negative `G` coupling at `100 f_p`,
+//! 8.2 % from a reference uncertain by 24 %. The bounds are set by the
+//! mesh error of the reference, so the comparison does not state agreement
+//! below those percentages. A substrate conductivity three times too high,
+//! and a frequency three times too high, are each refused at `f_p`.
+//!
+//! Each `pex` matrix is reciprocal and passive. At `f_p` the trace's
+//! network, played back by [`write_rc_subckt`](crate::spice::write_rc_subckt),
+//! matches `Y` in `ngspice`; the pair has a positive mutual conductance and
+//! the writer refuses it as [`Error::NegativeBranch`](crate::spice::Error).
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
-    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, PanelMesh, Rules,
-    SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
+    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, Facet, Maxwell,
+    PanelMesh, Rules, SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
 };
 use std::ops::{Add, Div, Mul, Sub};
 
 /// Largest mesh one complex dense solve takes. The matrix holds two
 /// doubles per pair of panels, 512 MiB at this limit.
-const MAX_COMPLEX_PANELS: usize = 5792;
+pub(crate) const MAX_COMPLEX_PANELS: usize = 5792;
 
 /// The conductance matrix may fall short of positive semidefinite by this
 /// fraction of `ω` times the largest diagonal entry of `C_eff`, the
@@ -226,9 +347,9 @@ const PASSIVITY_FLOOR: f64 = 1e-6;
 
 /// A complex number in Cartesian form.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Complex {
-    pub(super) re: f64,
-    pub(super) im: f64,
+pub(crate) struct Complex {
+    pub(crate) re: f64,
+    pub(crate) im: f64,
 }
 
 impl Add for Complex {
@@ -332,12 +453,12 @@ pub struct Admittance {
     /// The frequency of the solve in hertz.
     pub frequency_hz: f64,
     /// Conductance matrix `G = Re Y` in siemens. Exactly zero in every
-    /// entry at zero frequency and when no slab conducts.
+    /// entry at zero frequency and when no slab conducts or has a loss.
     pub conductance: Vec<Vec<f64>>,
     /// Capacitance matrix `C_eff = Im Y / ω` in farads: `capacitance[i][j]`
     /// is the charge on conductor `i`, in phase with one volt on conductor
     /// `j`, every other conductor and the reference at zero. At zero
-    /// frequency, and when no slab conducts, the electrostatic Maxwell
+    /// frequency, and when no slab conducts or has a loss, the electrostatic Maxwell
     /// matrix of the real permittivities.
     pub capacitance: Vec<Vec<f64>>,
 }
@@ -387,20 +508,76 @@ fn failing_pivot(matrix: &[Vec<f64>], shift: f64, floor: f64) -> Option<f64> {
     None
 }
 
+/// The complex symmetric Galerkin potential matrix of `facets` in the slabs
+/// of `kernel`, each pair integrated once, and factored as `L D Lᵀ`: the
+/// upper triangle with `L` below it, and `D`.
+pub(super) fn assembled_complex(
+    facets: &[Facet],
+    kernel: &mut Kernel<'_, Complex>,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<(Vec<Complex>, Vec<Complex>), SolveError> {
+    let count = facets.len();
+    let mut matrix = vec![Complex::ZERO; count * count];
+    for first in 0..count {
+        for second in first..count {
+            let value = kernel
+                .integral(&facets[first], &facets[second], rules, control)
+                .ok()
+                .filter(|value| value.modulus().is_finite())
+                .ok_or(SolveError::IntegralNotConverged { first, second })?;
+            matrix[first * count + second] = value;
+        }
+    }
+    let diagonal =
+        factor_ldl(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    Ok((matrix, diagonal))
+}
+
+/// The complex permittivity of every region of `medium` at the positive
+/// angular frequency `omega`, relative to vacuum; `None` when one overflows.
+pub(super) fn permittivities(medium: &StratifiedMedium, omega: f64) -> Option<Vec<Complex>> {
+    let eps: Vec<Complex> = medium
+        .regions()
+        .map(|(epsilon_r, sigma, loss)| Complex {
+            re: epsilon_r,
+            im: -sigma / (omega * EPSILON_0) - loss,
+        })
+        .collect();
+    eps.iter().all(|e| e.modulus().is_finite()).then_some(eps)
+}
+
+/// The passivity checks of the [module](self#reciprocity-and-passivity): the
+/// failing pivot of `C_eff` as `(false, pivot)`, or of `G` as `(true,
+/// pivot)`; `None` for matrices of a passive network.
+pub(super) fn not_passive(
+    capacitance: &[Vec<f64>],
+    conductance: &[Vec<f64>],
+    omega: f64,
+) -> Option<(bool, f64)> {
+    if let Some(value) = failing_pivot(capacitance, 0.0, PIVOT_FLOOR) {
+        return Some((false, value));
+    }
+    let largest = (0..capacitance.len())
+        .map(|i| capacitance[i][i])
+        .fold(0.0, f64::max);
+    failing_pivot(conductance, PASSIVITY_FLOOR * omega * largest, 0.0).map(|value| (true, value))
+}
+
 /// Solves the admittance matrix `Y = G + jω C_eff` of the conductors of
 /// `panels` in the layered `medium` at `frequency_hz` hertz, under the
 /// time dependence `exp(jωt)`.
 ///
-/// Each conductive slab enters with the complex permittivity
-/// `ε − jσ/ω`; the module documentation gives the model, its units and
-/// its checks. With every conductivity zero the solve is
+/// Each slab enters with the complex permittivity
+/// `ε − jε₀ε'' − jσ/ω`; the module documentation gives the model, its units
+/// and its checks. With every conductivity and loss tangent zero the solve is
 /// [`solve_stratified`] and `G` is exactly zero. At zero frequency it is
 /// the same electrostatic solve of the real permittivities, which is not
 /// the limit of a conductive solve at DC.
 ///
 /// A panel may lie on a face between slabs or end there. A panel that
 /// straddles a face where the permittivity or, at a positive frequency,
-/// the conductivity changes must be split by the caller.
+/// the conductivity or loss tangent changes must be split by the caller.
 ///
 /// # Errors
 ///
@@ -409,7 +586,7 @@ fn failing_pivot(matrix: &[Vec<f64>], shift: f64, floor: f64) -> Option<f64> {
 /// the complex permittivity of a conductive slab overflows. Everything
 /// [`solve_stratified`] refuses is refused here, floating conductors
 /// included, a mesh above 5792 panels at a positive frequency over a
-/// conductive slab among it. A result that is not passive is a
+/// conductive or lossy slab among it. A result that is not passive is a
 /// [`SolveError::NotPassive`].
 pub fn solve_admittance(
     panels: &PanelMesh,
@@ -417,30 +594,61 @@ pub fn solve_admittance(
     frequency_hz: f64,
     control: &SolveControl,
 ) -> Result<Admittance, SolveError> {
+    solve_admittance_charges(panels, medium, frequency_hz, control).map(|solve| solve.admittance)
+}
+
+/// The result of [`solve_admittance_charges`]: the [`Admittance`] and the
+/// charge of every panel behind it, which
+/// [`rc::extract_multilayer_admittance`](crate::rc::extract_multilayer_admittance)
+/// spreads along the nets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmittanceCharges {
+    /// The conductor-level admittance, as [`solve_admittance`] gives it.
+    pub admittance: Admittance,
+    /// `C_eff` and `Re q`, the panel charges in phase with the excitations.
+    pub(crate) capacitance: Maxwell,
+    /// `G` in the place of the matrix and `−ω Im q`, the conduction current
+    /// of every panel, in siemens in the place of the charges.
+    pub(crate) conductance: Maxwell,
+}
+
+/// [`solve_admittance`] that keeps the charge of every panel.
+///
+/// # Errors
+///
+/// As [`solve_admittance`].
+pub fn solve_admittance_charges(
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    control: &SolveControl,
+) -> Result<AdmittanceCharges, SolveError> {
     if !(frequency_hz.is_finite() && frequency_hz >= 0.0) {
         return Err(SolveError::InvalidFrequency(frequency_hz));
     }
     if frequency_hz == 0.0 || medium.is_lossless() {
         let maxwell = solve_stratified(panels, medium, control)?;
-        let ports = maxwell.conductors.len();
-        return Ok(Admittance {
-            conductors: maxwell.conductors,
-            frequency_hz,
-            conductance: vec![vec![0.0; ports]; ports],
-            capacitance: maxwell.matrix,
+        let mut conductance = maxwell.clone();
+        for row in conductance
+            .matrix
+            .iter_mut()
+            .chain(&mut conductance.charges)
+        {
+            row.fill(0.0);
+        }
+        return Ok(AdmittanceCharges {
+            admittance: Admittance {
+                conductors: maxwell.conductors.clone(),
+                frequency_hz,
+                conductance: conductance.matrix.clone(),
+                capacitance: maxwell.matrix.clone(),
+            },
+            capacitance: maxwell,
+            conductance,
         });
     }
     let omega = 2.0 * PI * frequency_hz;
-    let eps: Vec<Complex> = medium
-        .regions()
-        .map(|(epsilon_r, sigma)| Complex {
-            re: epsilon_r,
-            im: -sigma / (omega * EPSILON_0),
-        })
-        .collect();
-    if eps.iter().any(|e| !e.modulus().is_finite()) {
-        return Err(SolveError::InvalidFrequency(frequency_hz));
-    }
+    let eps = permittivities(medium, omega).ok_or(SolveError::InvalidFrequency(frequency_hz))?;
     let (facets, _) = validated(
         panels,
         control,
@@ -451,22 +659,9 @@ pub fn solve_admittance(
     let count = facets.len();
     let conductors = panels.conductors.len();
 
-    // The complex symmetric Galerkin integrals, each pair once.
     let rules = Rules::new();
     let mut kernel = Kernel::new(medium, eps, &facets);
-    let mut matrix = vec![Complex::ZERO; count * count];
-    for first in 0..count {
-        for second in first..count {
-            let value = kernel
-                .integral(&facets[first], &facets[second], &rules, control)
-                .ok()
-                .filter(|value| value.modulus().is_finite())
-                .ok_or(SolveError::IntegralNotConverged { first, second })?;
-            matrix[first * count + second] = value;
-        }
-    }
-    let diagonal =
-        factor_ldl(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    let (matrix, diagonal) = assembled_complex(&facets, &mut kernel, &rules, control)?;
 
     // The permittivities are relative, so charge is density times 4π ε₀.
     let scale = 4.0 * PI * EPSILON_0;
@@ -489,6 +684,7 @@ pub fn solve_admittance(
     let rows = panels.rows();
     let held: Vec<usize> = (0..conductors).filter(|&c| rows[c].is_some()).collect();
     let mut columns = Vec::with_capacity(held.len());
+    let mut charges = Vec::with_capacity(held.len());
     for &excited in &held {
         let rhs: Vec<Complex> = panels
             .panels
@@ -513,10 +709,16 @@ pub fn solve_admittance(
             |rhs| substitute_ldl(&matrix, &diagonal, count, rhs),
         )?;
         let mut sums = vec![Complex::ZERO; conductors];
-        for ((panel, facet), &x) in panels.panels.iter().zip(&facets).zip(&density) {
-            sums[panel.conductor] = sums[panel.conductor] + x * (scale * facet.area);
+        let charge: Vec<Complex> = density
+            .iter()
+            .zip(&facets)
+            .map(|(&x, facet)| x * (scale * facet.area))
+            .collect();
+        for (panel, &q) in panels.panels.iter().zip(&charge) {
+            sums[panel.conductor] = sums[panel.conductor] + q;
         }
         columns.push(sums);
+        charges.push(charge);
     }
     let ports = held.len();
     // Y = jω C̃: the charge in phase is C_eff and the charge that lags by
@@ -538,24 +740,30 @@ pub fn solve_admittance(
         .map(|row| row.iter().map(|c| omega * c).collect())
         .collect();
 
-    if let Some(value) = failing_pivot(&capacitance, 0.0, PIVOT_FLOOR) {
-        return Err(SolveError::NotPassive {
-            conductance: false,
-            value,
-        });
+    if let Some((conductance, value)) = not_passive(&capacitance, &conductance, omega) {
+        return Err(SolveError::NotPassive { conductance, value });
     }
-    let largest = (0..ports).map(|i| capacitance[i][i]).fold(0.0, f64::max);
-    if let Some(value) = failing_pivot(&conductance, PASSIVITY_FLOOR * omega * largest, 0.0) {
-        return Err(SolveError::NotPassive {
-            conductance: true,
-            value,
-        });
-    }
-    Ok(Admittance {
-        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
-        frequency_hz,
-        conductance,
-        capacitance,
+    let conductors: Vec<String> = held.iter().map(|&c| panels.conductors[c].clone()).collect();
+    let panel_charges = |matrix: &[Vec<f64>], part: &dyn Fn(Complex) -> f64| {
+        Maxwell::of_mesh(
+            panels,
+            conductors.clone(),
+            matrix.to_vec(),
+            charges
+                .iter()
+                .map(|column| column.iter().map(|&q| part(q)).collect())
+                .collect(),
+        )
+    };
+    Ok(AdmittanceCharges {
+        capacitance: panel_charges(&capacitance, &|q| q.re),
+        conductance: panel_charges(&conductance, &|q| -omega * q.im),
+        admittance: Admittance {
+            conductors,
+            frequency_hz,
+            conductance,
+            capacitance,
+        },
     })
 }
 

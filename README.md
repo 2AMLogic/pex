@@ -38,7 +38,7 @@ pins of a layout drawn against a stackup into nets with their sheets, and
 `pex::pipeline` takes a layout model and a stackup through all of it to a
 reduced RC network, a SPEF file, a SPICE `.subckt` and a JSON summary; the
 `pex` command runs that pipeline on the layout in its JSON form or read
-from a binary GDSII stream:
+from a binary GDSII or OASIS stream:
 
 ```sh
 pex --layout layout.json --stackup stackup.json \
@@ -50,19 +50,95 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
-`pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
-the JSON layout format. For a `.gds` file, [`pex::gds`](pex/src/gds.rs)
-reads a binary GDSII stream into the same model. The layer map identifies
-via and label layers. Label text on metal names the net and binds its port.
-The map can also select a cell and a window. The reader reports unmapped
-geometry by layer and datatype. Other layout filenames select JSON input.
-The `--layer-map`, `--cell` and `--window` options apply only to GDSII.
+`--refine <n>` also extracts at `n` finer meshes, each with every cell cut in
+two along each axis, and writes to the `--json` summary how much every net's
+capacitances and resistances changed between the two finest.
+`--refine-target <fraction>` refines until the largest change is within the
+fraction, or writes nothing and fails before a mesh above `--max-panels`
+(32768) is solved. The files are those of the finest mesh. A change is not a
+bound on the error: on the parallel-plate benchmark the capacitance changes by
+up to twenty times less than it is off. The rules and the measured table are in
+[`pex::pipeline`](pex/src/pipeline.rs) under *Refinement*.
 
-The pipeline solves capacitance in one dense solve up to 8192 panels.
+`--corners <file> --corner <name>` extracts at a process corner: see
+[Process corners](#process-corners). `pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
+the JSON layout format. [`pex::oasis`](pex/src/oasis.rs) recognizes an OASIS
+1.0 file by its 13-byte signature, including when its filename ends in
+`.gds`. Other `.gds` files use [`pex::gds`](pex/src/gds.rs). Other inputs
+use JSON. Both stream formats accept the same `--layer-map`, `--cell` and
+`--window`. The map identifies vias, fill and label layers. Label text on
+metal names the net and binds its port. The reader reports unmapped geometry
+by layer and datatype.
+
+A `PATH` of either format may run at any slope. It is stroked into one
+polygon on the database grid. The offsets of an oblique segment are
+rounded to the nearest database unit. Axis-aligned and 45 degree edges
+keep their slopes through joints. A turn beyond 120 degrees is bevelled.
+A GDSII round end is approximated by half an octagon. Rounding its
+vertices can exclude a label just inside the ideal semicircle. A path
+that doubles back or folds over itself is refused. An oblique outline
+overlaps other shapes only where their edges cross on the grid, and takes
+the etch bias of its layer as any outline does. [`pex::gds`](pex/src/gds.rs)
+has the rules.
+
+The OASIS reader accepts rectangles, polygons, paths, trapezoids, texts,
+placements and all repetition types. A circle or extension record gives a
+named error. A file and its cumulative inflated data are each limited to
+1 GiB. One compressed block may expand to at most 256 MiB and 1024 times
+its compressed size. Compressed blocks cannot nest. The parser limits the
+decoded library to 2^20 elements after repetitions, 2^24 points and 1 GiB
+of materialized names. It tracks up to 2^20 distinct forward references to
+property names and strings. The layer map's `expansion_limit` separately bounds
+placed elements and instances in the selected cell (default 2^20). The
+shared hierarchy walk uses an explicit stack and detects cycles.
+
+To read the dielectric layers from a shared v1 structure JSON file, pass
+it with `--structure`. The accompanying `--stackup` is a native process
+table with its usual `conductors` and `vias` arrays and an empty top-level
+`dielectrics` array (`dielectrics = []` in TOML or `"dielectrics": []` in
+JSON). For example, to place a grounded backside 4 µm below the top of
+an open substrate and write a SPEF file, run
+
+```sh
+pex --layout layout.json --structure structure.json --stackup process.toml \
+    --substrate-depth 4 --stratified --backside ground --spef out.spef
+```
+
+When the bottom layer omits `thickness`, supply a finite positive depth
+`d` in micrometres with `--substrate-depth`. The layer spans `z = −d` to
+`z = 0`. When the bottom layer specifies a thickness, it
+starts at zero and the reader ignores the depth option. The solve options
+`--backside`, `--open-epsilon-r` and `--top-epsilon-r` select the exterior
+media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
+is treated as nonconducting and named on stderr and in the JSON warnings.
+
+Extraction is electrostatic by default, and warns `conductivity_ignored`
+when a slab conducts, or `dielectric_loss_ignored` when a slab has a
+dielectric loss (`loss_tangent` or `epsilon_r_loss` in a stackup document, a
+negative `eps_r` imaginary part in a structure file). `--frequency <Hz>` with
+`--stratified` includes the conductivity and the loss at that frequency: the SPICE and JSON outputs then carry metal
+resistances, capacitances and substrate conductances, a narrowband network.
+SPEF has no record for those conductances, so `--spef` fails and no output
+is written; extract without `--frequency` for a timing SPEF. A negative
+branch is refused: between two wires above a grounded lossy substrate the
+conductance branch is negative, and such a pair has no passive network
+unless the metal or a contact touches the conducting slab
+(`pex/tests/narrowband.rs`). The complex solve is dense up to 5792 panels and
+window by window above that (`pex::capacitance::windowed`, *Conducting
+slabs*). Substrate coupling reaches farther than oxide coupling: the halo must
+grow with the depth to the substrate's ground, and over a substrate with none
+no short halo is accurate. A coupling the halo drops has no branch, so it is
+also not checked for a negative one.
+
+The pipeline solves electrostatic capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
 run the windowed solver below the limit too. The JSON summary records
-which solver ran and what the windowed solve dropped.
+which solver ran and what the windowed solve dropped. `--threads` sets
+how many threads solve the windows: one by default, which starts no
+thread; the files are the same bytes at any count, and no more threads
+are started than there are windows (`pex::capacitance::windowed`,
+*Threads*).
 
 A shape marked `"floating": true` in the JSON layout, or drawn on a pair
 the layer map names a fill layer (`"fill": [{ "gds_layer": 68,
@@ -73,6 +149,61 @@ the summary counts it under `floating`, naming the pieces a window cut.
 bounds float as well. Without either, such metal is held at zero volts as
 before. A layout without floating shapes produces the same SPEF, SPICE and
 JSON files byte for byte.
+
+A stackup may give a reference temperature (`reference_temperature_c`, in
+degrees Celsius) and, on each conductor and via layer, a linear `tc1` and
+a quadratic `tc2` temperature coefficient. `--temperature <C>` scales
+every sheet and cut resistance of a layer that carries a coefficient to
+C degrees Celsius as `R_ref · (1 + tc1 · ΔT + tc2 · ΔT²)`, before anything
+is meshed; the capacitance does not change. A layer without a coefficient
+keeps its resistance and is named in a warning, and a coefficient with no
+reference temperature is refused. The JSON summary records the
+temperature under `temperature` and the SPEF file carries it as a
+comment. Without `--temperature` the files are byte for byte as before.
+
+### Process corners
+
+A corner file, TOML or JSON, names corners and, per layer, replaces or
+scales thickness, sheet resistance, resistance per cut and permittivity of
+one stackup. Conductors are referred to by name, vias by `lower` and
+`upper`, and dielectrics, which have no name, by their position in
+`dielectrics`, from 0:
+
+```toml
+[[corners]]
+name = "cworst"
+
+[[corners.dielectrics]]
+index = 0
+thickness_scale = 0.9
+epsilon_r_scale = 1.05
+
+[[corners.conductors]]
+layer = "M1"
+thickness_scale = 1.1
+sheet_resistance_scale = 0.9
+
+[[corners.vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 4.0
+```
+
+```sh
+pex --layout layout.json --stackup stackup.toml \
+    --corners corners.toml --corner cworst \
+    --stratified --spef cworst.spef --json cworst.json --max-edge 1 --max-cell 1000
+```
+
+A dielectric whose thickness changes moves every height at or above its top
+face by the difference, keeps heights below its bottom face and keeps the
+fraction of a height inside it. A conductor whose thickness changes keeps
+its bottom face and moves nothing. `--temperature` scales the resistances
+the corner gives. Under `--epsilon-r`, which reads no slab, a corner with a
+`dielectrics` entry is refused. The JSON summary and the SPEF file name the
+corner; without `--corner` the files are byte for byte as before. The rules
+are in [`pex::stackup::corner`](pex/src/stackup/corner.rs), and
+`cargo test --test corner` checks them.
 
 ## Why build this
 
@@ -105,18 +236,20 @@ geometry, dielectric stackup descriptions, and
    values.
 2. **Stackup and geometry model (partially implemented).** Validated TOML and
    JSON stackups describe planar dielectric layers, conductor thickness, sheet
-   resistance, etch bias and via cuts. The shared structure file (JSON,
+   resistance, etch bias, via cuts and their temperature coefficients. The
+   shared structure file (JSON,
    format version 1) supplies the dielectric layers while the process table
-   supplies the conductors and vias. `pex::gds` reads binary GDSII into the
-   layout model with a layer map. OASIS and DEF/LEF ingestion remain planned.
+   supplies the conductors and vias. `pex::gds` and `pex::oasis` read GDSII
+   and OASIS into the layout model with a shared layer map. DEF/LEF ingestion
+   remains planned.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.
 4. **2.5D and 3D capacitance extractor (partially implemented).** The panel
    solver handles planar stacks with an open or grounded backside: Maxwell
    capacitance between lossless slabs, and frequency-dependent admittance once
-   a slab conducts. A windowed solve takes a lossless Maxwell matrix past the
-   dense panel limit, dropping and reporting coupling beyond a halo; it holds
+   a slab conducts or has a dielectric loss. A windowed solve takes either matrix past its dense panel
+   limit, dropping and reporting coupling beyond a halo; it holds
    every conductor at a potential unless it is marked floating: dummy fill
    carries no net charge instead, every solve eliminates it, in a window
    through the panels the window holds, and it has no row or column.
@@ -147,6 +280,7 @@ geometries, solver settings, references, and results are in the
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
+One layout has been compared with Magic, below.
 
 `cargo test --test geode_fem -- --nocapture` compares the capacitance solve
 with `geode-fem` field solutions for conductors of finite thickness, the
@@ -161,11 +295,77 @@ entry agrees within the sum of the panel error and the reference's mesh and
 box error: `pex` is 1.3 to 2.4 % under the reference on the self entries,
 where the mesh error of the reference is 3.6 to 4.0 %, and two negative
 controls, one uniform dielectric for the stratified pair and the layers'
-heights exchanged for the crossing wires, are refused. The table and how
-each error is derived are in the documentation of
-[`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates, the stackups of a real process, resistance,
-and Magic reference runs.
+heights exchanged for the crossing wires, are refused.
+
+The same test checks three geometries on the planar sky130A stack. Two
+met1 wires run side by side, met2 crosses met1, and a met1 wire runs
+between two met1 neighbours. Both solvers take wire heights and film
+permittivities from the [SKY130 stackup](pex/tests/fixtures/sky130-stackup.toml),
+which includes li1 through met5. The reference's mesh and box errors sum to
+1.19–1.94 % on the seven self entries and 2.25–3.73 % on the couplings.
+Every entry agrees within its reference error plus its panel error. The
+largest difference is 1.78 % on the coupling between the two outer wires.
+The tables, solver settings and per-entry error estimates are in
+[`pex::capacitance`](pex/src/capacitance.rs).
+
+`cargo test --test geode_admittance -- --nocapture` compares the conductance
+and effective capacitance of `solve_admittance` with `geode eqs` solutions
+for thick wires over conductive silicon, at 0.01, 1 and 100 times the pole of
+the substrate under the wires: one 10 by 1 by 0.5 µm trace (100 S/m,
+grounded backside), and a pair 1 µm apart (10 S/m, backside grounded and
+open). The committed fixture is `pex/tests/fixtures/geode-admittance.json`,
+from `scripts/geode-admittance-reference.py`. Every self and mutual entry of
+both matrices is within the sum of `pex`'s panel error and the reference's
+mesh and box error:
+
+| Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+|------|-------------------------------|---------|-----------------|-------------------------------|
+| One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+| Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+| Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
+
+The per-entry table is in the documentation of
+[`pex::capacitance::admittance`](pex/src/capacitance/admittance.rs).
+
+`cargo test --test magic -- --nocapture` holds one whole extraction, from a
+GDSII file of eight nets on li1, met1 and met2 to the capacitance between
+nets and the resistance of each, to a committed run beside Magic 8.3.683
+with the sky130A technology file of open_pdks `f6eeac7`. The stack is
+`pex/tests/fixtures/sky130-stackup.toml`, which cites the public source of
+every value, and `pex` takes its dielectric slabs with thin sheets.
+`scripts/magic-reference.py` draws the layout, runs both tools and records
+their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
+`python3 scripts/magic-reference.py table` prints every entry. The test
+calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
+1.7 % lower except on the net with vias, 4.1 % lower, and total capacitances 5 to 36 % lower, mostly because thin sheets
+have no side walls. The coupling of two parallel lines is 23 % lower and
+that of a crossing 92 % higher. Couplings below 10 aF, several of which
+Magic does not report, differ by up to two orders of magnitude. On the two
+larger cases cut down to 1 µm lines, `pex` with thick walls in the slabs
+gives 2.5 to 2.6 times Magic's coupling; the missing side walls and the
+uniform permittivity account for what the other `pex` runs differ from
+that, and Magic's 60 to 62 % shortfall is unexplained. Magic uses fitted
+rules, so this
+is a plausibility check and not an accuracy figure. A second test raises
+met1 by 0.1 µm, which the recorded values catch and the wide bounds
+against Magic do not.
+
+`cargo test --test geode_conduction -- --nocapture` compares the
+two-terminal resistance of `pex::resistance`, on one sheet and through via
+cuts, with `geode-fem` direct-current field solutions for an L bend, a
+slotted plate, a taper, an oblique jog, and two sheets joined by one via or
+by a 2 by 3 via array, where the current in each cut is compared too. The
+reference was solved with `geode` on tetrahedral meshes outside the test
+suite, with nodes on the slanted edges, and is committed in
+`pex/tests/fixtures/geode-conduction.json`, with the script that regenerates
+it, `scripts/geode-conduction-reference.py`; the test calls neither program.
+The reference method reads a straight bar to `R_sq L / W` within 1e-9, and
+each case is held to `abs(R_pex - R_ref) <= error_pex + error_ref` in ohms,
+both errors derived from the solvers' own refinement series and neither from
+their difference. `pex` differs from the reference by -0.53 to +0.76 %,
+within the sum of the two errors. The table, the model of the vias and the
+negative controls are in the documentation of
+[`pex::resistance`](pex/src/resistance.rs).
 
 `cargo test --test resistance -- spice subckt subcircuit json ngspice` checks
 the writers of `pex::spice`: the resistor cards of a written subcircuit
@@ -206,8 +406,9 @@ the dense network within `1e-9`, with each conductor whole and in sections;
 with a finite halo the capacitances summed over the nodes of each net are
 the windowed matrix of the result within `1e-9` of its largest diagonal
 entry; a pair the halo dropped is named by conductor and has no branch; the
-same shapes in another order give the same network bit for bit; and a bus
-of 8320 panels above the dense limit gives a network.
+same shapes in another order give the same network bit for bit, and on
+zero, two and eight threads as on one, in one dielectric and in slabs; and
+a bus of 8320 panels above the dense limit gives a network.
 
 `cargo test --test floating -- --nocapture` checks floating conductors,
 from the solve to the files. Two geometries put a floating plate between
@@ -248,6 +449,15 @@ global Schur complement. On the 240-panel fill pattern with 2.5 µm
 sections, the test bounds the error against dense by 3e-2, 1e-2 and
 3e-3 at halos of 1.5, 2.5 and 5 µm.
 
+The same fill pattern in sections that cut its squares, and the layout
+with fill through `pex::pipeline`, are solved on zero, two and eight
+threads as on one, in one dielectric and in the slabs of the stackup: the
+matrix, the asymmetry, the dropped pairs, the squares cut, the network
+the charges build and the SPEF, SPICE and JSON files are the same bits.
+Where four windows fail under a tolerance none can meet, the plate's
+window a hundred times the work of the three squares', every thread count
+returns the error of the first section in order, as one thread does.
+
 The network of a layout with fill sums to the reduced matrix in both
 dense and windowed extraction. The SPEF, SPICE and JSON files contain no
 node for the fill. The GDS fixture `pex/tests/fixtures/fill.gds` checks
@@ -259,13 +469,17 @@ solver for byte-for-byte comparison.
 biased on its layer meshes and solves as the same shape drawn at its final
 size, panel for panel and bit for bit, and a bar with full-width contacts
 etched either way reads `R_sq (L + 2b) / (W + 2b)` within 1e-9. Every
-refusal has a test: an oblique edge, a bias that is not a whole number of
-database units, a hole closed or let through, a shape split or removed,
-and two conductors the bias brings together. A check that fails if the
+refusal has a test: a corner sharper than 30 degrees, a bias that is not
+a whole number of database units, a hole closed or let through, a shape
+split or removed, and two conductors the bias brings together. A strip at
+45 degrees and one of slope 4 / 3, biased, extract as the same strips
+written out at their etched size, and a 45 degree wire read from a GDSII
+stream on a biased layer gives the SPEF of the wire drawn at its etched
+size. A check that fails if the
 bias were ignored, and one that fails if its sign were reversed, run on
-each path. The unit tests of `pex::bias` hold every shape it accepts
-against its cells moved one by one, an independent reference, and print
-how many of their random shapes they accepted, refused and found removed.
+each path. The unit tests of `pex::bias` compare axis-aligned shapes with
+an independent cell-by-cell reference and measure the returned edges of
+sloped shapes against their ideal etched lines.
 The definition of the quantity, with its sources, is in the documentation
 of [`pex::bias`](pex/src/bias.rs), and the rule for terminals in that of
 [`pex::resistance`](pex/src/resistance.rs).
@@ -291,11 +505,18 @@ SPEF, SPICE and the JSON summary: the network passes
 `pex::verify` before and after a reduction, the direct-current conductance
 among the pins, a Schur complement of the network solved by the test's own
 code, is the same before and after and is the resistance the summary
-reports; a net with no pin or with one is a warning by name and in no
-file; a mesh above the dense panel limit takes the windowed path, whose
+reports; a net with one pin is in all three files as a distributed
+network from its pin, with its capacitance to ground and its coupling to
+the other nets (which is then no longer in those nets' capacitance to
+ground), and for a layout with one, on the dense and the windowed path,
+each net's ground and couplings are those of the solved matrix within
+`1e-9` of its largest diagonal entry; a net with no pin is a warning by
+name and in no file; a mesh above the dense panel limit takes the windowed path, whose
 summary names the path, the controls, the windows, the dropped couplings
 and the asymmetry, and a window itself above the limit is `WindowTooLarge`
-and the command exits non-zero having written no file; a bus of twenty
+and the command exits non-zero having written no file; `--threads` writes
+the same three files as one thread and refuses a count that is not a whole
+number of one or more; a bus of twenty
 lines of 10 µm by 0.5 µm at a pitch of 1 µm, thin sheets in cells of
 0.5 µm over a ground plane, extracted both ways with a halo of 1.5 µm in
 sections of 2.5 µm (`cargo test --test pipeline
@@ -306,16 +527,18 @@ the geometric mean of the two totals, within its tolerances of 1e-2 and
 etch bias the resistance and the capacitance are those of the layout drawn
 at its etched size, and differ from the unbiased and the oppositely biased
 ones; and the bytes of the three files are the same across runs and input
-orders. Two runs are gated, since a dense solve near the limit and a
+orders. Three runs are gated, since a dense solve near the limit and a
 windowed solve of 24,576 panels take minutes unoptimized:
 `cargo test --release -p pex --test pipeline -- --ignored --nocapture`
 extracts a bus of 8000 panels, just below the limit, both ways with a
-finite halo and holds each total and coupling to the same tolerances, and
+finite halo and holds each total and coupling to the same tolerances,
 a bus of 24,576 panels, every line a net, through the windowed path, its
 capacitances non-negative, each coupling alike on both nets and each net's
 ground and couplings its entry of the windowed matrix diagonal within
-`1e-9` of the largest; the tests print their times, and `/usr/bin/time -v`
-around them gives the peak memory of each path. With ngspice on `PATH` the
+`1e-9` of the largest, and the same bus at 1, 2, 4 and 8 threads, the
+windowed solve alone and the whole extraction timed apart, the solve and
+the three files those of one thread; the tests print their times, and
+`/usr/bin/time -v` around them gives the peak memory of each path. With ngspice on `PATH` the
 written subcircuit is run: the port currents at 1 Hz are the columns of
 that direct-current matrix within `1e-9`, and with every port at one volt
 the current is that of the total capacitance to ground. With `openroad` on
@@ -323,6 +546,12 @@ the current is that of the total capacitance to ground. With `openroad` on
 capacitance it reports for each net is the total of the net's block within
 `1e-6` relative; the capture of the run is committed in
 `pex/tests/fixtures/opensta-pipeline-spef.txt`.
+
+`scripts/oasis-fixture.sh pex/tests/fixtures/wires.gds pex/tests/fixtures/wires.oas`
+reproduces the OASIS fixture with KLayout 0.30.12. `cargo test --test gds
+oasis_conversion` compares both cells' resolved nets, warnings, and the
+bytes of all three extraction outputs across the two formats. `cargo test
+--test oasis` checks individual record encodings and malformed streams.
 
 `cargo test --test gds` checks the GDSII reader `pex::gds`. The committed
 fixture `pex/tests/fixtures/wires.gds`, written by

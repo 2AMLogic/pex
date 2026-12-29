@@ -63,6 +63,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ngspice
       - run: ngspice --version
+      - run: python3 -m unittest discover -s scripts/tests
       - run: cargo test --workspace
       # A test's output is captured, so a skipped test prints `ok` as a test
       # that ran does. This second run prints what each ngspice test printed.

@@ -1,0 +1,72 @@
+{
+ "vias": [
+  {
+   "via": 0,
+   "gds_layer": 67,
+   "gds_datatype": 44
+  },
+  {
+   "via": 1,
+   "gds_layer": 68,
+   "gds_datatype": 44
+  }
+ ],
+ "pins": [
+  {
+   "name": "xa_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    0,
+    0
+   ],
+   "max": [
+    100,
+    200
+   ]
+  },
+  {
+   "name": "xa_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    900,
+    0
+   ],
+   "max": [
+    1000,
+    200
+   ]
+  },
+  {
+   "name": "xb_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    400,
+    -400
+   ],
+   "max": [
+    600,
+    -300
+   ]
+  },
+  {
+   "name": "xb_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    400,
+    500
+   ],
+   "max": [
+    600,
+    600
+   ]
+  }
+ ]
+}

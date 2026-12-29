@@ -1,7 +1,8 @@
 //! Electrostatic Green function for a stack of planar lossless dielectrics.
 //!
 //! The same recursion on complex permittivities gives the quasi-static
-//! Green function of slabs that conduct, the model of
+//! Green function of slabs that conduct or have a dielectric loss, the model
+//! of
 //! [`crate::capacitance::admittance`]. Everything below is written for
 //! real permittivities and holds for complex ones with the same formulas.
 //!
@@ -39,15 +40,29 @@
 //! returns [`SolveError::IntegralNotConverged`]. A uniform medium uses the
 //! original image or free-space solve directly.
 //!
-//! For horizontal sheets the smooth inverse is interpolated in lateral
-//! distance by degree-seven polynomials. For two axis-aligned rectangles
-//! the double panel average reduces to the product of the overlap lengths
-//! in x and y, integrated by eight-point Gauss rules split at trapezoid
-//! corners and at distances d, 2d, 4d, … from zero. This resolves the
-//! near field of a thin slab below a wide panel. Other facets use tensor
-//! Gauss rules of increasing order up to 16 and require consecutive
-//! estimates to agree within [`SolveControl::integral_tolerance`] times
+//! At fixed heights the smooth inverse is interpolated in lateral
+//! distance by degree-seven polynomials. A facet is an *aligned rectangle*
+//! when it is horizontal or vertical with its edges along the x, y and z
+//! axes: the faces, side walls and end caps of a wire drawn along an axis.
+//! For two of them the double average in x, and likewise in y, reduces to
+//! one integral over the difference of coordinates, taken by eight-point
+//! Gauss rules split at the corners of its weight and at distances
+//! d, 2d, 4d, … from zero. This resolves the near field of a thin slab
+//! below or beside a panel many times longer than d. The heights on
+//! vertical rectangles are integrated by Gauss rules of increasing order.
+//! Every other pair uses tensor Gauss rules of increasing order over both
+//! facets. In both cases the order goes up to 16, and consecutive
+//! estimates must agree within [`SolveControl::integral_tolerance`] times
 //! the sum of the magnitudes of the image and remainder integrals.
+//!
+//! The tensor rule over whole facets can fail this, as
+//! [`SolveError::IntegralNotConverged`], for a pair with a facet that is
+//! not horizontal and a facet that is not an aligned rectangle, when a
+//! panel is many times longer
+//! than d. A wire at 45° is such a case: [`mesh`](crate::capacitance::mesh)
+//! cuts it into parallelograms. A smaller
+//! [`MeshControl::max_edge_um`](crate::capacitance::MeshControl::max_edge_um)
+//! shortens the panels.
 //!
 //! # Verification
 //!
@@ -125,6 +140,9 @@ pub struct StratifiedMedium {
     pub(super) eps: Vec<f64>,
     // Conductivity of each region in S/m; zero in both exterior half-spaces.
     sigma: Vec<f64>,
+    // Dielectric loss ε'' = ε_r tan δ of each region; zero in both exterior
+    // half-spaces.
+    loss: Vec<f64>,
     pub(super) ground: Option<f64>,
 }
 
@@ -136,10 +154,12 @@ impl StratifiedMedium {
     /// Resolve the dielectric slabs in a stackup and the two exterior conditions.
     /// Adjacent faces may differ by 16 machine epsilons times the larger of
     /// 1 µm and their absolute heights. The upper slab's bottom fixes the
-    /// shared height. Neighbors equal in permittivity and in conductivity
-    /// form one region. Both exterior half-spaces are lossless. A slab's
-    /// `conductivity_s_per_m` must be finite and not negative, or the stack
-    /// is a [`SolveError::InvalidConductivity`].
+    /// shared height. Neighbors equal in permittivity, in conductivity and
+    /// in dielectric loss form one region. Both exterior half-spaces are
+    /// lossless. A slab's `conductivity_s_per_m` must be finite and not
+    /// negative, or the stack is a [`SolveError::InvalidConductivity`]; its
+    /// `loss_tangent`, and `epsilon_r` times it, likewise, or the stack is a
+    /// [`SolveError::InvalidLossTangent`].
     pub fn new(
         stackup: &Stackup,
         top_epsilon_r: f64,
@@ -156,17 +176,19 @@ impl StratifiedMedium {
         let mut slabs: Vec<_> = stackup.dielectrics.iter().enumerate().collect();
         slabs.sort_by(|a, b| a.1.z_bottom_um.total_cmp(&b.1.z_bottom_um));
         let (_, first) = slabs.first().ok_or(SolveError::NoDielectrics)?;
-        let (base, base_sigma, ground) = match backside {
-            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, 0.0, None),
+        let (base, base_sigma, base_loss, ground) = match backside {
+            Backside::Open { epsilon_r } => (check_eps(epsilon_r)?, 0.0, 0.0, None),
             Backside::Ground => (
                 first.epsilon_r,
                 first.conductivity_s_per_m,
+                first.epsilon_r * first.loss_tangent,
                 Some(first.z_bottom_um * MICROMETRE),
             ),
         };
         let mut medium = Self {
             eps: vec![base],
             sigma: vec![base_sigma],
+            loss: vec![base_loss],
             bounds: vec![],
             ground,
         };
@@ -177,6 +199,11 @@ impl StratifiedMedium {
             let sigma = slab.conductivity_s_per_m;
             if !(sigma.is_finite() && sigma >= 0.0) {
                 return Err(SolveError::InvalidConductivity(sigma));
+            }
+            let tangent = slab.loss_tangent;
+            let loss = slab.epsilon_r * tangent;
+            if !(loss.is_finite() && tangent >= 0.0) {
+                return Err(SolveError::InvalidLossTangent(tangent));
             }
             let bottom = slab.z_bottom_um * MICROMETRE;
             let top = (slab.z_bottom_um + slab.thickness_um) * MICROMETRE;
@@ -192,49 +219,70 @@ impl StratifiedMedium {
                     });
                 }
             }
-            medium.interface(bottom, slab.epsilon_r, sigma);
+            medium.interface(bottom, slab.epsilon_r, sigma, loss);
             previous_bottom = bottom;
             previous = Some(top);
         }
-        medium.interface(previous.unwrap(), top_epsilon_r, 0.0);
+        medium.interface(previous.unwrap(), top_epsilon_r, 0.0, 0.0);
         Ok(medium)
     }
 
     // Epi and bulk silicon share a permittivity and differ in conductivity
-    // alone, so a face is dropped only when neither changes across it.
-    fn interface(&mut self, z: f64, epsilon: f64, sigma: f64) {
-        if Some(&epsilon) != self.eps.last() || Some(&sigma) != self.sigma.last() {
+    // alone, and two slabs may differ in dielectric loss alone, so a face is
+    // dropped only when none of the three changes across it.
+    fn interface(&mut self, z: f64, epsilon: f64, sigma: f64, loss: f64) {
+        if Some(&epsilon) != self.eps.last()
+            || Some(&sigma) != self.sigma.last()
+            || Some(&loss) != self.loss.last()
+        {
             self.bounds.push(z);
             self.eps.push(epsilon);
             self.sigma.push(sigma);
+            self.loss.push(loss);
         }
     }
 
     /// Whether no region conducts.
-    pub(super) fn is_lossless(&self) -> bool {
+    pub(crate) fn is_insulating(&self) -> bool {
         self.sigma.iter().all(|&sigma| sigma == 0.0)
     }
 
-    /// The same stack with every conductivity set to zero: the regions an
-    /// electrostatic solve sees, in which neighbors of one permittivity are
-    /// one region whatever they conducted.
+    /// Whether some region has a dielectric loss.
+    pub(crate) fn has_dielectric_loss(&self) -> bool {
+        self.loss.iter().any(|&loss| loss != 0.0)
+    }
+
+    /// Whether every region has a real permittivity at every frequency: none
+    /// conducts and none has a dielectric loss.
+    pub(crate) fn is_lossless(&self) -> bool {
+        self.is_insulating() && !self.has_dielectric_loss()
+    }
+
+    /// The same stack with every conductivity and dielectric loss set to
+    /// zero: the regions an electrostatic solve sees, in which neighbors of
+    /// one permittivity are one region whatever their losses.
     pub(super) fn electrostatic(&self) -> Self {
         let mut medium = Self {
             eps: vec![self.eps[0]],
             sigma: vec![0.0],
+            loss: vec![0.0],
             bounds: vec![],
             ground: self.ground,
         };
         for (i, &z) in self.bounds.iter().enumerate() {
-            medium.interface(z, self.eps[i + 1], 0.0);
+            medium.interface(z, self.eps[i + 1], 0.0, 0.0);
         }
         medium
     }
 
-    /// Relative permittivity and conductivity in S/m of each region, from
-    /// the lowest up.
-    pub(super) fn regions(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
-        self.eps.iter().copied().zip(self.sigma.iter().copied())
+    /// Relative permittivity, conductivity in S/m and dielectric loss `ε''`
+    /// of each region, from the lowest up.
+    pub(super) fn regions(&self) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.eps
+            .iter()
+            .zip(&self.sigma)
+            .zip(&self.loss)
+            .map(|((&eps, &sigma), &loss)| (eps, sigma, loss))
     }
 
     pub(super) fn ground(&self) -> Option<f64> {
@@ -298,8 +346,8 @@ impl StratifiedMedium {
 /// slabs with the same permittivity form a single dielectric region.
 ///
 /// This is the electrostatic solve with the real permittivities. A slab's
-/// conductivity is ignored, and with it a face across which the
-/// conductivity alone changes.
+/// conductivity and dielectric loss are ignored, and with them a face across
+/// which they alone change.
 /// [`solve_admittance`](crate::capacitance::solve_admittance) accounts for
 /// conduction at a positive frequency.
 pub fn solve_stratified(
@@ -648,27 +696,58 @@ fn flat_z(f: &Facet) -> Option<f64> {
     f.corners.iter().all(|p| p[2] == z).then_some(z)
 }
 
-fn rect_xy(f: &Facet) -> Option<[[f64; 2]; 2]> {
-    if f.count != 4 || flat_z(f).is_none() {
+/// The intervals in (x, y, z) of a horizontal or vertical rectangle with
+/// its edges along the axes; one of them has zero width. `None` for any
+/// other facet.
+fn aligned(f: &Facet) -> Option<[[f64; 2]; 3]> {
+    if f.count != 4 {
         return None;
     }
-    for i in 0..4 {
-        let (a, b) = (f.corners[i], f.corners[(i + 1) % 4]);
-        if a[0] != b[0] && a[1] != b[1] {
+    let sides: [[f64; 2]; 3] = std::array::from_fn(|i| {
+        let values = f.corners.map(|p| p[i]);
+        [
+            values.into_iter().fold(f64::INFINITY, f64::min),
+            values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        ]
+    });
+    // Each edge of such a rectangle changes exactly one coordinate, from
+    // one end of its interval to the other.
+    for k in 0..4 {
+        let (p, q) = (f.corners[k], f.corners[(k + 1) % 4]);
+        let mut changed = 0;
+        for (i, [lo, hi]) in sides.into_iter().enumerate() {
+            if p[i] != lo && p[i] != hi {
+                return None;
+            }
+            changed += usize::from(p[i] != q[i]);
+        }
+        if changed != 1 {
             return None;
         }
     }
-    Some(std::array::from_fn(|i| {
-        let a = f.corners[0][i];
-        let b = f.corners[2][i];
-        [a.min(b), a.max(b)]
-    }))
+    Some(sides)
 }
 
-// The distribution of x-x' for two uniform intervals is a trapezoid.
+/// Gauss nodes and weights over an interval of heights; a horizontal facet
+/// is the single node of unit weight.
+fn height_rule([lo, hi]: [f64; 2], rule: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if lo == hi {
+        return vec![(lo, 1.0)];
+    }
+    rule.iter()
+        .map(|&(t, w)| (lo + t * (hi - lo), w * (hi - lo)))
+        .collect()
+}
+
+// The distribution of x-x' for two uniform intervals is a trapezoid; for an
+// interval and a point it is uniform, and for two points a single value.
 // Split at its corners and at geometric distances from zero so a thin
 // slab is resolved even when the rectangle is much wider than the slab.
 fn overlap_rule(a: [f64; 2], b: [f64; 2], length: f64, rule: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let point = |s: [f64; 2]| s[0] == s[1];
+    if point(a) && point(b) {
+        return vec![(a[0] - b[0], 1.0)];
+    }
     let mut cuts = vec![a[0] - b[1], a[0] - b[0], a[1] - b[0], a[1] - b[1]];
     let (min, max) = (cuts[0], cuts[2]);
     if min < 0.0 && max > 0.0 {
@@ -690,7 +769,11 @@ fn overlap_rule(a: [f64; 2], b: [f64; 2], length: f64, rule: &[(f64, f64)]) -> V
             rule.iter().map(move |&(t, w)| {
                 let dx = ab[1] - ab[0];
                 let x = ab[0] + t * dx;
-                let overlap = a[1].min(b[1] + x) - a[0].max(b[0] + x);
+                let overlap = if point(a) || point(b) {
+                    1.0
+                } else {
+                    a[1].min(b[1] + x) - a[0].max(b[0] + x)
+                };
                 (x, w * dx * overlap.max(0.0))
             })
         })
@@ -744,6 +827,16 @@ impl<'a, T: Scalar> Kernel<'a, T> {
         }
     }
 
+    /// Sizes the quadrature and the radial tables for lateral separations
+    /// up to `span` metres, rather than the span of the facets of
+    /// [`Self::new`]: for a solve that never pairs facets farther apart.
+    /// Call it before the first integral.
+    pub(super) fn with_lateral_span(mut self, span: f64) -> Self {
+        debug_assert!(self.spectra.is_empty() && self.tables.is_empty());
+        self.lateral_span = span;
+        self
+    }
+
     pub(super) fn integral(
         &mut self,
         a: &Facet,
@@ -792,31 +885,49 @@ impl<'a, T: Scalar> Kernel<'a, T> {
         if spec.nodes.is_empty() {
             return Ok(result);
         }
-        let horizontal = flat_z(a).zip(flat_z(b));
-        let table = horizontal.map(|(za, zb)| {
-            let key = (lo, hi, za.to_bits(), zb.to_bits());
-            if self.tables.len() >= 256 && !self.tables.contains_key(&key) {
-                self.tables.clear();
-            }
-            &*self.tables.entry(key).or_insert_with(|| {
-                RadialTable::new(&spec.at_heights(za, zb), self.length, self.lateral_span)
-            })
-        });
-        if let (Some(table), Some(ra), Some(rb)) = (table, rect_xy(a), rect_xy(b)) {
+        if let Some((ra, rb)) = aligned(a).zip(aligned(b)) {
             let xs = overlap_rule(ra[0], rb[0], self.length, &self.radial_rule);
             let ys = overlap_rule(ra[1], rb[1], self.length, &self.radial_rule);
-            for (x, wx) in xs {
-                let column = ys
-                    .iter()
-                    .fold(T::ZERO, |sum, &(y, wy)| sum + table.at(x.hypot(y)) * wy);
-                result = result + column * wx;
+            let tables = &mut self.tables;
+            let (length, reach) = (self.length, self.lateral_span);
+            // The lateral average at one height on each facet.
+            let mut lateral = |za: f64, zb: f64| {
+                let table = radial_table(tables, spec, (lo, hi), (za, zb), length, reach);
+                xs.iter().fold(T::ZERO, |sum, &(x, wx)| {
+                    let column = ys
+                        .iter()
+                        .fold(T::ZERO, |sum, &(y, wy)| sum + table.at(x.hypot(y)) * wy);
+                    sum + column * wx
+                })
+            };
+            let mut heights = |rule: &[(f64, f64)]| {
+                let bs = height_rule(rb[2], rule);
+                height_rule(ra[2], rule)
+                    .into_iter()
+                    .fold(T::ZERO, |sum, (za, wa)| {
+                        bs.iter()
+                            .fold(sum, |sum, &(zb, wb)| sum + lateral(za, zb) * (wa * wb))
+                    })
+            };
+            if ra[2][0] == ra[2][1] && rb[2][0] == rb[2][1] {
+                return Ok(result + heights(&[]));
             }
-            return Ok(result);
+            return converged(result, control, |order| heights(&gauss_legendre(order)));
         }
-        // Smooth remainder on general facets. Increase both tensor rules
+        // Smooth remainder on any other pair. Increase both tensor rules
         // together; a near-singular correction that the rules cannot
         // resolve is an integral error, never a silently accepted self term.
-        let spatial = |order| {
+        let table = flat_z(a).zip(flat_z(b)).map(|heights| {
+            radial_table(
+                &mut self.tables,
+                spec,
+                (lo, hi),
+                heights,
+                self.length,
+                self.lateral_span,
+            )
+        });
+        converged(result, control, |order| {
             let rule = gauss_legendre(order);
             a.integrate(&rule, |p| {
                 b.integrate(&rule, |q| match table {
@@ -824,19 +935,46 @@ impl<'a, T: Scalar> Kernel<'a, T> {
                     None => spec.correction(p, q),
                 })
             })
-        };
-        let mut previous = spatial(2);
-        for order in [4, 6, 8, 12, 16] {
-            let next = spatial(order);
-            if (previous - next).modulus()
-                <= control.integral_tolerance * (result.modulus() + next.modulus())
-            {
-                return Ok(result + next);
-            }
-            previous = next;
-        }
-        Err(())
+        })
     }
+}
+
+/// The table of the smooth remainder between heights `za` and `zb`.
+fn radial_table<'t, T: Scalar>(
+    tables: &'t mut BTreeMap<(usize, usize, u64, u64), RadialTable<T>>,
+    spec: &Spectrum<T>,
+    (lo, hi): (usize, usize),
+    (za, zb): (f64, f64),
+    length: f64,
+    reach: f64,
+) -> &'t RadialTable<T> {
+    let key = (lo, hi, za.to_bits(), zb.to_bits());
+    if tables.len() >= 256 && !tables.contains_key(&key) {
+        tables.clear();
+    }
+    tables
+        .entry(key)
+        .or_insert_with(|| RadialTable::new(&spec.at_heights(za, zb), length, reach))
+}
+
+/// `image` plus the remainder that `estimate` returns at increasing
+/// quadrature order, once consecutive estimates agree.
+fn converged<T: Scalar>(
+    image: T,
+    control: &SolveControl,
+    mut estimate: impl FnMut(usize) -> T,
+) -> Result<T, ()> {
+    let mut previous = estimate(2);
+    for order in [4, 6, 8, 12, 16] {
+        let next = estimate(order);
+        if (previous - next).modulus()
+            <= control.integral_tolerance * (image.modulus() + next.modulus())
+        {
+            return Ok(image + next);
+        }
+        previous = next;
+    }
+    Err(())
 }
 
 #[cfg(test)]
@@ -850,6 +988,7 @@ mod tests {
     fn medium(bounds: Vec<f64>, eps: Vec<f64>, ground: Option<f64>) -> StratifiedMedium {
         StratifiedMedium {
             sigma: vec![0.0; eps.len()],
+            loss: vec![0.0; eps.len()],
             bounds,
             eps,
             ground,
@@ -981,6 +1120,82 @@ mod tests {
         close(value, expected, 1e-5);
     }
 
+    // The remainder is additive over pieces of the panels, and on pieces no
+    // longer than the slab depth the tensor rule over the point kernel, with
+    // no table or overlap weights, resolves it.
+    #[test]
+    fn long_aligned_rectangles_match_sums_over_short_pieces() {
+        let m = medium(vec![1., 1.4], vec![3.9, 4.2, 1.], Some(0.));
+        let (x, y, z) = (4.0, 0.2, [1.0, 1.2]);
+        // The top face, a side wall, an end cap and a face in the upper region.
+        let face = |[x0, x1]: [f64; 2], z: f64| {
+            Facet::new(&[[x0, 0., z], [x1, 0., z], [x1, y, z], [x0, y, z]]).unwrap()
+        };
+        let wall = |[x0, x1]: [f64; 2]| {
+            Facet::new(&[
+                [x0, 0., z[0]],
+                [x1, 0., z[0]],
+                [x1, 0., z[1]],
+                [x0, 0., z[1]],
+            ])
+            .unwrap()
+        };
+        let cap =
+            Facet::new(&[[0., 0., z[0]], [0., y, z[0]], [0., y, z[1]], [0., 0., z[1]]]).unwrap();
+        let pieces: Vec<[f64; 2]> = (0..8)
+            .map(|i| [f64::from(i), f64::from(i + 1)].map(|n| n * x / 8.))
+            .collect();
+        let tops: Vec<_> = pieces.iter().map(|&p| face(p, z[1])).collect();
+        let walls: Vec<_> = pieces.iter().map(|&p| wall(p)).collect();
+        let uppers: Vec<_> = pieces.iter().map(|&p| face(p, 1.6)).collect();
+        let cases = [
+            (face([0., x], z[1]), tops, wall([0., x]), walls.clone()),
+            (wall([0., x]), walls.clone(), wall([0., x]), walls.clone()),
+            (cap.clone(), vec![cap], wall([0., x]), walls.clone()),
+            (wall([0., x]), walls, face([0., x], 1.6), uppers),
+        ];
+        let rules = Rules::new();
+        let control = SolveControl::default();
+        let rule = gauss_legendre(6);
+        for (case, (a, a_pieces, b, b_pieces)) in cases.into_iter().enumerate() {
+            let all = [a.clone(), b.clone()];
+            let mut kernel = Kernel::lossless(&m, &all);
+            let value = kernel.integral(&a, &b, &rules, &control).unwrap();
+            let (a, b) = if a.centroid[2] <= b.centroid[2] {
+                ((a, a_pieces), (b, b_pieces))
+            } else {
+                ((b, b_pieces), (a, a_pieces))
+            };
+            let spec = &kernel.spectra[&(m.region(a.0.centroid[2]), m.region(b.0.centroid[2]))];
+            let images: f64 = spec
+                .paths
+                .iter()
+                .map(|p| {
+                    let lo = m.region(a.0.centroid[2]);
+                    let weight = if lo == m.region(b.0.centroid[2]) && p.channel == 0 {
+                        1. / m.eps[lo]
+                    } else {
+                        spec.constant[p.channel]
+                    };
+                    weight * p.integral(&a.0, &b.0, &rules, &control, true).unwrap()
+                })
+                .sum();
+            let expected: f64 = a
+                .1
+                .iter()
+                .flat_map(|a| b.1.iter().map(move |b| (a, b)))
+                .map(|(a, b)| a.integrate(&rule, |p| b.integrate(&rule, |q| spec.correction(p, q))))
+                .sum();
+            let remainder = value - images;
+            // The remainder must matter for the comparison to test it.
+            assert!(remainder.abs() > 1e-3 * value, "case {case}: {remainder:e}");
+            assert!(
+                (remainder - expected).abs() < 1e-7 * value,
+                "case {case}: {remainder:e} vs {expected:e} of {value:e}"
+            );
+        }
+    }
+
     #[test]
     fn point_kernel_matches_half_spaces_and_grounded_film() {
         let m = medium(vec![0.], vec![8., 2.], None);
@@ -1069,12 +1284,14 @@ mod tests {
                             thickness_um,
                             epsilon_r,
                             conductivity_s_per_m,
+                            loss_tangent: 0.0,
                         }
                     },
                 )
                 .collect(),
             conductors: vec![],
             vias: vec![],
+            reference_temperature_c: None,
         };
         // Bulk and epi silicon under an oxide, written out of order.
         let epi_on_bulk = stack(&[(3., 2., 11.9, 10.), (5., 1., 3.9, 0.), (0., 3., 11.9, 1e4)]);
@@ -1082,7 +1299,12 @@ mod tests {
         assert_eq!(m.bounds, [3., 5., 6.].map(|z| z * MICROMETRE));
         assert_eq!(
             m.regions().collect::<Vec<_>>(),
-            [(11.9, 1e4), (11.9, 10.), (3.9, 0.), (1., 0.)]
+            [
+                (11.9, 1e4, 0.),
+                (11.9, 10., 0.),
+                (3.9, 0., 0.),
+                (1., 0., 0.)
+            ]
         );
         assert_eq!(m.ground(), Some(0.));
         assert!(!m.is_lossless());
@@ -1091,7 +1313,7 @@ mod tests {
         assert_eq!(insulating.bounds, [5., 6.].map(|z| z * MICROMETRE));
         assert_eq!(
             insulating.regions().collect::<Vec<_>>(),
-            [(11.9, 0.), (3.9, 0.), (1., 0.)]
+            [(11.9, 0., 0.), (3.9, 0., 0.), (1., 0., 0.)]
         );
         assert!(insulating.is_lossless());
 
@@ -1102,7 +1324,7 @@ mod tests {
         assert_eq!(m.bounds, [0., 2. * MICROMETRE]);
         assert_eq!(
             m.regions().collect::<Vec<_>>(),
-            [(11.9, 0.), (11.9, 10.), (11.9, 0.)]
+            [(11.9, 0., 0.), (11.9, 10., 0.), (11.9, 0., 0.)]
         );
         assert!(m.electrostatic().bounds.is_empty());
 
@@ -1112,6 +1334,41 @@ mod tests {
             assert!(
                 matches!(error, SolveError::InvalidConductivity(s) if s.to_bits() == sigma.to_bits()),
                 "{sigma}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slabs_that_differ_in_dielectric_loss_alone_stay_apart() {
+        let slab = |z_bottom_um, loss_tangent| DielectricLayer {
+            z_bottom_um,
+            thickness_um: 1.,
+            epsilon_r: 4.,
+            conductivity_s_per_m: 0.,
+            loss_tangent,
+        };
+        let mut stack = Stackup {
+            dielectrics: vec![slab(0., 0.5), slab(1., 0.25), slab(2., 0.25)],
+            conductors: vec![],
+            vias: vec![],
+            reference_temperature_c: None,
+        };
+        let m = StratifiedMedium::new(&stack, 4., Backside::Ground).unwrap();
+        assert_eq!(m.bounds, [1., 3.].map(|z| z * MICROMETRE));
+        assert_eq!(
+            m.regions().collect::<Vec<_>>(),
+            [(4., 0., 2.), (4., 0., 1.), (4., 0., 0.)]
+        );
+        assert!(m.is_insulating() && m.has_dielectric_loss() && !m.is_lossless());
+        let insulating = m.electrostatic();
+        assert!(insulating.bounds.is_empty() && insulating.is_lossless());
+
+        for tangent in [-1., -1e-300, f64::NAN, f64::INFINITY, f64::MAX] {
+            stack.dielectrics = vec![slab(0., tangent)];
+            let error = StratifiedMedium::new(&stack, 1., Backside::Ground).unwrap_err();
+            assert!(
+                matches!(error, SolveError::InvalidLossTangent(t) if t.to_bits() == tangent.to_bits()),
+                "{tangent}: {error:?}"
             );
         }
     }

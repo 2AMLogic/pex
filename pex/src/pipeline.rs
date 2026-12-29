@@ -18,7 +18,7 @@
 //! held at zero volts, as [`rc`](crate::rc) says, unless it is
 //! [floating metal](#floating-metal), which the solve eliminates.
 //!
-//! Each net with two pins or more has its sheets from [`Nets::conductors`],
+//! Each net with a pin has its sheets from [`Nets::conductors`],
 //! etched, and its cuts, and [`resistance::extract_multilayer_mesh`] keeps
 //! the mesh of each; the sheets and the charges are joined into one
 //! network, whose unknowns are named `<net>:<layer>:<k>` and whose kept
@@ -30,16 +30,27 @@
 //! pins as its ports. Each file is written by its writer and refuses what
 //! the writer refuses.
 //!
-//! # Nets with fewer than two pins
+//! # Nets with one pin or none
 //!
-//! Resistance extraction needs two terminals, so a net with no pin or one
-//! has no network: it is left out of every file and named in a
-//! [`Summary::warnings`] entry instead. Its metal stays in the capacitance
-//! solve, where it is held at zero volts, so its capacitance is counted as
-//! its neighbours' capacitance to ground and its own pin has none: a net
-//! that matters is to have its pins. The pins of a layout are unique, so
-//! the nets in the files, the nets in the warnings and the floating
-//! conductors are the nets of the layout without rest.
+//! A net with one pin, a gate, a stub or a port seen from one side, is
+//! extracted as any other: a distributed network from its one pin, the
+//! mesh of its sheets with every cell a node, the pin kept and each cell's
+//! capacitance at that cell. No current flows between pins, so no terminal
+//! matrix is solved, its [`NetSummary::resistance_ohm`] is empty and the
+//! resistances are in the SPEF and SPICE files alone; a reduction treats
+//! its nodes as those of any net. Its coupling to another extracted net is
+//! in the blocks of both, and no longer in that net's capacitance to ground.
+//! As a net with more pins, it is to be joined: shapes of one name that no
+//! cut or overlap connects are an [`Error::Resistance`], and the join
+//! refuses a negative share at one of its nodes as at any other.
+//!
+//! A net with no pin has no node to hang a network from: it is left out of
+//! every file and named in a [`Summary::warnings`] entry instead. Its metal
+//! stays in the capacitance solve, where it is held at zero volts, so its
+//! capacitance is counted as its neighbours' capacitance to ground. The
+//! pins of a layout are unique, so the nets in the files, the nets in the
+//! warnings and the floating conductors are the nets of the layout without
+//! rest.
 //!
 //! # Floating metal
 //!
@@ -71,9 +82,46 @@
 //! them, so the sheets are [`Nets::conductors`] etched: under a bias both
 //! engines see the same metal, and under none the sheets are as drawn.
 //!
+//! # Temperature
+//!
+//! Under [`Options::temperature_c`] the sheet resistance of every
+//! conductor and the resistance per cut of every via layer that carries a
+//! [temperature coefficient](crate::stackup#temperature) is scaled to that
+//! temperature, in degrees Celsius, from the reference temperature of the
+//! stackup by [`Stackup::at_temperature`], before the layout is resolved
+//! and anything is meshed. The resistance meshes, the join, the reduction,
+//! the three files and the summary all see the scaled values, and so do
+//! the reports of a resistance extraction written from the resolved nets.
+//! The capacitance reads none of them, so at a threshold of zero it is
+//! the same at every temperature; under a reduction the network may
+//! differ, as the time constants change. Without a temperature nothing is
+//! scaled, and the files are those of a stackup without coefficients,
+//! byte for byte.
+//!
+//! A layer that carries no coefficient keeps its resistance, and each is a
+//! [`Warning::NoTemperatureCoefficient`] naming it: never silence. A
+//! coefficient with no reference temperature to apply it from is refused,
+//! and so is a factor that is not finite and positive, as an
+//! [`Error::Temperature`] naming the layer. The temperature asked for and
+//! the reference it was scaled from are [`Summary::temperature`]: the JSON
+//! summary writes them under `temperature`, and the SPEF file carries them
+//! as a comment after its header. An extraction without a temperature has
+//! neither, as before.
+//!
+//! # Corners
+//!
+//! A [process corner](crate::stackup::corner) is applied by the caller,
+//! before [`extract`]: it is given the stackup of
+//! [`Corner::apply`](crate::stackup::corner::Corner::apply), with the
+//! dielectric built from that stackup, and [`Options::corner`] names it.
+//! [`Options::temperature_c`] then scales the resistances of the corner. The
+//! JSON summary writes the name under `corner` and the SPEF file carries it
+//! as a comment after its header, before that of a temperature. Without a
+//! name neither is written.
+//!
 //! # Dense and windowed
 //!
-//! One dense solve takes up to
+//! One dense electrostatic solve takes up to
 //! [`MAX_SOLVE_PANELS`](capacitance::MAX_SOLVE_PANELS) panels, 8192. A
 //! mesh above it is solved window by window, as
 //! [`capacitance::windowed`](crate::capacitance::windowed) describes:
@@ -123,6 +171,57 @@
 //! halo of 1 µm in sections of 4 µm, 768 windows of at most 144 panels,
 //! in a test that peaks at 112 MB with the matrix solved once more.
 //!
+//! *Threads.* [`Options::windows`] carries
+//! [`threads`](capacitance::WindowControl::threads), one by default: the
+//! windows are solved in the order of the sections on the calling thread,
+//! which starts no thread. Two or more share the windows between threads
+//! and give the same SPEF, SPICE and JSON bytes bit for bit; the `pex`
+//! command takes the count as `--threads`. What the count costs and what
+//! it saves is in [capacitance::windowed](crate::capacitance::windowed#threads).
+//!
+//! # Narrowband
+//!
+//! Under a positive [`Options::frequency_hz`], over a [`StratifiedMedium`]
+//! with a conducting or lossy slab, the capacitance solve is complex: one dense
+//! solve, [`solve_admittance_charges`](capacitance::solve_admittance_charges),
+//! up to 5792 panels, and the
+//! [windowed admittance](capacitance::windowed#conducting-slabs) above that
+//! or under [`Options::windowed`], with the halo, the section side and the
+//! threads of [`Options::windows`]. A window above 5792 panels is an
+//! [`Error::WindowTooLarge`]. The halo a layout needs depends on its
+//! substrate and is larger than over an insulator; the default is not a
+//! claim of accuracy. The join is the
+//! [narrowband network](crate::rc#narrowband-network):
+//! the metal resistances, `C_eff` and the substrate conductances to ground
+//! and between nets, at that frequency alone. The reduction treats the
+//! substrate conductances as any other. SPICE and JSON carry the network.
+//! [`Extraction::spef`] refuses one with a conductance to ground or between
+//! nets, a [`spef::Error::ResistorToGround`] or
+//! [`spef::Error::ResistorBetweenNets`], as SPEF has no record for either;
+//! a SPEF file that a complex solve does give names the frequency in a
+//! comment. For timing SPEF, extract electrostatically.
+//!
+//! No frequency and zero are the electrostatic extraction, which ignores
+//! conductivity, a [`Warning::ConductivityIgnored`] when a slab conducts,
+//! and dielectric loss, a [`Warning::DielectricLossIgnored`] when a slab
+//! has one. A stack with a
+//! [`loss_tangent`](crate::stackup::DielectricLayer::loss_tangent) and no
+//! conductivity takes the complex solve at a positive frequency as a
+//! conducting one does, and what this section says of conducting slabs and
+//! substrate conductances holds for it too.
+//! Zero is not the limit of a conductive solve at DC
+//! ([zero frequency](capacitance::admittance#zero-frequency-and-lossless-stacks)).
+//! A positive frequency over slabs that all insulate without loss is the
+//! electrostatic extraction too, windowed above the dense limit as that is.
+//! A frequency with a homogeneous dielectric is refused.
+//!
+//! The JSON summary writes a frequency that was asked for under
+//! `narrowband`. After a complex solve each net has a
+//! `substrate_conductance`, its totals to ground (`ground_s`) and to each
+//! other net (`coupling_s`) in siemens, of the network *before* reduction
+//! (`conductance_stage`); the capacitances beside them are as reduced.
+//! `resistance_ohm` is the metal alone.
+//!
 //! # Summary
 //!
 //! [`Extraction::json`] writes the summary as one JSON object: the design,
@@ -147,17 +246,100 @@
 //! gives the same bytes whatever the order of its shapes, cuts and pins,
 //! on either path.
 //!
+//! `refinement` is written only by [`refine`], as
+//! [Refinement](#refinement) says.
+//!
 //! `floating` is written only when a conductor floats: how many did
 //! ([`Floating::conductors`]), and which a window cut
 //! ([`Floating::cut`]). The JSON of a layout without floating shapes is
 //! as it was before either, byte for byte: `cargo test --test floating`
 //! holds the three files of one to the bytes the `pex` command wrote
-//! before floating conductors were introduced.
+//! before floating conductors were introduced. `temperature` is written
+//! only under [`Options::temperature_c`], as [Temperature](#temperature)
+//! says, and the files without one are those of a stackup without
+//! coefficients, byte for byte: `cargo test --test pipeline
+//! a_stackup_with_coefficients` holds the golden files to it.
+//!
+//! # Refinement
+//!
+//! [`refine`] tells whether a mesh is fine enough by solving finer ones. It
+//! extracts at the mesh of [`Options`] and again with every cell of the panel
+//! mesh and of the sheet mesh cut in two along each axis
+//! ([`Options::halvings`]), once for each step: [`Goal::Meshes`] asks for a
+//! number of steps, [`Goal::Target`] steps until the largest change is no
+//! more than the target. The extraction returned, its network, summary and
+//! files, is that of the finest mesh, and is what [`extract`] gives at its
+//! `halvings`. The cells are cut rather than the limits halved, because a
+//! limit above a length cuts nothing when halved, as the unlimited default
+//! does, and two equal meshes would report a change of zero. The cells graded
+//! towards an edge are cut with the rest, `edge_grading` unchanged. Both
+//! meshes are cut alike; a mesh the join refuses (a negative share) is an
+//! error, [`Error::FinerMesh`] for a finer one. Each step has about four
+//! times the panels and cells of the one before. A layout of which no net
+//! is extracted has no value to compare and is [`Error::NothingToCompare`].
+//!
+//! The [`RefinementReport`] holds, between the two finest meshes, each net's
+//! capacitance to ground, couplings and resistances between pins on both and
+//! `|fine − coarse| / |fine|`, and the worst net for each. A coupling below
+//! [`Refinement::small_coupling`] ([`DEFAULT_SMALL_COUPLING`], 1 %) of its
+//! net's total capacitance on the finest mesh, on both meshes, is not judged
+//! by its own size: the net's small couplings are summed, and their change is
+//! the largest `|fine − coarse|` of one of them over that total. A coupling
+//! one mesh lacks, dropped by the halo, is zero there. A net with one pin has
+//! no resistance, and the substrate conductances of a
+//! [narrowband](#narrowband) solve are not compared, so such a solve is
+//! [`Error::RefinementNarrowband`].
+//!
+//! When a finer mesh passes the dense limit and is windowed, the mesh before
+//! it is solved windowed too, so that a change is never that of the path;
+//! `levels` then lists that mesh twice, with the change measured by each. The
+//! error of the halo is not in any change, as a finer mesh does not reduce
+//! it; the report says the halo apart (`halo`). The halo cuts between panels,
+//! so a finer mesh may move what a window holds.
+//!
+//! A target that the next mesh, of more than `max_panels` panels, would be
+//! needed for is [`Error::NotConverged`]; the limit is checked on the mesh
+//! before its panels are made. It does not bound the sheet cells, whose own limit is
+//! an [`Error::Resistance`] in [`Error::FinerMesh`].
+//!
+//! ## What a change says of the error
+//!
+//! A change is the distance between two meshes, not a bound on the distance
+//! to the answer, and a met target is a target on the change alone. On the
+//! two analytic benchmarks, `cargo test --test refinement benchmarks_ --
+//! --nocapture` prints the change of the benchmark's quantity beside the
+//! error of the finer mesh against its reference, with one step (`--refine
+//! 1`) unless two are named. Thin sheets; `change` is that of the quantity
+//! itself, `reported` the largest change of the report:
+//!
+//! | case and quantity | `--max-edge`, `--edge-grading` | panels | reported | change | error |
+//! |---|---|---|---|---|---|
+//! | plates, differential | 6, 0 | 20, 80 | 3.0 % | 0.070 % | 1.53 % |
+//! | plates, `--refine 2` | 6, 0 | 80, 320 | 1.7 % | 0.10 % | 1.43 % |
+//! | plates, differential | 6, 4 | 260, 1040 | 0.28 % | 0.19 % | 0.93 % |
+//! | plates, `--refine 2` | 6, 4 | 1040, 4160 | 0.15 % | 0.15 % | 0.78 % |
+//! | strips, self | 250, 0 | 128, 512 | 10.9 % | 3.4 % | 3.6 % |
+//! | strips, mutual | 250, 0 | 128, 512 | 10.9 % | 10.8 % | 10.6 % |
+//! | strips, self | 250, 2 | 432, 1728 | 2.8 % | 0.92 % | 1.0 % |
+//! | strips, mutual | 250, 2 | 432, 1728 | 2.8 % | 2.7 % | 3.0 % |
+//!
+//! `parallel-plates` is 12 by 30 µm, 0.25 µm apart in 3.9, open; its error
+//! is against Palmer's approximation. `coupled-strips` is two strips 500 µm
+//! wide and 250 µm apart on 500 µm of ε_r 10 over ground, stratified, per
+//! length as the difference of strips of 8 and 16 widths (panels are those of
+//! the longer), against the published line. **The change of a quantity is
+//! below its error in every row but one, by up to twenty times for the
+//! plates**, whose capacitance moves little under even cuts although it is
+//! 1.5 % off. The reported largest change is that of the worst entry, which
+//! for the plates is a small capacitance to ground and not the quantity of the
+//! benchmark. References are approximations themselves, so an error below
+//! about 1 % is not resolved by them.
 //!
 //! # Errors
 //!
 //! An [`Error`] names the stage that failed and what it reported: the
-//! resolution of the layout, a pin named like an unknown, the panel mesh,
+//! stackup brought to a temperature, the resolution of the layout, a pin
+//! named like an unknown, the panel mesh,
 //! the dense solve, a window above the dense limit, the resistance of a
 //! net, the join, with the windowed solve, or the
 //! reduction. Nothing is built on a fault.
@@ -182,11 +364,14 @@
 //!     thickness_um: 0.3,
 //!     sheet_resistance_ohm_per_sq: sheet,
 //!     etch_bias_um: 0.0,
+//!     tc1_per_k: None,
+//!     tc2_per_k2: None,
 //! };
 //! let stackup = Stackup {
 //!     dielectrics: vec![],
 //!     conductors: vec![conductor("M1", 68, 0.1)],
 //!     vias: vec![],
+//!     reference_temperature_c: None,
 //! };
 //! let rect = |x0, y0, x1, y1| {
 //!     vec![
@@ -249,8 +434,17 @@ use std::fmt;
 
 use serde::Serialize;
 
+pub use refinement::{
+    refine, CouplingChange, Goal, GroundChange, GroupedChange, HaloLine, Level, NetChange,
+    Refinement, RefinementReport, ResistanceChange, SmallCouplings, ValueChange, Worst,
+    WorstResistance, DEFAULT_MAX_PANELS, DEFAULT_SMALL_COUPLING,
+};
+
+mod refinement;
+
 use crate::capacitance::{
     self, Maxwell, Medium, SolveError, StratifiedMedium, SurfaceConvention, WindowError, Windowed,
+    WindowedAdmittance,
 };
 use crate::layout::{self, Layout, Net, NetPin, Nets, PinKind};
 use crate::rc;
@@ -258,7 +452,7 @@ use crate::reduce::{self, Kind, Network};
 use crate::resistance::{self, Conductor, MeshControl, MultilayerExtraction, Solver};
 use crate::spef;
 use crate::spice;
-use crate::stackup::Stackup;
+use crate::stackup::{LayerKind, Stackup, TemperatureError};
 
 /// The halo of the windowed solve under [`Options::default`], in
 /// micrometres.
@@ -267,6 +461,12 @@ pub const DEFAULT_HALO_UM: f64 = 5.0;
 /// The section side of the windowed solve under [`Options::default`], in
 /// micrometres.
 pub const DEFAULT_SECTION_UM: f64 = 10.0;
+
+/// The threads of the windowed solve under [`Options::default`]: one, the
+/// calling thread alone, which starts no thread. The solve gives the same
+/// files at every count
+/// ([`threads`](capacitance::WindowControl::threads)).
+pub const DEFAULT_THREADS: usize = 1;
 
 /// What [`extract`] is given beyond the layout, the stackup and the
 /// dielectric: the settings of every stage.
@@ -284,8 +484,8 @@ pub struct Options {
     pub solver: Solver,
     /// The settings of the capacitance solve, dense or windowed.
     pub solve: capacitance::SolveControl,
-    /// The halo and the section side of the windowed solve, taken above
-    /// the dense limit and, under `windowed`, below it.
+    /// The halo, the section side and the threads of the windowed solve,
+    /// taken above the dense limit and, under `windowed`, below it.
     pub windows: capacitance::WindowControl,
     /// Take the windowed solve below the dense limit too, so that the two
     /// paths can be compared on one layout.
@@ -297,6 +497,25 @@ pub struct Options {
     /// well as the marked [floating metal](#floating-metal): false by
     /// default, when such a conductor is a derived net held at zero volts.
     pub float_unnamed: bool,
+    /// The temperature of the resistances in degrees Celsius, as
+    /// [Temperature](#temperature) says: every sheet resistance and
+    /// resistance per cut of a layer that carries a temperature
+    /// coefficient is scaled to it before anything is meshed. `None`
+    /// leaves every resistance as written.
+    pub temperature_c: Option<f64>,
+    /// The [process corner](#corners) the stackup and the dielectric are
+    /// at, which the JSON summary and the SPEF file name. It is a label
+    /// alone and changes nothing that is extracted.
+    pub corner: Option<String>,
+    /// The frequency of a [narrowband](#narrowband) extraction in hertz.
+    /// `None` and zero are the electrostatic extraction.
+    pub frequency_hz: Option<f64>,
+    /// How many times every cell of the panel mesh and of the sheet mesh is
+    /// cut in two along each of its axes, over what `panels` and `sheets`
+    /// say: zero, the default, is their mesh. Each step is strictly finer,
+    /// whatever their limits are, and is what [`refine`] takes: see
+    /// [Refinement](#refinement).
+    pub halvings: u32,
 }
 
 impl Default for Options {
@@ -311,10 +530,15 @@ impl Default for Options {
             windows: capacitance::WindowControl {
                 halo_um: DEFAULT_HALO_UM,
                 section_um: DEFAULT_SECTION_UM,
+                threads: DEFAULT_THREADS,
             },
             windowed: false,
             threshold_s: 0.0,
             float_unnamed: false,
+            temperature_c: None,
+            corner: None,
+            frequency_hz: None,
+            halvings: 0,
         }
     }
 }
@@ -326,7 +550,8 @@ impl Default for Options {
 pub enum Dielectric {
     /// A homogeneous dielectric and its boundary.
     Homogeneous(Medium),
-    /// Planar dielectric slabs, lossless as the solve is.
+    /// Planar dielectric slabs. Their conductivity enters under a positive
+    /// [`Options::frequency_hz`] alone.
     Stratified(StratifiedMedium),
 }
 
@@ -334,7 +559,7 @@ pub enum Dielectric {
 /// the SPEF writer takes, and the summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
-    /// The network of every net with two pins or more, reduced.
+    /// The network of every net with a pin, reduced.
     pub network: Network,
     /// The design the SPEF file names: its nets, their nodes and pins.
     pub design: spef::Design,
@@ -390,17 +615,12 @@ impl Extraction {
                 elements_before: summary.reduction.elements_before,
                 elements_after: summary.reduction.elements_after,
             },
+            corner: summary.corner.as_deref(),
+            narrowband: summary.narrowband.as_ref(),
+            temperature: summary.temperature.as_ref(),
             floating: (summary.floating.conductors > 0).then_some(&summary.floating),
-            warnings: summary
-                .warnings
-                .iter()
-                .map(|warning| WarningJson {
-                    code: warning.code,
-                    net: &warning.net,
-                    pins: warning.pins,
-                    message: warning.to_string(),
-                })
-                .collect(),
+            refinement: summary.refinement.as_ref(),
+            warnings: summary.warnings.iter().map(WarningJson::of).collect(),
         };
         let mut text = serde_json::to_string_pretty(&report)?;
         text.push('\n');
@@ -418,7 +638,7 @@ pub struct Summary {
     pub panels: usize,
     /// Which capacitance solve ran, and what the windowed one reports.
     pub solve: Solve,
-    /// The nets in the files: those with two pins or more.
+    /// The nets in the files: those with a pin.
     pub net_count: usize,
     /// The pins of those nets, the ports of the SPICE subcircuit.
     pub port_count: usize,
@@ -429,8 +649,78 @@ pub struct Summary {
     /// The floating metal the capacitance solve eliminated: how many
     /// conductors, and those a window cut. Of no conductor by default.
     pub floating: Floating,
-    /// One per net of the layout left out of the files, by name.
+    /// The temperature the resistances were scaled to, under
+    /// [`Options::temperature_c`]: `None` without one, when every
+    /// resistance is as written.
+    pub temperature: Option<Temperature>,
+    /// The name of the process corner, [`Options::corner`].
+    pub corner: Option<String>,
+    /// The frequency asked for, under [`Options::frequency_hz`].
+    pub narrowband: Option<Narrowband>,
+    /// Omitted nets, layers without temperature coefficients, and any
+    /// material warnings from the CLI's structure reader, bottom to top.
     pub warnings: Vec<Warning>,
+    /// The sheet cells of the resistance meshes of every extracted net.
+    pub cells: usize,
+    /// What [`refine`] found between its meshes: `None` from [`extract`].
+    pub refinement: Option<RefinementReport>,
+}
+
+/// The [`conductance_stage`](Narrowband::conductance_stage) of the substrate
+/// conductance totals.
+pub const CONDUCTANCE_STAGE: &str = "extracted_before_reduction";
+
+/// The frequency of an extraction that asked for one, as
+/// [`Summary::narrowband`] holds it and the JSON summary writes it under
+/// `narrowband`: see [Narrowband](#narrowband).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Narrowband {
+    /// The frequency asked for, in hertz.
+    pub frequency_hz: f64,
+    /// Which network the substrate conductance totals of the nets describe,
+    /// [`CONDUCTANCE_STAGE`]; absent when the solve was electrostatic, at
+    /// zero frequency or with no conducting or lossy slab, and no net has totals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conductance_stage: Option<&'static str>,
+}
+
+/// The substrate conductances of one net in the network as extracted,
+/// before any reduction, in siemens. Metal conductances, which join nodes
+/// of one net, are in neither.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct SubstrateConductance {
+    /// The sum of the conductances from the nodes of the net to ground.
+    pub ground_s: f64,
+    /// The sum of the conductances between the nodes of the net and those
+    /// of each other net, by its name, at its full value in both.
+    pub coupling_s: BTreeMap<String, f64>,
+}
+
+/// The temperature the resistances were scaled to, as
+/// [`Summary::temperature`] holds it and the JSON summary writes it under
+/// `temperature`, and only when one was asked for.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Temperature {
+    /// The temperature of the resistances, in degrees Celsius.
+    pub celsius: f64,
+    /// The reference temperature of the stackup the coefficients apply
+    /// from, in degrees Celsius; absent when the stackup gives none, and
+    /// then no layer carries a coefficient.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_celsius: Option<f64>,
+}
+
+impl Temperature {
+    /// The comment the SPEF file carries after its header.
+    fn comment(&self) -> String {
+        match self.reference_celsius {
+            Some(reference) => format!(
+                "resistances at {} C (reference {reference} C)",
+                self.celsius
+            ),
+            None => format!("resistances at {} C", self.celsius),
+        }
+    }
 }
 
 /// The floating metal of a layout, as [`Summary::floating`] counts it and
@@ -485,6 +775,12 @@ pub struct Windows {
     /// were combined, `None` when no two nets shared a window. It is not
     /// an error estimate: see [Summary](#summary).
     pub asymmetry: Option<Asymmetry>,
+    /// The same of the substrate conductance of a [complex](#narrowband)
+    /// windowed solve, its couplings in siemens and `relative` over `ω`
+    /// times the geometric mean of the two diagonal capacitances; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conductance_asymmetry: Option<Box<Asymmetry>>,
     /// The floating conductors a window held only in part, as
     /// [`Floating::cut`] lists them; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -533,9 +829,10 @@ impl Serialize for DroppedPairs {
 pub struct Asymmetry {
     /// The two nets, in byte order.
     pub nets: [String; 2],
-    /// The coupling in farads from the windows of the first net.
+    /// The coupling from the windows of the first net, in farads, or in
+    /// siemens for [`Windows::conductance_asymmetry`].
     pub from_first: f64,
-    /// The coupling in farads from the windows of the second.
+    /// The coupling from the windows of the second, in the same unit.
     pub from_second: f64,
     /// `|from_first − from_second|` over the geometric mean of the two
     /// diagonal entries.
@@ -545,15 +842,7 @@ pub struct Asymmetry {
 impl Windows {
     /// The report of `solve`, a windowed solve over nets.
     fn of(solve: Windowed) -> Self {
-        let asymmetry = solve.asymmetry.map(|worst| {
-            let [first, second] = [worst.row, worst.column].map(|k| solve.conductors[k].clone());
-            Asymmetry {
-                nets: [first, second],
-                from_first: worst.from_row,
-                from_second: worst.from_column,
-                relative: worst.relative,
-            }
-        });
+        let asymmetry = Asymmetry::of(solve.asymmetry, &solve.conductors);
         Self {
             halo_um: solve.control.halo_um,
             section_um: solve.control.section_um,
@@ -565,8 +854,41 @@ impl Windows {
                 pairs: solve.dropped,
             },
             asymmetry,
+            conductance_asymmetry: None,
             cut_floating: solve.cut_floating,
         }
+    }
+
+    /// The report of `solve`, a complex windowed solve over nets.
+    fn of_admittance(solve: WindowedAdmittance) -> Self {
+        let nets = solve.admittance.conductors;
+        let asymmetry = Asymmetry::of(solve.capacitance_asymmetry, &nets);
+        let conductance_asymmetry = Asymmetry::of(solve.conductance_asymmetry, &nets).map(Box::new);
+        Self {
+            halo_um: solve.control.halo_um,
+            section_um: solve.control.section_um,
+            windows: solve.windows,
+            largest_window: solve.largest_window,
+            complete: solve.complete,
+            dropped: DroppedPairs {
+                nets,
+                pairs: solve.dropped,
+            },
+            asymmetry,
+            conductance_asymmetry,
+            cut_floating: solve.cut_floating,
+        }
+    }
+}
+
+impl Asymmetry {
+    fn of(worst: Option<capacitance::windowed::Asymmetry>, conductors: &[String]) -> Option<Self> {
+        worst.map(|worst| Self {
+            nets: [worst.row, worst.column].map(|k| conductors[k].clone()),
+            from_first: worst.from_row,
+            from_second: worst.from_column,
+            relative: worst.relative,
+        })
     }
 }
 
@@ -590,8 +912,12 @@ pub struct NetSummary {
     pub coupling_capacitance_f: BTreeMap<String, f64>,
     /// The resistance in ohms between each pair of the net's pins, the
     /// others floating: the resistance extraction's own, which the
-    /// reduction keeps at direct current.
+    /// reduction keeps at direct current. Empty for a net with one pin.
     pub resistance_ohm: Vec<Resistance>,
+    /// The [substrate conductances](#narrowband) of the net, from a
+    /// complex solve alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub substrate_conductance: Option<SubstrateConductance>,
 }
 
 /// The resistance between two pins of a net.
@@ -605,44 +931,113 @@ pub struct Resistance {
     pub ohm: f64,
 }
 
-/// A net of the layout that is in no file, and why.
+/// A diagnostic about a net or layer in the extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Warning {
+pub enum Warning {
+    /// The net has no pin, so no network.
+    TooFewPins {
+        /// The name of the net.
+        net: String,
+        /// How many pins the net has: zero in a warning of [`extract`].
+        pins: usize,
+    },
+    /// A temperature was asked for and the conductor or via layer carries
+    /// no temperature coefficient, so its resistance is as written.
+    NoTemperatureCoefficient {
+        /// Which kind of layer.
+        kind: LayerKind,
+        /// The conductor by name, or the via layer as
+        /// [`ViaLayer::name`](crate::stackup::ViaLayer::name) writes it.
+        layer: String,
+    },
+    /// A slab of the stratified medium conducts and the extraction is
+    /// electrostatic, which ignores it: see [Narrowband](#narrowband).
+    ConductivityIgnored,
+    /// A slab of the stratified medium has a dielectric loss and the
+    /// extraction is electrostatic, which ignores it: see
+    /// [Narrowband](#narrowband).
+    DielectricLossIgnored,
+    /// A structure layer names a material and omits its conductivity.
+    NonConductingMaterial {
+        /// The dielectric layer's name in the structure file.
+        layer: String,
+    },
+}
+
+impl Warning {
     /// Which warning it is.
-    pub code: Code,
-    /// The name of the net.
-    pub net: String,
-    /// How many pins the net has.
-    pub pins: usize,
+    pub fn code(&self) -> Code {
+        match self {
+            Self::TooFewPins { .. } => Code::TooFewPins,
+            Self::NoTemperatureCoefficient { .. } => Code::NoTemperatureCoefficient,
+            Self::NonConductingMaterial { .. } => Code::NonConductingMaterial,
+            Self::ConductivityIgnored => Code::ConductivityIgnored,
+            Self::DielectricLossIgnored => Code::DielectricLossIgnored,
+        }
+    }
 }
 
 /// The kinds of [`Warning`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// The net has no pin or one, so no network.
+    /// The net has no pin, so no network.
     TooFewPins,
+    /// A temperature was asked for and the layer carries no temperature
+    /// coefficient, so its resistance is as written.
+    NoTemperatureCoefficient,
+    /// A material reference with no explicit conductivity in the structure file.
+    NonConductingMaterial,
+    /// The electrostatic extraction ignored the conductivity of a slab.
+    ConductivityIgnored,
+    /// The electrostatic extraction ignored the dielectric loss of a slab.
+    DielectricLossIgnored,
 }
 
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::TooFewPins => "too_few_pins",
+            Self::NoTemperatureCoefficient => "no_temperature_coefficient",
+            Self::NonConductingMaterial => "non_conducting_material",
+            Self::ConductivityIgnored => "conductivity_ignored",
+            Self::DielectricLossIgnored => "dielectric_loss_ignored",
         })
     }
 }
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.code {
-            Code::TooFewPins => write!(
+        match self {
+            Self::TooFewPins { net, pins } => write!(
                 f,
-                "net `{}` has {} pin{} and no network: at least two are needed. Its metal is \
-                 held at zero volts in the capacitance solve, so its capacitance counts as its \
-                 neighbours' to ground and its pin has none",
-                self.net,
-                self.pins,
-                if self.pins == 1 { "" } else { "s" }
+                "net `{net}` has {pins} pin{} and no network: at least two are needed. Its \
+                 metal is held at zero volts in the capacitance solve, so its capacitance \
+                 counts as its neighbours' to ground and its pin has none",
+                if *pins == 1 { "" } else { "s" }
+            ),
+            Self::NoTemperatureCoefficient { kind, layer } => write!(
+                f,
+                "{} `{layer}` carries no temperature coefficient: its resistance is as \
+                 written at the temperature of the extraction",
+                kind.layer()
+            ),
+            Self::NonConductingMaterial { layer } => write!(
+                f,
+                "dielectric layer `{layer}` gives `material` and `eps_r` but omits \
+                 `conductivity_s_m`. pex treats it as nonconducting"
+            ),
+            Self::ConductivityIgnored => write!(
+                f,
+                "a dielectric slab conducts and the extraction is electrostatic: its \
+                 conductivity is ignored and the network holds no substrate conductance. \
+                 Give a positive frequency to include it"
+            ),
+            Self::DielectricLossIgnored => write!(
+                f,
+                "a dielectric slab has a loss and the extraction is electrostatic: its loss is \
+                 ignored and the network holds no loss conductance. Give a positive frequency to \
+                 include it"
             ),
         }
     }
@@ -662,16 +1057,48 @@ struct Report<'a> {
     nets: &'a [NetSummary],
     reduction: Reduction,
     #[serde(skip_serializing_if = "Option::is_none")]
+    corner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narrowband: Option<&'a Narrowband>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<&'a Temperature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     floating: Option<&'a Floating>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refinement: Option<&'a RefinementReport>,
     warnings: Vec<WarningJson<'a>>,
 }
 
+/// A [`Warning`] as the JSON summary writes it: its code, what it names
+/// and its message.
 #[derive(Serialize)]
 struct WarningJson<'a> {
     code: Code,
-    net: &'a str,
-    pins: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pins: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer: Option<&'a str>,
     message: String,
+}
+
+impl<'a> WarningJson<'a> {
+    fn of(warning: &'a Warning) -> Self {
+        let (net, pins, layer) = match warning {
+            Warning::TooFewPins { net, pins } => (Some(net.as_str()), Some(*pins), None),
+            Warning::NoTemperatureCoefficient { layer, .. }
+            | Warning::NonConductingMaterial { layer } => (None, None, Some(layer.as_str())),
+            Warning::ConductivityIgnored | Warning::DielectricLossIgnored => (None, None, None),
+        };
+        Self {
+            code: warning.code(),
+            net,
+            pins,
+            layer,
+            message: warning.to_string(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -686,12 +1113,21 @@ struct Reduction {
 /// Why nothing was extracted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
+    /// The stackup could not be brought to [`Options::temperature_c`]: a
+    /// coefficient with no reference temperature, a factor that is not
+    /// finite and positive, or a temperature that is not finite.
+    Temperature(TemperatureError),
     /// [`Layout::resolve`] refused the layout, or the etch bias could not
     /// be applied to a sheet.
     Layout(layout::Error),
     /// The node name of a pin is `pin`, `<net>:<layer>:<k>`, the name of an
     /// unknown of a net.
     PinNamesACell { pin: String },
+    /// [`Options::frequency_hz`] is negative or not finite.
+    InvalidFrequency(f64),
+    /// [`Options::frequency_hz`] with a homogeneous dielectric, which has
+    /// no conductivity.
+    HomogeneousFrequency,
     /// The panel mesh could not be cut.
     Mesh(capacitance::Error),
     /// The dense solve failed.
@@ -710,16 +1146,49 @@ pub enum Error {
     Join(rc::Error),
     /// The network could not be reduced.
     Reduce(reduce::Error),
+    /// [`refine`] with a positive frequency over a conducting or lossy slab: the
+    /// changes of substrate conductances are not measured.
+    RefinementNarrowband,
+    /// [`refine`] of a layout of which no net is extracted: there is no
+    /// value to compare between two meshes.
+    NothingToCompare,
+    /// [`Refinement`] asks for no finer mesh, or for a target or a small
+    /// coupling fraction that is not finite and positive.
+    InvalidRefinement,
+    /// A finer mesh of [`refine`], with `halvings` halvings over that of the
+    /// options, could not be extracted.
+    FinerMesh { halvings: u32, error: Box<Error> },
+    /// The target of [`refine`] was not met within its limit of panels: the
+    /// next mesh, of `panels` panels, is above `max_panels`. `change` is the
+    /// largest change between the two finest meshes solved, `None` when
+    /// fewer than two were.
+    NotConverged {
+        target: f64,
+        change: Option<f64>,
+        panels: usize,
+        max_panels: usize,
+    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Temperature(error) => write!(f, "{error}"),
             Self::Layout(error) => write!(f, "{error}"),
             Self::PinNamesACell { pin } => write!(
                 f,
                 "the node name of a pin, {pin:?}, is that of an unknown of a net, \
                  `<net>:<layer>:<k>`: rename it"
+            ),
+            Self::InvalidFrequency(hertz) => write!(
+                f,
+                "the frequency must be finite and not negative, in hertz, not {hertz}"
+            ),
+            Self::HomogeneousFrequency => write!(
+                f,
+                "a frequency needs the stratified dielectric of the stackup slabs: a \
+                 homogeneous dielectric has no conductivity. Extract stratified, or give \
+                 no frequency"
             ),
             Self::Mesh(error) => write!(f, "{error}"),
             Self::Solve(error) => write!(f, "{error}"),
@@ -736,6 +1205,46 @@ impl fmt::Display for Error {
             Self::Resistance(error) => write!(f, "{error}"),
             Self::Join(error) => write!(f, "{error}"),
             Self::Reduce(error) => write!(f, "{error}"),
+            Self::RefinementNarrowband => write!(
+                f,
+                "mesh refinement does not measure substrate conductances: give no positive \
+                 frequency over a conducting or lossy slab with it"
+            ),
+            Self::NothingToCompare => write!(
+                f,
+                "no net is extracted, so a mesh refinement has nothing to compare. Nothing is \
+                 written"
+            ),
+            Self::InvalidRefinement => write!(
+                f,
+                "a refinement needs one finer mesh or more, or a finite positive target, and a \
+                 finite, not negative small coupling fraction"
+            ),
+            Self::FinerMesh { halvings, error } => write!(
+                f,
+                "the mesh refined by {halvings} halving{} cannot be extracted: {error}",
+                if *halvings == 1 { "" } else { "s" }
+            ),
+            Self::NotConverged {
+                target,
+                change,
+                panels,
+                max_panels,
+            } => {
+                write!(f, "the refinement target {target} was not met: ")?;
+                match change {
+                    Some(change) => write!(
+                        f,
+                        "the largest change between the two finest meshes solved is {change:.3e}"
+                    )?,
+                    None => write!(f, "fewer than two meshes could be compared")?,
+                }
+                write!(
+                    f,
+                    ", and the next mesh holds {panels} panels, above the limit of {max_panels}. \
+                     Nothing is written"
+                )
+            }
         }
     }
 }
@@ -754,16 +1263,84 @@ pub fn extract(
     dielectric: &Dielectric,
     options: &Options,
 ) -> Result<Extraction, Error> {
+    match extract_within(layout, stackup, dielectric, options, None) {
+        Ok(extraction) => Ok(extraction),
+        Err(Stopped::Failed(error)) => Err(error),
+        Err(Stopped::OverLimit(_)) => unreachable!("there is no limit"),
+    }
+}
+
+/// Why [`extract_within`] gave no extraction.
+enum Stopped {
+    Failed(Error),
+    /// The panels of the mesh, above the limit: nothing was solved.
+    OverLimit(usize),
+}
+
+impl From<Error> for Stopped {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// [`extract`], solving no mesh of more than `max_panels` panels.
+fn extract_within(
+    layout: &Layout,
+    stackup: &Stackup,
+    dielectric: &Dielectric,
+    options: &Options,
+    max_panels: Option<usize>,
+) -> Result<Extraction, Stopped> {
+    if let Some(hertz) = options.frequency_hz {
+        if !(hertz.is_finite() && hertz >= 0.0) {
+            return Err(Error::InvalidFrequency(hertz).into());
+        }
+        if matches!(dielectric, Dielectric::Homogeneous(_)) {
+            return Err(Error::HomogeneousFrequency.into());
+        }
+    }
+    // The frequency of a complex solve, when this extraction has one.
+    let lossy = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
+    let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && lossy);
+    // The stackup at the temperature, before anything reads a resistance.
+    let scaled = options
+        .temperature_c
+        .map(|celsius| stackup.at_temperature(celsius))
+        .transpose()
+        .map_err(Error::Temperature)?;
+    let stackup = scaled.as_ref().unwrap_or(stackup);
+    let temperature = options.temperature_c.map(|celsius| Temperature {
+        celsius,
+        reference_celsius: stackup.reference_temperature_c,
+    });
     let nets = layout.resolve(stackup).map_err(Error::Layout)?;
     check_pin_names(&nets, stackup)?;
-    let (extracted, warnings) = partition(&nets, options.float_unnamed);
+    let (extracted, mut warnings) = partition(&nets, options.float_unnamed);
+    if temperature.is_some() {
+        warnings.extend(
+            stackup
+                .layers_without_coefficients()
+                .map(|(kind, layer)| Warning::NoTemperatureCoefficient { kind, layer }),
+        );
+    }
+    if let (Dielectric::Stratified(medium), None) = (dielectric, frequency) {
+        if !medium.is_insulating() {
+            warnings.push(Warning::ConductivityIgnored);
+        }
+        if medium.has_dielectric_loss() {
+            warnings.push(Warning::DielectricLossIgnored);
+        }
+    }
     let mut geometry = nets.geometry(options.surface);
     for net in nets.nets().iter() {
         if is_floating(net, options.float_unnamed) {
             geometry.floating.insert(net.name.clone());
         }
     }
-    let panels = capacitance::mesh(&geometry, &options.panels).map_err(Error::Mesh)?;
+    let split = 1usize.checked_shl(options.halvings).unwrap_or(usize::MAX);
+    let panels = capacitance::mesh_split(&geometry, &options.panels, split, max_panels)
+        .map_err(Error::Mesh)?
+        .map_err(Stopped::OverLimit)?;
     let sheets = extracted
         .iter()
         .map(|&net| nets.conductors(net, true).map_err(Error::Layout))
@@ -771,11 +1348,12 @@ pub fn extract(
     let extractions = sheets
         .iter()
         .map(|sheet| {
-            resistance::extract_multilayer_mesh(
+            resistance::extract_multilayer_mesh_split(
                 &layers(sheet),
                 &sheet.cuts,
                 nets.dbu_um(),
                 &options.sheets,
+                split,
                 &options.solver,
             )
             .map_err(Error::Resistance)
@@ -789,14 +1367,25 @@ pub fn extract(
             extraction,
         })
         .collect();
-    let (joined, solved) = join(
-        &multilayer,
-        &panels,
-        dielectric,
-        options,
-        stackup,
-        nets.dbu_um(),
-    )?;
+    let (joined, solved) = match (frequency, dielectric) {
+        (Some(hz), Dielectric::Stratified(medium)) => join_narrowband(
+            &multilayer,
+            &panels,
+            medium,
+            hz,
+            options,
+            stackup,
+            nets.dbu_um(),
+        )?,
+        _ => join(
+            &multilayer,
+            &panels,
+            dielectric,
+            options,
+            stackup,
+            nets.dbu_um(),
+        )?,
+    };
     let reduction = joined
         .network
         .reduce(options.threshold_s)
@@ -807,16 +1396,31 @@ pub fn extract(
         &extracted,
         &joined,
         &reduction.network,
+        options
+            .corner
+            .iter()
+            .map(|corner| format!("corner {corner}"))
+            .chain(temperature.as_ref().map(Temperature::comment))
+            .chain(frequency.map(|hz| format!("capacitance extracted at {hz} Hz")))
+            .collect(),
     );
-    let summary = summary(
-        &nets,
-        &extracted,
-        &extractions,
-        &joined,
-        &reduction,
-        solved,
-        warnings,
-    );
+    let summary = Summary {
+        temperature,
+        corner: options.corner.clone(),
+        narrowband: options.frequency_hz.map(|frequency_hz| Narrowband {
+            frequency_hz,
+            conductance_stage: frequency.map(|_| CONDUCTANCE_STAGE),
+        }),
+        ..summary(
+            &nets,
+            &extracted,
+            &extractions,
+            &joined,
+            &reduction,
+            solved,
+            warnings,
+        )
+    };
     Ok(Extraction {
         network: reduction.network,
         design,
@@ -862,9 +1466,8 @@ fn partition(nets: &Nets<'_>, float_unnamed: bool) -> (Vec<usize>, Vec<Warning>)
             continue;
         }
         let pins = net.pins().count();
-        if pins < 2 {
-            warnings.push(Warning {
-                code: Code::TooFewPins,
+        if pins == 0 {
+            warnings.push(Warning::TooFewPins {
                 net: net.name.clone(),
                 pins,
             });
@@ -884,6 +1487,8 @@ struct Solved {
     solve: Solve,
     /// The floating conductors, and those a window held only in part.
     floating: Floating,
+    /// Whether the solve was complex, so each net has substrate totals.
+    complex: bool,
 }
 
 /// Joins the resistive `nets` with the charges of their panels: those of
@@ -907,6 +1512,7 @@ fn join(
             conductors: panels.floating.len(),
             cut,
         },
+        complex: false,
     };
     if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
         let (window, control) = (&options.windows, &options.solve);
@@ -926,6 +1532,51 @@ fn join(
     let maxwell = solve(panels, dielectric, &options.solve)?;
     let joined =
         rc::extract_multilayer(nets, panels, &maxwell, stackup, dbu_um).map_err(Error::Join)?;
+    Ok((joined, solved(Solve::Dense, Vec::new())))
+}
+
+/// [`join`] from a complex solve at `frequency_hz`, with the substrate
+/// conductances: one dense solve, or, when `options.windowed` is set or the
+/// mesh is above the limit of one, a windowed solve; see
+/// [Narrowband](#narrowband).
+fn join_narrowband(
+    nets: &[rc::MultilayerNet<'_>],
+    panels: &capacitance::PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    options: &Options,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<(rc::Extraction, Solved), Error> {
+    let solved = |solve, cut| Solved {
+        panels: panels.panels.len(),
+        solve,
+        floating: Floating {
+            conductors: panels.floating.len(),
+            cut,
+        },
+        complex: true,
+    };
+    if options.windowed || panels.panels.len() > capacitance::admittance::MAX_COMPLEX_PANELS {
+        let found = rc::extract_windowed_multilayer_admittance(
+            nets,
+            panels,
+            medium,
+            frequency_hz,
+            &options.windows,
+            &options.solve,
+            stackup,
+            dbu_um,
+        )
+        .map_err(windowed_error)?;
+        let cut = found.solve.cut_floating.clone();
+        let solve = Solve::Windowed(Windows::of_admittance(found.solve));
+        return Ok((found.extraction, solved(solve, cut)));
+    }
+    let solve = capacitance::solve_admittance_charges(panels, medium, frequency_hz, &options.solve)
+        .map_err(Error::Solve)?;
+    let joined = rc::extract_multilayer_admittance(nets, panels, &solve, stackup, dbu_um)
+        .map_err(Error::Join)?;
     Ok((joined, solved(Solve::Dense, Vec::new())))
 }
 
@@ -976,6 +1627,7 @@ fn design(
     extracted: &[usize],
     joined: &rc::Extraction,
     reduced: &Network,
+    comments: Vec<String>,
 ) -> spef::Design {
     let kept: HashSet<&str> = reduced
         .nodes()
@@ -1003,6 +1655,7 @@ fn design(
     }
     spef::Design {
         name: name.to_owned(),
+        comments,
         nets: design,
     }
 }
@@ -1044,6 +1697,26 @@ fn summary(
     let mut nodes_after = vec![0; count];
     let mut ground = vec![0.0; count];
     let mut coupling: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); count];
+    let mut substrate = vec![SubstrateConductance::default(); count];
+    for element in joined.network.elements() {
+        let Kind::Conductance(siemens) = element.kind else {
+            continue;
+        };
+        let a = net_of[element.a.as_str()];
+        match &element.b {
+            None => substrate[a].ground_s += siemens,
+            Some(b) => {
+                // Within one net it is metal.
+                let b = net_of[b.as_str()];
+                if a != b {
+                    for (from, to) in [(a, b), (b, a)] {
+                        let name = nets.nets()[extracted[to]].name.clone();
+                        *substrate[from].coupling_s.entry(name).or_insert(0.0) += siemens;
+                    }
+                }
+            }
+        }
+    }
     for node in reduction.network.nodes() {
         nodes_after[net_of[node.name.as_str()]] += 1;
     }
@@ -1067,6 +1740,7 @@ fn summary(
             }
         }
     }
+    let solved_complex = solved.complex;
     let summaries: Vec<NetSummary> = extracted
         .iter()
         .enumerate()
@@ -1090,6 +1764,7 @@ fn summary(
                 ground_capacitance_f: ground[net],
                 coupling_capacitance_f: std::mem::take(&mut coupling[net]),
                 resistance_ohm: resistance,
+                substrate_conductance: solved_complex.then(|| std::mem::take(&mut substrate[net])),
             }
         })
         .collect();
@@ -1098,6 +1773,7 @@ fn summary(
         panels,
         solve,
         floating,
+        ..
     } = solved;
     Summary {
         dbu_um: nets.dbu_um(),
@@ -1106,8 +1782,16 @@ fn summary(
         net_count: summaries.len(),
         port_count,
         nets: summaries,
+        cells: extractions
+            .iter()
+            .map(|extraction| extraction.network.diagnostics.cells)
+            .sum(),
+        refinement: None,
         reduction: reduction.report.clone(),
         floating,
+        temperature: None,
+        corner: None,
+        narrowband: None,
         warnings,
     }
 }

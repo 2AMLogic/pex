@@ -37,9 +37,10 @@
 //! with [`bias::apply`], which defines the quantity and its refusals, a
 //! database unit being `dbu_um`. The mesh is that of the same shapes
 //! drawn at their final size on layers of zero bias, panel for panel; the
-//! two give the same matrix, bit for bit. A layer of zero bias leaves its
-//! shapes as they are, oblique edges included, and a bias that cannot be
-//! applied is an [`Error::EtchBias`] naming the shape.
+//! two give the same matrix, bit for bit. Edges of any slope are biased,
+//! the corners of a 45 degree edge within the rounding of the database
+//! grid. A layer of zero bias leaves its shapes as they are, and a bias
+//! that cannot be applied is an [`Error::EtchBias`] naming the shape.
 //!
 //! # Surface convention
 //!
@@ -495,18 +496,27 @@
 //!
 //! # Field-solver reference
 //!
-//! `cargo test --test geode_fem -- --nocapture` compares the solve with
-//! the field solutions of `geode-fem` for conductors of finite thickness,
-//! the shapes the closed forms and the published strip values above do
-//! not cover. The reference is `pex/tests/fixtures/geode-fem.json`: three
-//! cases solved with `geode` 0.10.0 (`2241f4cb7492`) and Gmsh 5.0.0
-//! outside the test suite, each on three tetrahedral meshes of 0.4, 0.2
-//! and 0.1 µm on the conductors, in two boxes whose side and top walls
-//! are 5 and 20 µm from the wires, the walls grounded and then natural.
-//! `scripts/geode-fem-reference.py` regenerates it; the test calls
-//! neither program, and derives the reference and its error from the
-//! committed series. Lengths are micrometres, capacitances femtofarads;
-//! the ground plane is at zero and `ε_r` 3.9 below.
+//! `cargo test --test geode_fem -- --nocapture` prints the Maxwell matrices
+//! for six thick-wire geometries over a ground plane at `z = 0`. The test
+//! derives the reference and its error from the committed tetrahedral mesh
+//! series in `pex/tests/fixtures/geode-fem.json`. To regenerate all six with
+//! `geode` 0.10.0 (`2241f4cb7492`) and Gmsh 5.0.0 on the path, run
+//!
+//! ```sh
+//! scripts/geode-fem-reference.py --oracle-check --threads 2 \
+//!   --work target/geode-meshes --output pex/tests/fixtures/geode-fem.json
+//! ```
+//!
+//! Both tables give capacitances in fF and lengths in µm. The signed
+//! difference is `(pex − reference) / |reference|`. For each entry the test
+//! bounds its magnitude by the sum of the panel, mesh and box errors.
+//!
+//! ## Synthetic stacks
+//!
+//! The three synthetic cases use conductor mesh sizes of 0.4, 0.2 and
+//! 0.1 µm. The near and far boxes have side margins of 5 and 20 µm and
+//! top walls at those heights. The dielectric at the ground plane has
+//! `ε_r = 3.9`.
 //!
 //! | Case | Wires | Panels | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
 //! |------|-------|--------|-------|-------|-------------|------------|-------------|------------|-----------|
@@ -517,10 +527,6 @@
 //! | Crossing | a 10 by 1 by 0.5 over a 0.6 by 10 by 0.4 at right angles, 0.5 and 1.4 over ground | 560, 1056, 1648 | self, along `x` | 2.1256 | 2.1537 | −1.31 % | 0.42 % | 3.9 % | 0.02 % |
 //! | Crossing | the same | the same | coupling | −0.3134 | −0.3144 | +0.30 % | 0.58 % | 6.5 % | 0.29 % |
 //! | Crossing | the same | the same | self, along `y` | 1.1742 | 1.1986 | −2.04 % | 0.31 % | 4.0 % | 0.13 % |
-//!
-//! Every entry is held to the sum of its panel error and its reference
-//! error, the mesh and the box error together, a self and a coupling
-//! entry each to its own. Neither error is read off the difference.
 //!
 //! *The box.* `pex` has an unbounded ground plane and is open above;
 //! `geode` closes the dielectric in a box. Grounded walls add
@@ -563,9 +569,66 @@
 //! the stratified pair solved as if the oxide filled all space moves a
 //! self entry 4.8 times and a coupling entry 8.0 times its bound, and the
 //! crossing wires with the heights of their layers exchanged 8.5 and 2.0
-//! times. Not compared with a field solver: conductive substrates, the
-//! stackups of a real process, resistance, and thin sheets, which the
-//! closed forms and the published strip values cover.
+//! times.
+//!
+//! ## SKY130 metal stack
+//!
+//! Both solvers use the ten planar dielectric slabs of
+//! `pex/tests/fixtures/sky130-stackup.toml`, with air above the polyimide.
+//! The file includes li1 through met5 and documents the SkyWater sources
+//! and the films merged or omitted. Every test wire is 3 µm long, 1 µm
+//! wide and 0.36 µm thick. The bottom of met1 is at 1.3761 µm and met2
+//! at 2.0061 µm. Parallel wires have a 1 µm edge-to-edge gap. In the
+//! crossing, met1 runs along x and met2 along y.
+//!
+//! `pex` grades 0.5 µm panels one and two levels towards the edges, using
+//! an integral tolerance of `1e-3`. The two-wire cases have 224 and 496
+//! panels, and the three-wire case has 336 and 744. Gmsh uses the Delaunay
+//! 2D algorithm (5), holding the conductor mesh size to a distance of 0.5 µm
+//! and grading it to 4 µm at 10 µm. The near box has a 5 µm side margin and
+//! a top at 13 µm. The far box has a 20 µm side margin and top at 20 µm.
+//! The met1 pair uses conductor mesh sizes of 0.2, 0.1 and 0.05 µm. The
+//! crossing and three-wire cases use 0.15, 0.075 and 0.0375 µm.
+//!
+//! The reference is the mean of the grounded and natural far-box Richardson
+//! extrapolations. Its error adds the larger last mesh change to half the
+//! difference between wall conditions at the finest mesh. The panel error
+//! is twice the last panel change. Both errors are percentages of the
+//! reference magnitude. The table shows one triangle of each matrix. The
+//! test checks both triangles and requires reference error below 2 % on
+//! each of the seven self entries.
+//!
+//! | Case | Row, column | `pex` (fF) | `geode` (fF) | Difference (%) | Panel error (%) | Reference error (%) |
+//! |------|-------------|-----------:|-------------:|---------------:|----------------:|--------------------:|
+//! | Pair | left, left | 0.573271 | 0.578541 | -0.911 | 0.969 | 1.933 |
+//! | Pair | left, right | -0.127284 | -0.127312 | +0.022 | 1.860 | 3.733 |
+//! | Pair | right, right | 0.573272 | 0.578065 | -0.829 | 0.970 | 1.938 |
+//! | Crossing | met1, met1 | 0.796885 | 0.808374 | -1.421 | 1.270 | 1.641 |
+//! | Crossing | met1, met2 | -0.384821 | -0.390360 | +1.419 | 1.787 | 2.275 |
+//! | Crossing | met2, met2 | 0.715471 | 0.727167 | -1.608 | 1.290 | 1.659 |
+//! | Neighbours | left, left | 0.573550 | 0.581227 | -1.321 | 0.966 | 1.285 |
+//! | Neighbours | left, middle | -0.124454 | -0.125703 | +0.994 | 1.838 | 2.314 |
+//! | Neighbours | left, right | -0.012195 | -0.012416 | +1.784 | 1.087 | 2.429 |
+//! | Neighbours | middle, middle | 0.606650 | 0.613805 | -1.166 | 1.077 | 1.333 |
+//! | Neighbours | middle, right | -0.124454 | -0.125913 | +1.159 | 1.835 | 2.248 |
+//! | Neighbours | right, right | 0.573550 | 0.581934 | -1.441 | 0.964 | 1.188 |
+//!
+//! Thin sheets have not been compared with a field solver. Their checks use
+//! the closed forms and published strip values above.
+//!
+//! ## Conductive substrates
+//!
+//! `cargo test --test geode_admittance --
+//! --nocapture` holds `G` and `C_eff` of [`solve_admittance`] to `geode eqs`
+//! solutions for thick wires over conductive silicon, at 0.01, 1 and 100
+//! times the substrate's pole; each entry is within its panel, mesh and box
+//! error. The full table and the derivation are in [`admittance`].
+//!
+//! | Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+//! |------|-------------------------------|---------|-----------------|-------------------------------|
+//! | One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+//! | Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+//! | Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
 //!
 //! # Example
 //!
@@ -662,10 +725,11 @@ pub mod admittance;
 /// Planar dielectric slabs and their spectral Green function.
 pub mod stratified;
 pub mod windowed;
-pub use admittance::{solve_admittance, Admittance};
+pub use admittance::{solve_admittance, solve_admittance_charges, Admittance, AdmittanceCharges};
 pub use stratified::{solve_stratified, Backside, StratifiedMedium};
 pub use windowed::{
-    solve_windowed, solve_windowed_stratified, Asymmetry, WindowControl, WindowError, Windowed,
+    solve_windowed, solve_windowed_admittance, solve_windowed_stratified, Asymmetry, WindowControl,
+    WindowError, Windowed, WindowedAdmittance,
 };
 
 use std::cmp::Ordering;
@@ -896,9 +960,9 @@ pub enum Error {
     /// surface would be counted twice.
     CoincidentConductor { first: usize, second: usize },
     /// The etch bias of the shape's layer could not be applied to the
-    /// shape, as [`bias::Error`] says: an edge of another slope, a bias
-    /// that is not a whole number of database units, or one that would
-    /// leave the shape another shape than the one drawn.
+    /// shape, as [`bias::Error`] says: a corner sharper than 30 degrees,
+    /// a bias that is not a whole number of database units, or one that
+    /// would leave the shape another shape than the one drawn.
     EtchBias { shape: usize, source: bias::Error },
     /// [`Geometry::floating`] names the conductor `conductor`, which no
     /// shape carries.
@@ -1075,7 +1139,7 @@ impl Band {
 
     /// Columns of no more than `edge` database units across the slab and
     /// the most rows any column is cut into.
-    fn cuts(&self, edge: f64, grading: u32) -> Result<(usize, usize), ()> {
+    fn cuts(&self, edge: f64, grading: u32, split: usize) -> Result<(usize, usize), ()> {
         let [h0, h1] = self.heights()?;
         Ok((
             graded_parts(
@@ -1083,14 +1147,29 @@ impl Band {
                 grading,
                 self.edges[0],
                 self.edges[1],
-            ),
-            graded_parts(parts(h0.max(h1), edge), grading, true, true),
+            )
+            .saturating_mul(split),
+            graded_parts(parts(h0.max(h1), edge), grading, true, true).saturating_mul(split),
         ))
+    }
+
+    /// The number of panels [`Band::panels`] gives, without making them.
+    fn panel_count(&self, edge: f64, grading: u32, split: usize) -> Result<usize, ()> {
+        let [h0, h1] = self.heights()?;
+        let cells = parts((self.x1 - self.x0) as f64, edge);
+        let mut count = 0usize;
+        for column in self.columns(cells, grading).windows(2) {
+            let (ta, tb) = (column[0] / cells as f64, column[1] / cells as f64);
+            let (ha, hb) = (h0 + (h1 - h0) * ta, h0 + (h1 - h0) * tb);
+            let rows = graded_parts(parts(ha.max(hb), edge), grading, true, true);
+            count = count.saturating_add(rows);
+        }
+        Ok(count.saturating_mul(split).saturating_mul(split))
     }
 
     /// Panels of the band in database units, columns left to right and
     /// rows bottom to top.
-    fn panels(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, ()> {
+    fn panels(&self, edge: f64, grading: u32, split: usize) -> Result<Vec<Vec<[f64; 2]>>, ()> {
         let [h0, h1] = self.heights()?;
         let (x0, x1) = (self.x0 as f64, self.x1 as f64);
         let (l0, l1) = (self.lower[0].to_f64(), self.lower[1].to_f64());
@@ -1098,20 +1177,25 @@ impl Band {
         let columns = self.columns(cells, grading);
         let mut panels = Vec::new();
         for column in columns.windows(2) {
-            let (ta, tb) = (column[0] / cells as f64, column[1] / cells as f64);
-            let (xa, xb) = (x0 + (x1 - x0) * ta, x0 + (x1 - x0) * tb);
-            let (la, lb) = (l0 + (l1 - l0) * ta, l0 + (l1 - l0) * tb);
-            let (ha, hb) = (h0 + (h1 - h0) * ta, h0 + (h1 - h0) * tb);
-            let height = parts(ha.max(hb), edge);
-            let rows = graded(height, grading, true, true);
-            for row in rows.windows(2) {
-                let (fa, fb) = (row[0] / height as f64, row[1] / height as f64);
-                panels.push(quad(
-                    [xa, la + fa * ha],
-                    [xb, lb + fa * hb],
-                    [xb, lb + fb * hb],
-                    [xa, la + fb * ha],
-                ));
+            // The rows are those of the whole column, so that its parts
+            // under `split` are equal cuts of its own panels.
+            let height_at = |at: f64| h0 + (h1 - h0) * (at / cells as f64);
+            let height = parts(height_at(column[0]).max(height_at(column[1])), edge);
+            let rows = subdivide(&graded(height, grading, true, true), split);
+            for part in subdivide(column, split).windows(2) {
+                let (ta, tb) = (part[0] / cells as f64, part[1] / cells as f64);
+                let (xa, xb) = (x0 + (x1 - x0) * ta, x0 + (x1 - x0) * tb);
+                let (la, lb) = (l0 + (l1 - l0) * ta, l0 + (l1 - l0) * tb);
+                let (ha, hb) = (h0 + (h1 - h0) * ta, h0 + (h1 - h0) * tb);
+                for row in rows.windows(2) {
+                    let (fa, fb) = (row[0] / height as f64, row[1] / height as f64);
+                    panels.push(quad(
+                        [xa, la + fa * ha],
+                        [xb, lb + fa * hb],
+                        [xb, lb + fb * hb],
+                        [xa, la + fb * ha],
+                    ));
+                }
             }
         }
         Ok(panels)
@@ -1236,12 +1320,14 @@ impl Prepared {
     }
 
     /// An upper bound on the panels of one face of the shape.
-    fn face_bound(&self, edge: f64, grading: u32) -> Result<usize, Error> {
+    fn face_bound(&self, edge: f64, grading: u32, split: usize) -> Result<usize, Error> {
         let xs = self.slabs();
         let mut bound = 0usize;
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                let (columns, rows) = band.cuts(edge, grading).map_err(|()| self.overflow())?;
+                let (columns, rows) = band
+                    .cuts(edge, grading, split)
+                    .map_err(|()| self.overflow())?;
                 bound = bound.saturating_add(columns.saturating_mul(rows));
             }
         }
@@ -1250,8 +1336,9 @@ impl Prepared {
 
     /// The number of wall panels of the shape, for edges no longer than
     /// `edge_dbu` database units and no taller than `edge_um` micrometres.
-    fn wall_count(&self, edge_dbu: f64, edge_um: f64, grading: u32) -> usize {
-        let up = graded_parts(parts(self.thickness_um, edge_um), grading, true, true);
+    fn wall_count(&self, edge_dbu: f64, edge_um: f64, grading: u32, split: usize) -> usize {
+        let rows = parts(self.thickness_um, edge_um);
+        let up = graded_parts(rows, grading, true, true).saturating_mul(split);
         self.rings()
             .flat_map(corners)
             .map(|(segment, turns)| {
@@ -1260,7 +1347,8 @@ impl Prepared {
                     grading,
                     turns[0],
                     turns[1],
-                );
+                )
+                .saturating_mul(split);
                 along.saturating_mul(up)
             })
             .fold(0, usize::saturating_add)
@@ -1269,12 +1357,18 @@ impl Prepared {
     /// Footprint panels in database units: convex counter-clockwise
     /// triangles and quadrilaterals, slabs left to right, bands bottom to
     /// top, columns left to right, rows bottom to top.
-    fn footprint(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, Error> {
+    fn footprint(
+        &self,
+        edge: f64,
+        grading: u32,
+        split: usize,
+    ) -> Result<Vec<Vec<[f64; 2]>>, Error> {
         let xs = self.slabs();
         let mut panels = Vec::new();
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                panels.extend(band.panels(edge, grading).map_err(|()| self.overflow())?);
+                let band = band.panels(edge, grading, split);
+                panels.extend(band.map_err(|()| self.overflow())?);
             }
         }
         Ok(panels)
@@ -1347,6 +1441,17 @@ fn parts(span: f64, edge: f64) -> usize {
         return usize::MAX;
     }
     (ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize
+}
+
+/// `cuts` with each interval between two neighbours cut into `split` equal
+/// parts.
+fn subdivide(cuts: &[f64], split: usize) -> Vec<f64> {
+    let mut fine = Vec::new();
+    for pair in cuts.windows(2) {
+        fine.extend((0..split).map(|k| pair[0] + (pair[1] - pair[0]) * (k as f64 / split as f64)));
+    }
+    fine.extend(cuts.last());
+    fine
 }
 
 /// The cuts that grade `cells` equal cells `levels` times, in cells from
@@ -1499,6 +1604,9 @@ struct Meshing {
     edge_um: f64,
     /// Times the cells next to a conductor edge are halved.
     grading: u32,
+    /// Parts each cell, graded or not, is cut into along each axis, as [`mesh_split`]
+    /// says.
+    split: usize,
     /// Metres per database unit.
     dbu_m: f64,
     /// Panels the whole mesh may hold.
@@ -1510,13 +1618,47 @@ impl Meshing {
     /// the one sheet of a thin sheet, the two faces and the walls of a
     /// finite thickness.
     fn bound(&self, shape: &Prepared) -> Result<usize, Error> {
-        let faces = shape.face_bound(self.edge_dbu, self.grading)?;
+        let faces = shape.face_bound(self.edge_dbu, self.grading, self.split)?;
         Ok(match self.convention {
             SurfaceConvention::ThinSheet => faces,
-            SurfaceConvention::FiniteThickness => faces
-                .saturating_mul(2)
-                .saturating_add(shape.wall_count(self.edge_dbu, self.edge_um, self.grading)),
+            SurfaceConvention::FiniteThickness => faces.saturating_mul(2).saturating_add(
+                shape.wall_count(self.edge_dbu, self.edge_um, self.grading, self.split),
+            ),
         })
+    }
+
+    /// The panels the shapes mesh into when that is above `budget`, found
+    /// before any is made. Above [`MAX_PANELS`] the bound stands for the
+    /// count, which is then not worth taking.
+    fn over_budget(&self, shapes: &[Prepared], budget: usize) -> Result<Option<usize>, Error> {
+        let mut bound = 0usize;
+        for shape in shapes {
+            bound = bound.saturating_add(self.bound(shape)?);
+        }
+        if bound <= budget {
+            return Ok(None);
+        }
+        if bound > self.max_panels {
+            return Ok(Some(bound));
+        }
+        let mut count = 0usize;
+        for shape in shapes {
+            let xs = shape.slabs();
+            let mut faces = 0usize;
+            for slab in xs.windows(2) {
+                for band in shape.bands(slab[0], slab[1]) {
+                    let panels = band.panel_count(self.edge_dbu, self.grading, self.split);
+                    faces = faces.saturating_add(panels.map_err(|()| shape.overflow())?);
+                }
+            }
+            count = count.saturating_add(match self.convention {
+                SurfaceConvention::ThinSheet => faces,
+                SurfaceConvention::FiniteThickness => faces.saturating_mul(2).saturating_add(
+                    shape.wall_count(self.edge_dbu, self.edge_um, self.grading, self.split),
+                ),
+            });
+        }
+        Ok((count > budget).then_some(count))
     }
 
     /// Sums the bounds of the shapes in input order and refuses the mesh
@@ -1536,7 +1678,7 @@ impl Meshing {
     }
 
     fn shape(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
-        let footprint = shape.footprint(self.edge_dbu, self.grading)?;
+        let footprint = shape.footprint(self.edge_dbu, self.grading, self.split)?;
         self.faces(shape, &footprint, panels)?;
         self.walls(shape, panels)
     }
@@ -1603,10 +1745,11 @@ impl Meshing {
         let low = to_m(shape.z_bottom_um);
         let top = to_m(shape.z_bottom_um + shape.thickness_um);
         let rows = parts(shape.thickness_um, self.edge_um);
-        let up = graded(rows, self.grading, true, true);
+        let up = subdivide(&graded(rows, self.grading, true, true), self.split);
         for (segment, turns) in shape.rings().flat_map(corners) {
             let length = parts(length_dbu(&segment), self.edge_dbu);
             let along = graded(length, self.grading, turns[0], turns[1]);
+            let along = subdivide(&along, self.split);
             let at = |t: f64| {
                 [
                     (segment.a.x as f64 + (segment.b.x - segment.a.x) as f64 * t) * self.dbu_m,
@@ -1700,12 +1843,36 @@ pub fn mesh(geometry: &Geometry<'_>, control: &MeshControl) -> Result<PanelMesh,
     mesh_within(geometry, control, MAX_PANELS)
 }
 
+/// [`mesh`] with every cell, graded or not, cut into `split` equal cells
+/// along each of its two axes: each `split` above one is a strictly finer
+/// mesh, whatever `max_edge_um` is, and one is [`mesh`] itself. A mesh of
+/// more than `budget` panels is not made: the inner `Err` is its panels.
+pub(crate) fn mesh_split(
+    geometry: &Geometry<'_>,
+    control: &MeshControl,
+    split: usize,
+    budget: Option<usize>,
+) -> Result<Result<PanelMesh, usize>, Error> {
+    mesh_split_within(geometry, control, split, MAX_PANELS, budget)
+}
+
 /// [`mesh`] under a panel limit of `max_panels` in place of [`MAX_PANELS`].
 fn mesh_within(
     geometry: &Geometry<'_>,
     control: &MeshControl,
     max_panels: usize,
 ) -> Result<PanelMesh, Error> {
+    let mesh = mesh_split_within(geometry, control, 1, max_panels, None)?;
+    Ok(mesh.unwrap_or_else(|_| unreachable!("there is no budget")))
+}
+
+fn mesh_split_within(
+    geometry: &Geometry<'_>,
+    control: &MeshControl,
+    split: usize,
+    max_panels: usize,
+    budget: Option<usize>,
+) -> Result<Result<PanelMesh, usize>, Error> {
     if !(geometry.dbu_um.is_finite() && geometry.dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(geometry.dbu_um));
     }
@@ -1785,9 +1952,15 @@ fn mesh_within(
         edge_dbu: control.max_edge_um / geometry.dbu_um,
         edge_um: control.max_edge_um,
         grading: control.edge_grading,
+        split,
         dbu_m: geometry.dbu_um * MICROMETRE,
         max_panels,
     };
+    if let Some(budget) = budget {
+        if let Some(panels) = meshing.over_budget(&shapes, budget)? {
+            return Ok(Err(panels));
+        }
+    }
     meshing.preflight(&shapes)?;
     let mut panels = Vec::new();
     for shape in &shapes {
@@ -1806,11 +1979,11 @@ fn mesh_within(
                 })
         })
         .collect::<Result<BTreeSet<usize>, Error>>()?;
-    Ok(PanelMesh {
+    Ok(Ok(PanelMesh {
         conductors: conductors.names,
         panels,
         floating,
-    })
+    }))
 }
 
 /// Vacuum permittivity in farads per metre, the CODATA 2018 value that
@@ -1945,6 +2118,29 @@ impl Maxwell {
         }
     }
 
+    /// A result over the panels of `mesh`, which index its charge columns.
+    pub(crate) fn of_mesh(
+        mesh: &PanelMesh,
+        conductors: Vec<String>,
+        matrix: Vec<Vec<f64>>,
+        charges: Vec<Vec<f64>>,
+    ) -> Self {
+        Self {
+            conductors,
+            matrix,
+            charges,
+            charge_mesh: Some(ChargeMesh {
+                conductors: mesh.conductors.clone(),
+                floating: mesh.floating.clone(),
+                panels: mesh
+                    .panels
+                    .iter()
+                    .map(|panel| (panel.conductor, panel.vertices.clone()))
+                    .collect(),
+            }),
+        }
+    }
+
     pub(crate) fn charges_match_mesh(&self, mesh: &PanelMesh) -> bool {
         self.charge_mesh.as_ref().is_some_and(|source| {
             source.conductors == mesh.conductors
@@ -1968,6 +2164,9 @@ pub enum SolveError {
     InvalidPermittivity(f64),
     /// A slab's `conductivity_s_per_m` is not finite or is negative.
     InvalidConductivity(f64),
+    /// A slab's loss tangent is negative or not finite, or `epsilon_r` times
+    /// it overflows.
+    InvalidLossTangent(f64),
     /// The frequency in hertz is not finite or is negative, or is positive
     /// but so small that `σ / (ω ε₀)` of a conductive slab overflows.
     InvalidFrequency(f64),
@@ -2050,6 +2249,10 @@ impl fmt::Display for SolveError {
             Self::InvalidPermittivity(epsilon_r) => write!(
                 f,
                 "relative permittivity must be finite and positive, got {epsilon_r}"
+            ),
+            Self::InvalidLossTangent(tangent) => write!(
+                f,
+                "loss tangent must be finite and not negative, got {tangent}"
             ),
             Self::InvalidConductivity(sigma) => write!(
                 f,
@@ -3294,20 +3497,8 @@ fn solve_with(
             }
         }
     }
-    Ok(Maxwell {
-        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
-        matrix,
-        charges,
-        charge_mesh: Some(ChargeMesh {
-            conductors: panels.conductors.clone(),
-            floating: panels.floating.clone(),
-            panels: panels
-                .panels
-                .iter()
-                .map(|p| (p.conductor, p.vertices.clone()))
-                .collect(),
-        }),
-    })
+    let conductors = held.iter().map(|&c| panels.conductors[c].clone()).collect();
+    Ok(Maxwell::of_mesh(panels, conductors, matrix, charges))
 }
 
 #[cfg(test)]

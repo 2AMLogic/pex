@@ -2,6 +2,7 @@
 //! their shapes. Private to [`pex::layout`](super), whose documentation
 //! states the rules; the steps are those of the [Merge](super#merge) section of its documentation.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bias::Region;
@@ -482,16 +483,14 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Vec<Merge
     // validates these regions when it prepares their edges for landing tests.
     let mut regions: Vec<Merged> = Vec::with_capacity(outlines.len());
     let mut index_of: HashMap<usize, usize> = HashMap::new();
-    for (root, outline) in outlines {
+    for (root, mut outline) in outlines {
         let mut holes = holes.remove(&root).unwrap_or_default();
-        holes.sort_by_key(|hole| canonical(hole));
-        let holes: Vec<Vec<Point>> = holes.iter().map(|hole| turn(hole)).collect();
+        start_at_lowest(&mut outline);
+        holes.iter_mut().for_each(|hole| start_at_lowest(hole));
+        holes.sort_by(|a, b| by_coordinates(a, b));
         index_of.insert(root, regions.len());
         regions.push(Merged {
-            region: Region {
-                outline: turn(&outline),
-                holes,
-            },
+            region: Region { outline, holes },
             shapes: Vec::new(),
         });
     }
@@ -501,36 +500,24 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Vec<Merge
             regions[index].shapes.push(shape);
         }
     }
-    regions.sort_by_key(|merged| canonical(&merged.region.outline));
+    regions.sort_by(|a, b| by_coordinates(&a.region.outline, &b.region.outline));
     Ok(regions)
 }
 
-/// The vertices of `ring` from its lowest one, the leftmost of those.
-fn canonical(ring: &[Point]) -> Vec<Key> {
+/// Turns `ring` to start at its lowest vertex, the leftmost of those.
+fn start_at_lowest(ring: &mut [Point]) {
     let start = ring
         .iter()
         .enumerate()
         .min_by_key(|&(i, p)| (p.y, p.x, i))
         .map_or(0, |(i, _)| i);
-    ring[start..]
-        .iter()
-        .chain(ring[..start].iter())
-        .map(|p| key(*p))
-        .collect()
+    ring.rotate_left(start);
 }
 
-/// `ring` turned to start at its lowest vertex, the leftmost of those.
-fn turn(ring: &[Point]) -> Vec<Point> {
-    let start = ring
-        .iter()
-        .enumerate()
-        .min_by_key(|&(i, p)| (p.y, p.x, i))
-        .map_or(0, |(i, _)| i);
-    ring[start..]
-        .iter()
-        .chain(ring[..start].iter())
-        .copied()
-        .collect()
+/// Orders rings vertex by vertex from their starts, each vertex by `x`
+/// then `y`.
+fn by_coordinates(a: &[Point], b: &[Point]) -> Ordering {
+    a.iter().copied().map(key).cmp(b.iter().copied().map(key))
 }
 
 /// `ring` without the vertices it runs straight through.

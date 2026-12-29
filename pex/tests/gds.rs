@@ -22,16 +22,18 @@
 //! from the stream is run.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 mod common;
 
+#[path = "common/acceptance.rs"]
+mod acceptance;
 #[path = "common/network.rs"]
 mod network;
 
+use acceptance::{close, options, schur, Directory};
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
-use network::{capacitance, check_invariants, conductance, solve_dense};
+use network::{capacitance, check_invariants};
 use pex::capacitance::{Boundary, Medium};
 use pex::gds::{Error, FillMap, LabelMap, LayerMap, Library, Read, ViaMap, Warning};
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
@@ -252,22 +254,6 @@ fn wires() -> Layout {
 }
 
 // The pipeline.
-
-/// Finite-thickness surfaces, panels and cells of at most 1 µm, no
-/// reduction.
-fn options() -> Options {
-    Options {
-        panels: pex::capacitance::MeshControl {
-            max_edge_um: 1.0,
-            edge_grading: 0,
-        },
-        sheets: pex::resistance::MeshControl {
-            max_cell: 1000.0,
-            regions: Vec::new(),
-        },
-        ..Options::default()
-    }
-}
 
 fn dielectric() -> Dielectric {
     Dielectric::Homogeneous(Medium {
@@ -688,6 +674,25 @@ fn the_fixture_reads_to_the_model_by_hand() {
             assert_eq!(pins[0], name, "the port is named as its net");
             assert!(pins[0] < pins[1]);
         }
+    }
+}
+
+#[test]
+fn oasis_conversion_matches_the_resolved_gds_cells_and_all_three_outputs() {
+    let library = pex::oasis::Library::from_bytes(include_bytes!("fixtures/wires.oas")).unwrap();
+    let stackup = stackup();
+    for cell in ["WIRES", "CROSSING"] {
+        let gds = read(cell);
+        let oasis = library.read(&stackup, &map(cell)).unwrap();
+        assert_eq!(oasis.warnings, gds.warnings);
+        assert_eq!(
+            oasis.layout.resolve(&stackup).unwrap(),
+            gds.layout.resolve(&stackup).unwrap()
+        );
+        assert_eq!(
+            bytes(&extract(&oasis.layout, &stackup, &options())),
+            bytes(&extract(&gds.layout, &stackup, &options()))
+        );
     }
 }
 
@@ -1182,16 +1187,10 @@ fn a_text_over_fill_names_it_and_it_floats_no_more() {
     assert!(!nets.nets()[1].given);
     let extraction = extract(&read.layout, &stackup, &options());
     assert_eq!(extraction.summary.floating.conductors, 1);
-    assert_eq!(extraction.summary.net_count, 0);
-    assert_eq!(
-        extraction
-            .summary
-            .warnings
-            .iter()
-            .map(|warning| (warning.code, warning.net.as_str()))
-            .collect::<Vec<_>>(),
-        [(pex::pipeline::Code::TooFewPins, "A")]
-    );
+    // The named net has one pin, so it is extracted.
+    assert_eq!(extraction.summary.net_count, 1);
+    assert_eq!(extraction.summary.nets[0].name, "A");
+    assert!(extraction.summary.warnings.is_empty());
 }
 
 #[test]
@@ -1523,34 +1522,6 @@ fn the_crossing_wires_read_from_a_stream_agree_with_geode_fem() {
 
 // ngspice.
 
-/// The direct-current conductance matrix among the `ports` of
-/// `network`, by node index: the Schur complement of its nodal
-/// conductance matrix over every other node.
-fn schur(network: &pex::reduce::Network, ports: &[usize]) -> Vec<Vec<f64>> {
-    let g = conductance(network);
-    let internal: Vec<usize> = (0..network.nodes().len())
-        .filter(|k| !ports.contains(k))
-        .collect();
-    let matrix: Vec<Vec<f64>> = internal
-        .iter()
-        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
-        .collect();
-    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
-    for (c, &p) in ports.iter().enumerate() {
-        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
-        let x = solve_dense(&matrix, &rhs);
-        for (r, &q) in ports.iter().enumerate() {
-            result[r][c] = g[q][p]
-                - internal
-                    .iter()
-                    .zip(&x)
-                    .map(|(&i, &v)| g[q][i] * v)
-                    .sum::<f64>();
-        }
-    }
-    result
-}
-
 /// The ports of a written subcircuit, in the order of its header.
 fn ports(subckt: &str) -> Vec<String> {
     let header = subckt
@@ -1598,10 +1569,6 @@ fn ngspice_currents(
     let text = ngspice_raw(|raw| deck(subckt, ports, volts, frequency, raw));
     let points = parse_raw(&text).points;
     points[0][1..].iter().map(|[re, im]| [-re, -im]).collect()
-}
-
-fn close(actual: f64, expected: f64, relative: f64) -> bool {
-    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
 }
 
 #[test]
@@ -2087,19 +2054,9 @@ fn geometry_the_grid_cannot_hold_is_refused_by_name() {
             "element 0 of cell `TOP` is a path of one point",
         ),
         (
-            one(&[path(68, Some(0), Some(10), None, &[(0, 0), (100, 100)])]),
-            Error::ObliquePath { place: place(0) },
-            "element 0 of cell `TOP` is a path with a segment parallel to no axis: its outline leaves the grid",
-        ),
-        (
             one(&[path(68, Some(4), Some(10), Some((-5, 0)), &[(0, 0), (100, 0)])]),
             Error::NegativePathExtension { place: place(0) },
             "element 0 of cell `TOP` is a path drawn with a negative extension",
-        ),
-        (
-            one(&[path(68, Some(1), Some(10), None, &[(0, 0), (100, 0)])]),
-            Error::RoundEndPath { place: place(0) },
-            "element 0 of cell `TOP` is a path with round ends, which no polygon of the grid holds",
         ),
         (
             one(&[path(68, Some(7), Some(10), None, &[(0, 0), (100, 0)])]),
@@ -2290,6 +2247,110 @@ fn paths_and_boxes_become_polygons() {
     expected.sort_unstable();
     assert_eq!(corners, expected);
     assert_eq!(read.layout.shapes.len(), 2);
+}
+
+#[test]
+fn a_wire_at_45_degrees_on_a_biased_layer_runs_through_the_pipeline_to_spef() {
+    use gds::*;
+    // A wire 0.2 µm wide running east, then north-east, with flush ends,
+    // named by a text that binds its port; the pin B of U1 is on its run.
+    let stream = one(&[
+        path(
+            68,
+            Some(0),
+            Some(200),
+            None,
+            &[(0, 100), (1000, 100), (2000, 1100)],
+        ),
+        text(68, 5, "A", (100, 100)),
+    ]);
+    let map = LayerMap {
+        pins: vec![instance(
+            "B",
+            "U1",
+            Direction::Output,
+            "M1",
+            (700, 50),
+            (800, 150),
+        )],
+        ..labels_only()
+    };
+    let etched = |bias: &str| {
+        let text = STACKUP.replacen("etch_bias_um = 0.0", &format!("etch_bias_um = {bias}"), 1);
+        let stackup = Stackup::from_toml(&text).unwrap();
+        assert_eq!(
+            stackup.conductors[0].etch_bias_um,
+            bias.parse::<f64>().unwrap()
+        );
+        assert_eq!(stackup.conductors[1].etch_bias_um, 0.0);
+        stackup
+    };
+    let biased = etched("0.02");
+    let drawn = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&biased, &map)
+        .unwrap()
+        .layout;
+    assert_eq!(drawn.shapes.len(), 1);
+    assert_eq!(
+        drawn.shapes[0].outline,
+        vec![
+            Point::new(0, 0),
+            Point::new(1042, 0),
+            Point::new(2071, 1029),
+            Point::new(1929, 1171),
+            Point::new(958, 200),
+            Point::new(0, 200),
+        ]
+    );
+    // The same wire drawn at its etched size on a layer of no bias, M1
+    // etched by 0.02 µm: the ends 20 out, each 45 degree edge 14 on each
+    // axis, the corners where the moved edges cross. The pipeline gives
+    // the same SPEF, SPICE and JSON from the stream as from that model.
+    let mut model = drawn.clone();
+    model.shapes[0].outline = vec![
+        Point::new(-20, -20),
+        Point::new(1050, -20),
+        Point::new(2099, 1029),
+        Point::new(1929, 1199),
+        Point::new(950, 220),
+        Point::new(-20, 220),
+    ];
+    let options = options();
+    let from_stream = bytes(&extract(&drawn, &biased, &options));
+    let from_model = bytes(&extract(&model, &stackup(), &options));
+    assert_eq!(from_stream, from_model);
+    let extraction = extract(&drawn, &biased, &options);
+    check_invariants(&extraction.network, 1e-9, 1e-9);
+    assert_eq!(extraction.summary.net_count, 1);
+    let spef = &from_stream[0];
+    assert_eq!(
+        spef.lines()
+            .filter(|line| line.starts_with("*D_NET "))
+            .count(),
+        1
+    );
+    assert!(
+        spef.contains("*P A B\n") && spef.contains("*I U1:B O\n"),
+        "{spef}"
+    );
+    // More metal than drawn: the wire resists less and holds more charge.
+    // Etched the other way, more resistance and less charge.
+    let figures = |extraction: &Extraction| {
+        let net = &extraction.summary.nets[0];
+        (net.resistance_ohm[0].ohm, net.ground_capacitance_f)
+    };
+    let ignored = figures(&extract(&drawn, &stackup(), &options));
+    let shrunk = figures(&extract(&drawn, &etched("-0.02"), &options));
+    let (r, c) = figures(&extraction);
+    assert!(
+        r < ignored.0 && ignored.0 < shrunk.0,
+        "{r} {ignored:?} {shrunk:?}"
+    );
+    assert!(
+        c > ignored.1 && ignored.1 > shrunk.1,
+        "{c:e} {ignored:?} {shrunk:?}"
+    );
 }
 
 #[test]
@@ -2592,11 +2653,8 @@ fn what_is_left_out_is_listed() {
 
 // The command.
 
-/// A private directory under the system temporary directory with the
-/// fixture, its stackup and its map, removed when dropped.
-struct Directory(PathBuf);
-
 impl Directory {
+    /// A directory with the fixture, its stackup and its map.
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("pex-gds-cli-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2626,32 +2684,6 @@ impl Directory {
         .unwrap();
         Self(dir)
     }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.path(name).exists()
-    }
-
-    fn pex(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
 }
 
 const COMMON: &[&str] = &[
@@ -2670,12 +2702,13 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     let dir = Directory::new();
     let stackup = stackup();
     let from_stream = bytes(&extract(&read("WIRES").layout, &stackup, &options()));
-    let run = |more: &[&str]| {
-        let mut args = vec!["--layout", "wires.gds", "--stackup", "stackup.json"];
+    let run_layout = |layout: &str, more: &[&str]| {
+        let mut args = vec!["--layout", layout, "--stackup", "stackup.json"];
         args.extend_from_slice(more);
         args.extend_from_slice(COMMON);
         dir.pex(&args)
     };
+    let run = |more: &[&str]| run_layout("wires.gds", more);
     // Without a map the stream is read with its top cell, and the one
     // boundary on 64/20 is a warning on the standard error.
     let (ok, stderr) = run(&[
@@ -2750,6 +2783,73 @@ fn the_command_reads_a_stream_with_a_layer_map() {
             .json()
             .unwrap()
     );
+    // OASIS detection precedes filename dispatch. Compare the selected cell
+    // and cropped top separately, so ignoring either option changes the result.
+    let window_bytes = bytes(&extract(&windowed.layout, &stackup, &options()));
+    for (name, selection, expected) in [
+        (
+            "converted.gds",
+            ["--layer-map", "map.toml", "--cell", "CROSSING"],
+            &crossing,
+        ),
+        (
+            "layout.data",
+            ["--layer-map", "map.json", "--window", "11,2.5,23,4.5"],
+            &window_bytes,
+        ),
+    ] {
+        fs::write(dir.path(name), include_bytes!("fixtures/wires.oas")).unwrap();
+        let mut args = selection.to_vec();
+        args.extend([
+            "--spef",
+            "oas.spef",
+            "--spice",
+            "oas.spice",
+            "--json",
+            "oas.json",
+            "--subckt",
+            "dut",
+        ]);
+        let (ok, stderr) = run_layout(name, &args);
+        assert!(ok, "{stderr}");
+        for (file, text) in ["oas.spef", "oas.spice", "oas.json"].iter().zip(expected) {
+            assert_eq!(fs::read(dir.path(file)).unwrap(), text.as_bytes());
+        }
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_pex"))
+        .current_dir(&dir.0)
+        .args([
+            "--layout",
+            "missing.oas",
+            "--stackup",
+            "stackup.json",
+            "--layer-map",
+            "map.json",
+            "--epsilon-r",
+            "3.9",
+            "--json",
+            "missing.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read missing.oas"));
+
+    // A sparse file exercises the real 1 GiB limit without reading a gigabyte.
+    let large = dir.path("oversized.oas");
+    fs::write(&large, pex::oasis::SIGNATURE).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(pex::oasis::FILE_LIMIT as u64 + 1)
+        .unwrap();
+    let (ok, stderr) = run_layout("oversized.oas", &["--json", "oversized.json"]);
+    assert!(
+        !ok && stderr.contains("stream bytes limit (1073741824) exceeded"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("oversized.json"));
     // Faults: named, and no file written.
     let (ok, stderr) = run(&[
         "--json",
@@ -2904,7 +3004,7 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     ] {
         let (ok, stderr) = json_layout(&["--json", "x.json", flag, value]);
         assert!(
-            !ok && stderr.contains(&format!("{flag} goes with a .gds layout"))
+            !ok && stderr.contains(&format!("{flag} requires a GDSII or OASIS layout"))
                 && stderr.contains("USAGE"),
             "{stderr}"
         );
@@ -3157,6 +3257,41 @@ fn a_short_flush_leg_does_not_add_metal_beyond_its_end() {
             .sum();
         assert_eq!(doubled_area, 420_000);
     }
+}
+
+#[test]
+fn labels_at_a_round_end_follow_its_grid_polygon() {
+    use gds::*;
+    // Both texts lie inside the radius-20 semicircle about (60, 80).
+    // At x = 54 the rounded chord from (49, 98) to (66, 101) passes
+    // between y = 98 and y = 99.
+    let stream = one(&[
+        path(68, Some(1), Some(40), None, &[(0, 0), (60, 80)]),
+        text(68, 5, "A", (54, 98)),
+        text(68, 5, "B", (54, 99)),
+    ]);
+    let stackup = stackup();
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &labels_only())
+        .unwrap();
+    assert_eq!(
+        read.warnings,
+        [Warning::LabelOffMetal {
+            text: "B".to_owned(),
+            layer: "M1".to_owned(),
+            at: Point::new(54, 99),
+        }]
+    );
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(
+        nets.net("A")
+            .unwrap()
+            .pins()
+            .map(|pin| pin.node_name())
+            .collect::<Vec<_>>(),
+        ["A"]
+    );
 }
 
 #[test]

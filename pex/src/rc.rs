@@ -80,6 +80,24 @@
 //! sum gives [`Error::NegativeShare`] with the node name and the net it
 //! couples to, or ground.
 //!
+//! # Narrowband network
+//!
+//! [`extract_multilayer_admittance`] takes the complex solve of a
+//! conductive stack at one frequency, `Y = G + jω C_eff`, whose panel
+//! charges are `q = q' + j q''`. The shares (1) are formed twice, from
+//! `q'` for `C_eff` and from `−ω q''` for `G`, checked and branched alike
+//! by (2): beside each capacitance to ground or to another net stands a
+//! conductance, in siemens, the current through the substrate. The metal
+//! conductances of the resistance mesh are unchanged and join nodes of one
+//! net only, so every conductance to ground or between nets is the
+//! substrate's. The network holds at the frequency of the solve alone.
+//!
+//! With the nodes of each net shorted, (2) sums to the conductor-level
+//! `G` and `C_eff` of [`solve_admittance`](crate::capacitance::solve_admittance).
+//! A negative sum of conductance shares at a node gives
+//! [`Error::NegativeConductanceShare`]; roundoff is `1e-12` times the
+//! largest diagonal entry of the nets of `G` or of `ω C_eff`.
+//!
 //! # Nets across layers
 //!
 //! A [`MultilayerNet`] is a set of shapes on several layers, joined by cuts:
@@ -251,10 +269,12 @@
 //! window that excites such a conductor. No table over conductors and
 //! panels is formed. The join keeps two sums per panel, the negative shares,
 //! one share per node and one vector per pair of nets that a window held
-//! together. The windows come in
-//! the order of the solve, which does not depend on the order of the
-//! shapes, so the same shapes drawn in any order give the same network bit
-//! for bit.
+//! together. The windows are filed in the order of the solve, which
+//! depends neither on the order of the shapes nor on
+//! [`threads`](crate::capacitance::WindowControl::threads), the count of
+//! threads that solved them: the charges reach the join on the calling
+//! thread, in that order, so the same shapes drawn in any order, on any
+//! count of threads, give the same network bit for bit.
 //!
 //! The IDs of the mesh name the rows of the matrix and the dropped pairs,
 //! so one that appears twice is an [`Error::DuplicateConductorId`].
@@ -299,6 +319,16 @@
 //! is 2.2e-3 and 2.9e-3, measured 3.9e-16. A bus of 260 lines of 8320
 //! panels, three neighbouring lines as nets, gives a network of 30 nodes at
 //! a halo of 2.5 µm.
+//!
+//! A windowed [narrowband network](#narrowband-network),
+//! [`extract_windowed_multilayer_admittance`], files the two parts of each
+//! complex charge as two sets of shares, and scales the capacitances to the
+//! windowed `C_eff` and the conductances to the windowed `G` by (3). With an
+//! infinite halo, `cargo test --test windowed_narrowband` compares each
+//! branch with the dense network to within 1e-9 of the largest substrate
+//! conductance diagonal for substrate branches, the largest capacitance
+//! for capacitors and the link's own conductance for metal links.
+//! A negative branch is refused as in the dense join.
 //!
 //! # Errors
 //!
@@ -420,6 +450,7 @@
 //!     &WindowControl {
 //!         halo_um: f64::INFINITY,
 //!         section_um: 5.0,
+//!         threads: 1,
 //!     },
 //!     &SolveControl::default(),
 //!     0.001,
@@ -442,10 +473,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::capacitance::windowed::{solve_retaining, Dielectric, OrderedMesh};
+use crate::capacitance::windowed::{
+    admittance_retaining, solve_retaining, Dielectric, OrderedMesh,
+};
 use crate::capacitance::{
-    Maxwell, Medium, Panel, PanelMesh, SolveControl, SolveError, StratifiedMedium, WindowControl,
-    WindowError, Windowed,
+    AdmittanceCharges, Maxwell, Medium, Panel, PanelMesh, SolveControl, SolveError,
+    StratifiedMedium, WindowControl, WindowError, Windowed, WindowedAdmittance,
 };
 use crate::reduce::{Element, Network, Node};
 use crate::resistance::{Extraction as Sheet, LayerLocator, Location, MultilayerExtraction};
@@ -518,6 +551,15 @@ pub struct WindowedExtraction {
     pub solve: Windowed,
 }
 
+/// Result of [`extract_windowed_multilayer_admittance`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowedAdmittanceExtraction {
+    /// The network of every net and the nodes of each net.
+    pub extraction: Extraction,
+    /// The windowed solve the network was built from.
+    pub solve: WindowedAdmittance,
+}
+
 /// Why no [`Network`] was built.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -559,6 +601,16 @@ pub enum Error {
         value: f64,
         tolerance: f64,
     },
+    /// As [`Error::NegativeShare`], for the substrate conductance of a
+    /// [narrowband network](extract_multilayer_admittance): the panels at
+    /// `node` sum to `value` siemens to ground (`None`) or to conductor
+    /// `other`, below zero by more than `tolerance` siemens.
+    NegativeConductanceShare {
+        node: String,
+        other: Option<String>,
+        value: f64,
+        tolerance: f64,
+    },
     /// The windowed solve failed: an invalid control, a window above the
     /// dense limit or that does not solve, or a matrix that breaks an
     /// invariant.
@@ -568,6 +620,15 @@ pub enum Error {
     /// matrix couples the two by `coupling` farads: its two estimates of
     /// the coupling disagree. Widen the halo or refine the panels.
     InconsistentCoupling {
+        net: usize,
+        other: String,
+        value: f64,
+        coupling: f64,
+    },
+    /// As [`Error::InconsistentCoupling`], for the substrate conductance of
+    /// a windowed [narrowband network](extract_windowed_multilayer_admittance):
+    /// `value` and `coupling` are in siemens.
+    InconsistentConductanceCoupling {
         net: usize,
         other: String,
         value: f64,
@@ -634,6 +695,24 @@ impl std::fmt::Display for Error {
                      Refine or grade the panels"
                 )
             }
+            Self::NegativeConductanceShare {
+                node,
+                other,
+                value,
+                tolerance,
+            } => {
+                write!(f, "node {node:?} has negative conductance to ")?;
+                match other {
+                    Some(other) => write!(f, "conductor {other:?}")?,
+                    None => write!(f, "ground")?,
+                }
+                write!(
+                    f,
+                    " after summing its panels ({value:e} S, tolerance {tolerance:e} S). \
+                     Refine or grade the panels; a port pair that conducts a negative share \
+                     at this frequency has no passive branch"
+                )
+            }
             Self::Window(error) => write!(f, "the windowed solve failed: {error}"),
             Self::InconsistentCoupling {
                 net,
@@ -644,6 +723,17 @@ impl std::fmt::Display for Error {
                 f,
                 "the nodes of net {net} share {value:e} F with conductor {other:?}, which is \
                  not positive, while the windowed matrix couples the two by {coupling:e} F. \
+                 Widen the halo or refine the panels"
+            ),
+            Self::InconsistentConductanceCoupling {
+                net,
+                other,
+                value,
+                coupling,
+            } => write!(
+                f,
+                "the nodes of net {net} share {value:e} S with conductor {other:?}, which is \
+                 not positive, while the windowed matrix couples the two by {coupling:e} S. \
                  Widen the halo or refine the panels"
             ),
             Self::Network(error) => write!(f, "invalid network: {error}"),
@@ -668,7 +758,7 @@ pub fn extract(
     dbu_um: f64,
 ) -> Result<Extraction, Error> {
     let (parts, locate) = sheets(nets);
-    join(parts, panels, maxwell, dbu_um, locate.as_ref())
+    join(parts, panels, maxwell, None, dbu_um, locate.as_ref())
 }
 
 /// [`extract`] for nets that cross layers: see [Nets across
@@ -687,7 +777,33 @@ pub fn extract_multilayer(
     dbu_um: f64,
 ) -> Result<Extraction, Error> {
     let (parts, locate) = stitched(nets, stackup)?;
-    join(parts, panels, maxwell, dbu_um, locate.as_ref())
+    join(parts, panels, maxwell, None, dbu_um, locate.as_ref())
+}
+
+/// [`extract_multilayer`] from a complex solve of `panels`, a
+/// [`solve_admittance_charges`](crate::capacitance::solve_admittance_charges)
+/// at one frequency: the [narrowband network](#narrowband-network).
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+pub fn extract_multilayer_admittance(
+    nets: &[MultilayerNet<'_>],
+    panels: &PanelMesh,
+    solve: &AdmittanceCharges,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<Extraction, Error> {
+    let (parts, locate) = stitched(nets, stackup)?;
+    join(
+        parts,
+        panels,
+        &solve.capacitance,
+        Some((&solve.conductance, solve.admittance.omega())),
+        dbu_um,
+        locate.as_ref(),
+    )
 }
 
 /// [`extract`] from a windowed solve of `panels` in the homogeneous
@@ -796,6 +912,41 @@ pub fn extract_windowed_multilayer_stratified(
         parts,
         panels,
         &Dielectric::Stratified(medium),
+        window,
+        control,
+        dbu_um,
+        locate.as_ref(),
+    )
+}
+
+/// [`extract_multilayer_admittance`] from a
+/// [windowed solve](crate::capacitance::solve_windowed_admittance) of
+/// `panels` at `frequency_hz` hertz, for a mesh above the limit of one
+/// complex dense solve: the [narrowband network](#narrowband-network) with
+/// both its capacitances and its conductances scaled as [Windows](#windows)
+/// describes.
+///
+/// # Errors
+///
+/// An [`Error`] names the first fault, and nothing is built on a fault;
+/// see [what an error names](#errors).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_windowed_multilayer_admittance(
+    nets: &[MultilayerNet<'_>],
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    window: &WindowControl,
+    control: &SolveControl,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<WindowedAdmittanceExtraction, Error> {
+    let (parts, locate) = stitched(nets, stackup)?;
+    join_windowed_admittance(
+        parts,
+        panels,
+        medium,
+        frequency_hz,
         window,
         control,
         dbu_um,
@@ -1029,17 +1180,61 @@ fn panel_node(
 }
 
 /// Joins the resistive `nets` with the panel charges of `maxwell`: the
-/// [network](#network) of the dense solve.
+/// [network](#network) of the dense solve. With `conduction`, the
+/// conductance charges of a complex solve and its `ω`, the substrate
+/// conductances are joined beside the capacitances.
 fn join<L: Iterator<Item = (usize, usize, f64)>>(
     nets: Vec<Part<'_, L>>,
     panels: &PanelMesh,
     maxwell: &Maxwell,
+    conduction: Option<(&Maxwell, f64)>,
     dbu_um: f64,
     locate: &Locate<'_>,
 ) -> Result<Extraction, Error> {
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
+    check_charges(panels, maxwell)?;
+    if let Some((conductance, _)) = conduction {
+        check_charges(panels, conductance)?;
+    }
+    let naming = conductors(&nets, panels)?;
+    let diagonal = |matrix: &[Vec<f64>]| {
+        naming
+            .row_of
+            .iter()
+            .map(|&r| matrix[r][r])
+            .fold(0.0, f64::max)
+    };
+    let floor = SHARE_FLOOR * diagonal(&maxwell.matrix);
+    let layout = Layout::new(&nets);
+
+    // Every panel in turn: the node that holds it. A panel of a floating
+    // conductor belongs to no net and files nothing.
+    let metres = dbu_um * MICROMETRE;
+    let mut node_of = vec![None; panels.panels.len()];
+    for (p, panel) in panels.panels.iter().enumerate() {
+        let Some(i) = naming.net_of_conductor[panel.conductor] else {
+            continue;
+        };
+        let k = panel_node(panel, i, p, metres, locate).ok_or(Error::SolveMismatch)??;
+        node_of[p] = Some((i, k));
+    }
+
+    let shares = dense_shares(&layout, &naming, panels, maxwell, &node_of, floor);
+    // The rounding of a complex solve is a fraction of the admittance, not
+    // of the part of it that is the conductance.
+    let conduction = conduction.map(|(conductance, omega)| {
+        let floor = (SHARE_FLOOR * diagonal(&conductance.matrix)).max(omega * floor);
+        let shares = dense_shares(&layout, &naming, panels, conductance, &node_of, floor);
+        (shares, floor)
+    });
+
+    finish(layout, nets, shares, floor, conduction)
+}
+
+/// Whether `maxwell` is a solve of `panels` with finite charges.
+fn check_charges(panels: &PanelMesh, maxwell: &Maxwell) -> Result<(), Error> {
     // Each charge column is indexed by input panel, including the panels
     // of floating conductors omitted from the matrix ports.
     let held = panels
@@ -1065,43 +1260,37 @@ fn join<L: Iterator<Item = (usize, usize, f64)>>(
     {
         return Err(Error::SolveMismatch);
     }
-    let Naming {
-        net_of_conductor,
-        conductor_of,
-        row_of,
-    } = conductors(&nets, panels)?;
-    let floor = SHARE_FLOOR
-        * row_of
-            .iter()
-            .map(|&r| maxwell.matrix[r][r])
-            .fold(0.0, f64::max);
-    let layout = Layout::new(&nets);
+    Ok(())
+}
 
-    // Every panel in turn: the node that holds it, then its shares. A
-    // panel of a floating conductor belongs to no net and files nothing.
-    let metres = dbu_um * MICROMETRE;
-    let mut shares = Shares::new(&layout);
+/// The shares of every node from the panel charges of one matrix.
+fn dense_shares(
+    layout: &Layout,
+    naming: &Naming,
+    panels: &PanelMesh,
+    maxwell: &Maxwell,
+    node_of: &[Option<(usize, usize)>],
+    floor: f64,
+) -> Shares {
+    let mut shares = Shares::new(layout);
     for (p, panel) in panels.panels.iter().enumerate() {
-        let i = net_of_conductor[panel.conductor];
-        let Some(i) = i else {
+        let Some((i, node)) = node_of[p] else {
             continue;
         };
-        let k = layout.offsets[i]
-            + panel_node(panel, i, p, metres, locate).ok_or(Error::SolveMismatch)??;
+        let k = layout.offsets[i] + node;
         let mut own = 0.0;
-        for &r in &row_of {
+        for &r in &naming.row_of {
             own += maxwell.charges[r][p];
         }
         shares.ground[k] += rounded(own, floor);
-        for (j, (&c, &r)) in conductor_of.iter().zip(&row_of).enumerate() {
+        for (j, (&c, &r)) in naming.conductor_of.iter().zip(&naming.row_of).enumerate() {
             if c != panel.conductor {
-                let to = shares.against(&layout, i, j);
-                to[k - layout.offsets[i]] += rounded(-maxwell.charges[r][p], floor);
+                let to = shares.against(layout, i, j);
+                to[node] += rounded(-maxwell.charges[r][p], floor);
             }
         }
     }
-
-    finish(layout, nets, shares, floor)
+    shares
 }
 
 /// The panel charges of a windowed solve on their way to the node shares.
@@ -1191,17 +1380,25 @@ impl Filing {
     }
 }
 
-/// Joins the resistive `nets` with a windowed solve of `panels` in
-/// `dielectric`: [Windows](#windows).
-fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
-    nets: Vec<Part<'_, L>>,
-    panels: &PanelMesh,
-    dielectric: &Dielectric<'_>,
-    window: &WindowControl,
-    control: &SolveControl,
+/// What both windowed joins find before any window is solved.
+struct Prepared<'a> {
+    mesh: OrderedMesh<'a>,
+    /// The net of each conductor of the mesh, `None` for one no net names.
+    net_of_conductor: Vec<Option<usize>>,
+    layout: Layout,
+    /// The net of every panel of a net, and its node among those of the net.
+    node_of: Vec<Option<(usize, usize)>>,
+    /// The row of each net in the windowed matrices, which follow the
+    /// conductors in byte order, the floating ones left out.
+    sorted: Vec<usize>,
+}
+
+fn prepare<'a, L>(
+    nets: &[Part<'_, L>],
+    panels: &'a PanelMesh,
     dbu_um: f64,
     locate: &Locate<'_>,
-) -> Result<WindowedExtraction, Error> {
+) -> Result<Prepared<'a>, Error> {
     if !(dbu_um.is_finite() && dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(dbu_um));
     }
@@ -1215,11 +1412,9 @@ fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
         net_of_conductor,
         conductor_of,
         row_of: _,
-    } = conductors(&nets, panels)?;
-    let layout = Layout::new(&nets);
+    } = conductors(nets, panels)?;
+    let layout = Layout::new(nets);
 
-    // The node of every panel of a net is found before any window is
-    // solved: the net, and the node among those of the net.
     let metres = dbu_um * MICROMETRE;
     let mut node_of = vec![None; panels.panels.len()];
     for (p, panel) in panels.panels.iter().enumerate() {
@@ -1234,48 +1429,180 @@ fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
         ))??;
         node_of[p] = Some((i, k));
     }
-
-    // The windows come in the canonical order of the solve, so the shares
-    // do not depend on the order of the shapes.
-    let mut shares = Shares::new(&layout);
-    let mut filing = Filing::new(panels.panels.len());
-    let solve = solve_retaining(&mesh, dielectric, window, control, |excited, p, charge| {
-        let (Some(j), Some(_)) = (net_of_conductor[excited], node_of[p]) else {
-            return;
-        };
-        if filing.excited != Some(j) {
-            filing.flush(&layout, &node_of, &mut shares);
-            filing.excited = Some(j);
-        }
-        filing.add(p, charge);
-    })
-    .map_err(Error::Window)?;
-    filing.flush(&layout, &node_of, &mut shares);
-
-    // The matrix follows the conductors in byte order, the floating ones
-    // left out: `sorted[n]` is the row of net `n`.
-    let sorted: Vec<usize> = conductor_of
+    let sorted = conductor_of
         .iter()
         .map(|&c| mesh.held[mesh.rank[c]].expect("a net names a held conductor"))
         .collect();
-    let floor = SHARE_FLOOR
-        * sorted
-            .iter()
-            .map(|&s| solve.matrix[s][s])
-            .fold(0.0, f64::max);
-    let rounding = filing.finish(&layout, &node_of, &mesh.panel_order, &mut shares, floor);
-    combine(
-        &nets,
-        &layout,
-        &mut shares,
-        &rounding,
-        &solve,
-        &sorted,
-        floor,
-    )?;
+    Ok(Prepared {
+        mesh,
+        net_of_conductor,
+        layout,
+        node_of,
+        sorted,
+    })
+}
 
-    let extraction = finish(layout, nets, shares, floor)?;
+/// The node shares of one windowed matrix as its windows are solved. The
+/// windows come in the canonical order of the solve, so the shares do not
+/// depend on the order of the shapes.
+struct Stream {
+    shares: Shares,
+    filing: Filing,
+}
+
+impl Stream {
+    fn new(layout: &Layout, panels: usize) -> Self {
+        Self {
+            shares: Shares::new(layout),
+            filing: Filing::new(panels),
+        }
+    }
+
+    /// Takes `charge` of panel `p` with the sections of net `j` excited.
+    fn add(&mut self, prepared: &Prepared<'_>, j: usize, p: usize, charge: f64) {
+        if self.filing.excited != Some(j) {
+            self.filing
+                .flush(&prepared.layout, &prepared.node_of, &mut self.shares);
+            self.filing.excited = Some(j);
+        }
+        self.filing.add(p, charge);
+    }
+
+    /// The shares once every window is filed, rounded under `floor` and
+    /// scaled to `matrix`, the windowed matrix of the same charges.
+    fn combined<L>(
+        mut self,
+        nets: &[Part<'_, L>],
+        prepared: &Prepared<'_>,
+        matrix: &[Vec<f64>],
+        floor: f64,
+    ) -> Result<Shares, Error> {
+        let Prepared {
+            mesh,
+            layout,
+            node_of,
+            sorted,
+            ..
+        } = prepared;
+        self.filing.flush(layout, node_of, &mut self.shares);
+        let rounding =
+            self.filing
+                .finish(layout, node_of, &mesh.panel_order, &mut self.shares, floor);
+        combine(
+            nets,
+            layout,
+            &mut self.shares,
+            &rounding,
+            matrix,
+            sorted,
+            floor,
+        )?;
+        Ok(self.shares)
+    }
+}
+
+/// The largest diagonal entry of `matrix` among the rows `sorted`.
+fn largest_diagonal(matrix: &[Vec<f64>], sorted: &[usize]) -> f64 {
+    sorted.iter().map(|&s| matrix[s][s]).fold(0.0, f64::max)
+}
+
+/// Joins the resistive `nets` with a windowed solve of `panels` in
+/// `dielectric`: [Windows](#windows).
+fn join_windowed<L: Iterator<Item = (usize, usize, f64)>>(
+    nets: Vec<Part<'_, L>>,
+    panels: &PanelMesh,
+    dielectric: &Dielectric<'_>,
+    window: &WindowControl,
+    control: &SolveControl,
+    dbu_um: f64,
+    locate: &Locate<'_>,
+) -> Result<WindowedExtraction, Error> {
+    let prepared = prepare(&nets, panels, dbu_um, locate)?;
+    let mut stream = Stream::new(&prepared.layout, panels.panels.len());
+    let solve = solve_retaining(
+        &prepared.mesh,
+        dielectric,
+        window,
+        control,
+        |excited, p, charge| {
+            let (Some(j), Some(_)) = (prepared.net_of_conductor[excited], prepared.node_of[p])
+            else {
+                return;
+            };
+            stream.add(&prepared, j, p, charge);
+        },
+    )
+    .map_err(Error::Window)?;
+    let floor = SHARE_FLOOR * largest_diagonal(&solve.matrix, &prepared.sorted);
+    let shares = stream.combined(&nets, &prepared, &solve.matrix, floor)?;
+    let extraction = finish(prepared.layout, nets, shares, floor, None)?;
     Ok(WindowedExtraction { extraction, solve })
+}
+
+/// [`join_windowed`] from a complex windowed solve: the capacitances and the
+/// substrate conductances are filed, scaled and checked side by side.
+#[allow(clippy::too_many_arguments)]
+fn join_windowed_admittance<L: Iterator<Item = (usize, usize, f64)>>(
+    nets: Vec<Part<'_, L>>,
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    window: &WindowControl,
+    control: &SolveControl,
+    dbu_um: f64,
+    locate: &Locate<'_>,
+) -> Result<WindowedAdmittanceExtraction, Error> {
+    let prepared = prepare(&nets, panels, dbu_um, locate)?;
+    let omega = 2.0 * std::f64::consts::PI * frequency_hz;
+    let mut capacitance = Stream::new(&prepared.layout, panels.panels.len());
+    let mut conductance = Stream::new(&prepared.layout, panels.panels.len());
+    let solve = admittance_retaining(
+        &prepared.mesh,
+        medium,
+        frequency_hz,
+        window,
+        control,
+        |excited, p, charge| {
+            let (Some(j), Some(_)) = (prepared.net_of_conductor[excited], prepared.node_of[p])
+            else {
+                return;
+            };
+            capacitance.add(&prepared, j, p, charge.re);
+            conductance.add(&prepared, j, p, -omega * charge.im);
+        },
+    )
+    .map_err(Error::Window)?;
+    let y = &solve.admittance;
+    let floor = SHARE_FLOOR * largest_diagonal(&y.capacitance, &prepared.sorted);
+    // As the dense join: the rounding of a complex solve is a fraction of
+    // the admittance, not of the part of it that is the conductance.
+    let conductance_floor =
+        (SHARE_FLOOR * largest_diagonal(&y.conductance, &prepared.sorted)).max(omega * floor);
+    let shares = capacitance.combined(&nets, &prepared, &y.capacitance, floor)?;
+    let conduction = conductance
+        .combined(&nets, &prepared, &y.conductance, conductance_floor)
+        .map_err(|error| match error {
+            Error::InconsistentCoupling {
+                net,
+                other,
+                value,
+                coupling,
+            } => Error::InconsistentConductanceCoupling {
+                net,
+                other,
+                value,
+                coupling,
+            },
+            error => error,
+        })?;
+    let extraction = finish(
+        prepared.layout,
+        nets,
+        shares,
+        floor,
+        Some((conduction, conductance_floor)),
+    )?;
+    Ok(WindowedAdmittanceExtraction { extraction, solve })
 }
 
 /// Scales the shares the nodes of each pair of nets file against the other
@@ -1288,7 +1615,7 @@ fn combine<L>(
     layout: &Layout,
     shares: &mut Shares,
     rounding: &BTreeMap<(usize, usize), f64>,
-    solve: &Windowed,
+    matrix: &[Vec<f64>],
     sorted: &[usize],
     floor: f64,
 ) -> Result<(), Error> {
@@ -1308,7 +1635,7 @@ fn combine<L>(
         let (Some(from_i), Some(from_j)) = (total(i, j), total(j, i)) else {
             continue;
         };
-        let coupling = -solve.matrix[sorted[i]][sorted[j]];
+        let coupling = -matrix[sorted[i]][sorted[j]];
         if from_i <= 0.0 || from_j <= 0.0 {
             // No node of one net carries the coupling. With none to carry
             // the pair is roundoff; with some, the estimates disagree.
@@ -1350,13 +1677,16 @@ fn scale(layout: &Layout, shares: &mut Shares, i: usize, j: usize, factor: f64) 
 }
 
 /// Checks the shares of every node and joins them with the resistive nets
-/// into the network. The links of every net are read here, once, as its
-/// conductances are emitted.
+/// into the network: the capacitances of `shares` and, with `conduction`,
+/// the substrate conductances of its shares, each under its own floor. The
+/// links of every net are read here, once, as its conductances are
+/// emitted.
 fn finish<L: Iterator<Item = (usize, usize, f64)>>(
     layout: Layout,
     nets: Vec<Part<'_, L>>,
     mut shares: Shares,
     floor: f64,
+    mut conduction: Option<(Shares, f64)>,
 ) -> Result<Extraction, Error> {
     let Layout {
         cells,
@@ -1364,12 +1694,25 @@ fn finish<L: Iterator<Item = (usize, usize, f64)>>(
         offsets,
         nodes,
     } = layout;
+    let names: Vec<&str> = nets.iter().map(|net| net.conductor).collect();
 
     // Check both directions before using either one as the weights in (2).
-    check_shares(&mut shares.ground, &nodes, None, floor)?;
-    for (&(i, j), to) in &mut shares.coupling {
-        let from = &nodes[offsets[i]..offsets[i + 1]];
-        check_shares(to, from, Some(nets[j].conductor), floor)?;
+    check_all(&mut shares, &offsets, &nodes, &names, floor)?;
+    if let Some((conductance, floor)) = &mut conduction {
+        check_all(conductance, &offsets, &nodes, &names, *floor).map_err(|error| match error {
+            Error::NegativeShare {
+                node,
+                other,
+                value,
+                tolerance,
+            } => Error::NegativeConductanceShare {
+                node,
+                other,
+                value,
+                tolerance,
+            },
+            error => error,
+        })?;
     }
 
     let mut elements = Vec::new();
@@ -1382,9 +1725,63 @@ fn finish<L: Iterator<Item = (usize, usize, f64)>>(
             }
         }
     }
-    for (k, &c) in shares.ground.iter().enumerate() {
-        if c > 0.0 {
-            elements.push(Element::capacitance(&nodes[k].name, None, c));
+    branches(
+        &shares,
+        &offsets,
+        &nodes,
+        Element::capacitance,
+        &mut elements,
+    );
+    if let Some((conductance, _)) = &conduction {
+        branches(
+            conductance,
+            &offsets,
+            &nodes,
+            Element::conductance,
+            &mut elements,
+        );
+    }
+    let network = Network::new(nodes, elements).map_err(Error::Network)?;
+    Ok(Extraction {
+        network,
+        nets: offsets
+            .windows(2)
+            .enumerate()
+            .map(|(n, pair)| NetNodes {
+                terminals: (0..terminals[n]).map(|t| pair[0] + cells[n] + t).collect(),
+                cells: (pair[0]..pair[0] + cells[n]).collect(),
+            })
+            .collect(),
+    })
+}
+
+/// Each node needs a non-negative share to ground and to each other net.
+fn check_all(
+    shares: &mut Shares,
+    offsets: &[usize],
+    nodes: &[Node],
+    names: &[&str],
+    floor: f64,
+) -> Result<(), Error> {
+    check_shares(&mut shares.ground, nodes, None, floor)?;
+    for (&(i, j), to) in &mut shares.coupling {
+        let from = &nodes[offsets[i]..offsets[i + 1]];
+        check_shares(to, from, Some(names[j]), floor)?;
+    }
+    Ok(())
+}
+
+/// The shunt and coupling branches of `shares`, made by `element`.
+fn branches(
+    shares: &Shares,
+    offsets: &[usize],
+    nodes: &[Node],
+    element: fn(&str, Option<&str>, f64) -> Element,
+    elements: &mut Vec<Element>,
+) {
+    for (k, &value) in shares.ground.iter().enumerate() {
+        if value > 0.0 {
+            elements.push(element(&nodes[k].name, None, value));
         }
     }
     // Use both rounded totals in (2) so exchanging the nets gives the
@@ -1405,36 +1802,24 @@ fn finish<L: Iterator<Item = (usize, usize, f64)>>(
             continue;
         }
         let total = from_i.midpoint(from_j);
-        for (k, &c_k) in to_ij.iter().enumerate() {
-            for (m, &c_m) in to_ji.iter().enumerate() {
+        for (k, &share_k) in to_ij.iter().enumerate() {
+            for (m, &share_m) in to_ji.iter().enumerate() {
                 // Divide the larger share first. Its ratio to the mean is
                 // bounded by two, with the same evaluation in either net order.
-                let (larger, smaller) = if c_k >= c_m { (c_k, c_m) } else { (c_m, c_k) };
+                let (larger, smaller) = if share_k >= share_m {
+                    (share_k, share_m)
+                } else {
+                    (share_m, share_k)
+                };
                 let value = (larger / total) * smaller;
                 if value > 0.0 {
                     let k = offsets[i] + k;
                     let m = offsets[j] + m;
-                    elements.push(Element::capacitance(
-                        &nodes[k].name,
-                        Some(&nodes[m].name),
-                        value,
-                    ));
+                    elements.push(element(&nodes[k].name, Some(&nodes[m].name), value));
                 }
             }
         }
     }
-    let network = Network::new(nodes, elements).map_err(Error::Network)?;
-    Ok(Extraction {
-        network,
-        nets: offsets
-            .windows(2)
-            .enumerate()
-            .map(|(n, pair)| NetNodes {
-                terminals: (0..terminals[n]).map(|t| pair[0] + cells[n] + t).collect(),
-                cells: (pair[0]..pair[0] + cells[n]).collect(),
-            })
-            .collect(),
-    })
 }
 
 /// Drop only roundoff, keeping larger negative panel shares in the sum.
@@ -1516,6 +1901,7 @@ mod tests {
                 control: WindowControl {
                     halo_um: 1.0,
                     section_um: 1.0,
+                    threads: 1,
                 },
                 windows: 2,
                 largest_window: 2,
@@ -1538,7 +1924,7 @@ mod tests {
             &layout,
             &mut shares,
             &BTreeMap::new(),
-            &solve,
+            &solve.matrix,
             &sorted,
             1e-12,
         )
@@ -1568,7 +1954,7 @@ mod tests {
             &layout,
             &mut shares,
             &BTreeMap::new(),
-            &solve,
+            &solve.matrix,
             &sorted,
             1.0,
         )
@@ -1582,7 +1968,7 @@ mod tests {
                 &layout,
                 &mut shares,
                 &BTreeMap::new(),
-                &solve,
+                &solve.matrix,
                 &sorted,
                 1e-12
             )
@@ -1597,7 +1983,7 @@ mod tests {
         // The other way round names the other net.
         let (_, layout, mut shares) = filed(-1.0);
         assert!(matches!(
-            combine(&nets, &layout, &mut shares, &BTreeMap::new(), &solve, &sorted, 1e-12).unwrap_err(),
+            combine(&nets, &layout, &mut shares, &BTreeMap::new(), &solve.matrix, &sorted, 1e-12).unwrap_err(),
             Error::InconsistentCoupling {
                 net: 1,
                 other,
@@ -1613,7 +1999,7 @@ mod tests {
             &layout,
             &mut shares,
             &BTreeMap::new(),
-            &solve,
+            &solve.matrix,
             &sorted,
             0.0,
         )
@@ -1645,7 +2031,7 @@ mod tests {
         ];
         let layout = Layout::new(&nets);
         let shares = Shares::new(&layout);
-        let found = finish(layout, nets, shares, 0.0).unwrap();
+        let found = finish(layout, nets, shares, 0.0, None).unwrap();
         assert_eq!(
             found.nets,
             [
