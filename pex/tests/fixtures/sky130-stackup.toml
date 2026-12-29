@@ -45,6 +45,11 @@
 # * The substrate is a ground plane at z = 0, not the conducting silicon of
 #   the process; nothing below z = 0 is modelled.
 # * No etch bias is published for any layer; every layer writes 0.0.
+# * met5 is drawn as the diagram has it, across the face between TOPNIT and
+#   TOPOX at 5.7488; every other conductor lies inside one slab. The mesher of
+#   `pex::capacitance` does not cut a wall panel at a face, so the stratified
+#   solve refuses a met5 wire on this stack (`CrossesInterface`). No film is
+#   moved to hide that.
 #
 # The aluminium variant sky130A is transcribed. sky130B moves met2 and above
 # up by 0.295 µm for its ReRAM, and the metal layer met5 is the 1.26 µm one;
