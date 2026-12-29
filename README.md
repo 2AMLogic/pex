@@ -67,8 +67,9 @@ keep their slopes through joints. A turn beyond 120 degrees is bevelled.
 A GDSII round end is approximated by half an octagon. Rounding its
 vertices can exclude a label just inside the ideal semicircle. A path
 that doubles back or folds over itself is refused. An oblique outline
-extracts on a layer with no etch bias, and overlaps other shapes only
-where their edges cross on the grid. [`pex::gds`](pex/src/gds.rs) has the rules.
+overlaps other shapes only where their edges cross on the grid, and takes
+the etch bias of its layer as any outline does. [`pex::gds`](pex/src/gds.rs)
+has the rules.
 
 The OASIS reader accepts rectangles, polygons, paths, trapezoids, texts,
 placements and all repetition types. A circle or extension record gives a
@@ -433,13 +434,19 @@ solver for byte-for-byte comparison.
 biased on its layer meshes and solves as the same shape drawn at its final
 size, panel for panel and bit for bit, and a bar with full-width contacts
 etched either way reads `R_sq (L + 2b) / (W + 2b)` within 1e-9. Every
-refusal has a test: an oblique edge, a bias that is not a whole number of
-database units, a hole closed or let through, a shape split or removed,
-and two conductors the bias brings together. A check that fails if the
+refusal has a test: a corner sharper than 30 degrees, a bias that is not
+a whole number of database units, a hole closed or let through, a shape
+split or removed, and two conductors the bias brings together. A strip at
+45 degrees and one of slope 3 / 4, biased, extract as the same strips
+written out at their etched size, and a 45 degree wire read from a GDSII
+stream on a biased layer gives the SPEF of the wire drawn at its etched
+size. A check that fails if the
 bias were ignored, and one that fails if its sign were reversed, run on
 each path. The unit tests of `pex::bias` hold every shape it accepts
-against its cells moved one by one, an independent reference, and print
-how many of their random shapes they accepted, refused and found removed.
+against its cells moved one by one, an independent reference, hold every
+moved edge of sloped shapes within the rounding of its exact place, and
+print how many of their random shapes they accepted, refused and found
+removed.
 The definition of the quantity, with its sources, is in the documentation
 of [`pex::bias`](pex/src/bias.rs), and the rule for terminals in that of
 [`pex::resistance`](pex/src/resistance.rs).

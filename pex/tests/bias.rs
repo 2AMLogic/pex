@@ -336,27 +336,28 @@ fn etch_error(bias: f64, shapes: Vec<Shape>) -> MeshError {
 
 #[test]
 fn a_bias_that_cannot_be_applied_names_the_shape() {
-    // An oblique edge is refused under a nonzero bias, and named.
-    let oblique = shape(
+    // A corner sharper than 30 degrees is refused under a nonzero bias,
+    // and named: the tip of a wedge at (9000, 0).
+    let wedge = shape(
         "a",
         "M1",
         vec![
             Point::new(5000, 0),
-            Point::new(8000, 0),
-            Point::new(5000, 4000),
+            Point::new(9000, 0),
+            Point::new(5000, 600),
         ],
         Vec::new(),
     );
     assert_eq!(
         etch_error(
             0.1,
-            vec![rect_shape("a", 0.0, 0.0, 2.0, 2.0), oblique.clone()]
+            vec![rect_shape("a", 0.0, 0.0, 2.0, 2.0), wedge.clone()]
         ),
         MeshError::EtchBias {
             shape: 1,
-            source: bias::Error::ObliqueEdge {
+            source: bias::Error::SharpCorner {
                 hole: None,
-                edge: 1
+                vertex: 1
             }
         }
     );
@@ -555,6 +556,257 @@ fn shapes_that_meet_as_drawn_are_refused_whatever_the_bias_does() {
             second: 1
         }
     );
+}
+
+/// A strip between vertical ends, its walls of direction `(run, rise)`
+/// from the origin and `parallel` above them in `y`, run `length` along
+/// `x`: the strip between the lines of slope `rise / run` through the
+/// origin and through `(0, parallel)`.
+fn sloped_strip(run: i64, rise: i64, parallel: i64, length: i64) -> Vec<Point> {
+    let steps = length / run;
+    vec![
+        Point::new(0, 0),
+        Point::new(length, steps * rise),
+        Point::new(length, steps * rise + parallel),
+        Point::new(0, parallel),
+    ]
+}
+
+/// A strip at 45 degrees grown by 0.1 µm: its ends 100 out, each wall
+/// `100 / sqrt(2)`, 71 units on each axis, the corners where the moved
+/// edges cross.
+fn strip_grown() -> Vec<Point> {
+    vec![
+        Point::new(-100, -242),
+        Point::new(30100, 29958),
+        Point::new(30100, 50242),
+        Point::new(-100, 20042),
+    ]
+}
+
+/// The strip at 45 degrees shrunk by 0.1 µm.
+fn strip_shrunk() -> Vec<Point> {
+    vec![
+        Point::new(100, 242),
+        Point::new(29900, 30042),
+        Point::new(29900, 49758),
+        Point::new(100, 19958),
+    ]
+}
+
+#[test]
+fn a_sloped_shape_meshes_and_solves_as_the_same_shape_drawn_at_its_etched_size() {
+    // A strip at 45 degrees is of edges parallel to an axis or at 45
+    // degrees, so its biased shape is its moved edges exactly, and is
+    // that of the strip written out by hand at its etched size.
+    let drawn = sloped_strip(1, 1, 20000, 30000);
+    assert_eq!(
+        bias::apply(&drawn, &[], 0.1, DBU_UM).unwrap().outline,
+        strip_grown()
+    );
+    assert_eq!(
+        bias::apply(&drawn, &[], -0.1, DBU_UM).unwrap().outline,
+        strip_shrunk()
+    );
+    for surface in CONVENTIONS {
+        for (bias_um, to_size) in [(0.1, strip_grown()), (-0.1, strip_shrunk())] {
+            let etched = mesh(
+                &layout(
+                    &stackup(bias_um),
+                    surface,
+                    vec![shape("a", "M1", drawn.clone(), Vec::new())],
+                ),
+                &panels(1.0, 2),
+            )
+            .unwrap();
+            let reference = mesh(
+                &layout(
+                    &stackup(0.0),
+                    surface,
+                    vec![shape("a", "M1", to_size.clone(), Vec::new())],
+                ),
+                &panels(1.0, 2),
+            )
+            .unwrap();
+            assert_eq!(etched, reference, "the panels differ, bias {bias_um}");
+            let (c, d) = (maxwell(&etched).matrix, maxwell(&reference).matrix);
+            assert_eq!(c, d, "bias {bias_um}");
+            verify::capacitance(&c, 1e-12 * c[0][0]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_sloped_strip_extracted_with_a_bias_is_the_strip_drawn_at_its_etched_size() {
+    let mesh = SheetMesh::default();
+    let solver = Default::default();
+    // Contacts on the vertical ends of the strip at 45 degrees, each of
+    // them the whole of its end: they follow the corners of the end.
+    let ends = |a: (i64, i64), b: (i64, i64), c: (i64, i64), d: (i64, i64)| {
+        vec![edge("a", a, b), edge("b", c, d)]
+    };
+    let drawn = conductor(
+        sloped_strip(1, 1, 20000, 30000),
+        Vec::new(),
+        ends((0, 20000), (0, 0), (30000, 30000), (30000, 50000)),
+    );
+    for (bias_um, to_size, contacts) in [
+        (
+            0.1,
+            strip_grown(),
+            ends((-100, 20042), (-100, -242), (30100, 29958), (30100, 50242)),
+        ),
+        (
+            -0.1,
+            strip_shrunk(),
+            ends((100, 19958), (100, 242), (29900, 30042), (29900, 49758)),
+        ),
+    ] {
+        let biased = drawn.biased(bias_um, DBU_UM).unwrap();
+        let etched = extract_biased(&drawn, bias_um, DBU_UM, &mesh, &solver).unwrap();
+        let reference = conductor(to_size, Vec::new(), contacts);
+        assert_eq!(biased, reference);
+        let to_size = extract(&reference, &mesh, &solver).unwrap();
+        assert_eq!(etched.conductance, to_size.conductance);
+        assert_eq!(etched.effective_resistance, to_size.effective_resistance);
+        check_resistance(&etched);
+    }
+    // More metal: less resistance than drawn, and more than shrunk.
+    let r = |extraction: &Extraction| extraction.effective_resistance_at(0, 1);
+    let (ignored, shrunk) = (
+        extract(&drawn, &mesh, &solver).unwrap(),
+        extract_biased(&drawn, -0.1, DBU_UM, &mesh, &solver).unwrap(),
+    );
+    let grown = extract_biased(&drawn, 0.1, DBU_UM, &mesh, &solver).unwrap();
+    assert!(r(&grown) < r(&ignored) && r(&ignored) < r(&shrunk));
+
+    // A strip of walls at slope 3 / 4, grown by 0.3 µm: its walls go
+    // (240, -180) and (-240, 180) exactly, and each corner is where the
+    // moved edges cross, a database point. The reference differs from the
+    // exact etched strip, whose ends would be 7000 long, by the rounding.
+    let drawn = conductor(
+        sloped_strip(3, 4, 4000, 12000),
+        Vec::new(),
+        ends((0, 4000), (0, 0), (12000, 16000), (12000, 20000)),
+    );
+    let etched_size = vec![
+        Point::new(-300, -900),
+        Point::new(12300, 15900),
+        Point::new(12300, 20900),
+        Point::new(-300, 4100),
+    ];
+    let contacts = ends((-300, 4100), (-300, -900), (12300, 15900), (12300, 20900));
+    assert_eq!(
+        drawn.biased(0.3, DBU_UM).unwrap(),
+        conductor(etched_size.clone(), Vec::new(), contacts.clone())
+    );
+    let etched = extract_biased(&drawn, 0.3, DBU_UM, &mesh, &solver).unwrap();
+    let reference = conductor(etched_size, Vec::new(), contacts);
+    let to_size = extract(&reference, &mesh, &solver).unwrap();
+    assert_eq!(etched.conductance, to_size.conductance);
+    check_resistance(&etched);
+    let (drawn_end, etched_end): (f64, f64) = (4000.0, 5000.0);
+    let exact_end = drawn_end + 2.0 * 300.0 * 5.0 / 3.0;
+    assert!((etched_end - exact_end).abs() <= 5.0f64.sqrt() * std::f64::consts::SQRT_2 / 2.0);
+}
+
+#[test]
+fn a_terminal_on_a_sloped_edge_follows_the_edge() {
+    let sheet = SheetMesh::default();
+    let solver = Default::default();
+    // The strip at 45 degrees, grown then shrunk by 0.1 µm: a contact over
+    // a part of a wall moves with the wall, 71 units on each axis, and one
+    // over the whole of a wall runs from corner to corner.
+    let drawn = conductor(
+        sloped_strip(1, 1, 20000, 30000),
+        Vec::new(),
+        vec![
+            edge("part", (10000, 10000), (20000, 20000)),
+            edge("whole", (30000, 50000), (0, 20000)),
+            Terminal::rect("patch", Point::new(15000, 30000), Point::new(16000, 31000)),
+        ],
+    );
+    let etched = drawn.biased(0.1, DBU_UM).unwrap();
+    assert_eq!(etched.outline, strip_grown());
+    assert_eq!(
+        etched.terminals[0],
+        edge("part", (10071, 9929), (20071, 19929))
+    );
+    assert_eq!(
+        etched.terminals[1],
+        edge("whole", (30100, 50242), (-100, 20042))
+    );
+    assert_eq!(etched.terminals[2], drawn.terminals[2]);
+    check_resistance(&extract(&etched, &sheet, &solver).unwrap());
+    let etched = drawn.biased(-0.1, DBU_UM).unwrap();
+    assert_eq!(etched.outline, strip_shrunk());
+    assert_eq!(
+        etched.terminals[0],
+        edge("part", (9929, 10071), (19929, 20071))
+    );
+    assert_eq!(
+        etched.terminals[1],
+        edge("whole", (29900, 49758), (100, 19958))
+    );
+    check_resistance(&extract(&etched, &sheet, &solver).unwrap());
+    // A wall of slope 3 / 4 grown by 0.3 µm goes (240, -180): a contact
+    // on it follows, and the corners of the wall being on their database
+    // points it extracts.
+    let drawn = conductor(
+        sloped_strip(3, 4, 4000, 12000),
+        Vec::new(),
+        vec![
+            edge("part", (3000, 4000), (6000, 8000)),
+            Terminal::rect("patch", Point::new(9000, 15000), Point::new(10000, 16000)),
+        ],
+    );
+    let etched = drawn.biased(0.3, DBU_UM).unwrap();
+    assert_eq!(
+        etched.terminals[0],
+        edge("part", (3240, 3820), (6240, 7820))
+    );
+    check_resistance(&extract(&etched, &sheet, &solver).unwrap());
+    // Two nets the bias brings together: two strips at 45 degrees 0.2 µm
+    // apart, grown by 0.1 µm each they meet.
+    let strip = |conductor: &str, at: i64| {
+        shape(
+            conductor,
+            "M1",
+            vec![
+                Point::new(0, at),
+                Point::new(30000, 30000 + at),
+                Point::new(30000, 50000 + at),
+                Point::new(0, 20000 + at),
+            ],
+            Vec::new(),
+        )
+    };
+    // Two strips at 45 degrees, the second 284 units above the first as
+    // etched: grown by 0.1 µm each, their walls meet on one line, and they
+    // are refused; a unit further apart they are two conductors.
+    assert_eq!(
+        etch_error(0.1, vec![strip("a", 0), strip("b", 20284)]),
+        MeshError::IncompatibleOverlap {
+            first: 0,
+            second: 1
+        }
+    );
+    assert_eq!(
+        etch_error(0.1, vec![strip("a", 0), strip("a", 20284)]),
+        MeshError::CoincidentConductor {
+            first: 0,
+            second: 1
+        }
+    );
+    assert!(mesh(
+        &layout(
+            &stackup(0.1),
+            SurfaceConvention::ThinSheet,
+            vec![strip("a", 0), strip("b", 20285)],
+        ),
+        &panels(1.0, 0),
+    )
+    .is_ok());
 }
 
 fn edge(name: &str, start: (i64, i64), end: (i64, i64)) -> Terminal {
@@ -811,21 +1063,51 @@ fn check_resistance(extraction: &Extraction) {
 fn the_resistance_path_refuses_what_the_bias_cannot_apply() {
     let mesh = SheetMesh::default();
     let solver = Default::default();
-    // An edge of another slope under a nonzero bias; at zero bias the
-    // same conductor extracts.
-    let oblique = conductor(
-        vec![Point::new(0, 0), Point::new(3000, 0), Point::new(0, 4000)],
+    // A corner sharper than 30 degrees under a nonzero bias, the tip of
+    // a wedge; at zero bias the same conductor extracts.
+    let wedge = conductor(
+        vec![Point::new(0, 0), Point::new(4000, 0), Point::new(0, 600)],
         Vec::new(),
-        vec![edge("a", (0, 0), (3000, 0)), edge("b", (0, 0), (0, 4000))],
+        vec![edge("a", (0, 0), (4000, 0)), edge("b", (0, 600), (0, 0))],
     );
     assert_eq!(
-        extract_biased(&oblique, 0.1, DBU_UM, &mesh, &solver).unwrap_err(),
-        Error::EtchBias(bias::Error::ObliqueEdge {
+        extract_biased(&wedge, 0.1, DBU_UM, &mesh, &solver).unwrap_err(),
+        Error::EtchBias(bias::Error::SharpCorner {
             hole: None,
-            edge: 1
+            vertex: 1
         })
     );
-    assert!(extract_biased(&oblique, 0.0, DBU_UM, &mesh, &solver).is_ok());
+    assert!(extract_biased(&wedge, 0.0, DBU_UM, &mesh, &solver).is_ok());
+    // An edge terminal within a sloped edge whose biased corners fall off
+    // the line the bias moves the edge to: the edge is named, not a
+    // terminal off the boundary. Grown by 0.007 µm, the walls of slope
+    // 3 / 4 go (6, -4), and their corners with the ends do not land on
+    // the moved walls.
+    let strip = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(12_000, 16_000),
+            Point::new(12_000, 16_000 + 4000),
+            Point::new(0, 4000),
+        ],
+        Vec::new(),
+        vec![
+            edge("a", (3000, 4000), (6000, 8000)),
+            Terminal::rect("b", Point::new(11_500, 17_500), Point::new(12_000, 18_000)),
+        ],
+    );
+    assert_eq!(
+        strip.biased(0.007, DBU_UM).unwrap_err(),
+        Error::EtchBias(bias::Error::EdgeOffGrid {
+            hole: None,
+            edge: 0
+        })
+    );
+    assert_eq!(
+        strip.biased(0.007, DBU_UM).unwrap_err().to_string(),
+        "etched edge 0 of the outline is off the database grid, so a terminal within it cannot \
+         follow it"
+    );
     // A fractional bias, and a database unit that is not one.
     let drawn = bar();
     assert_eq!(

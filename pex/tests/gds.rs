@@ -2250,6 +2250,110 @@ fn paths_and_boxes_become_polygons() {
 }
 
 #[test]
+fn a_wire_at_45_degrees_on_a_biased_layer_runs_through_the_pipeline_to_spef() {
+    use gds::*;
+    // A wire 0.2 µm wide running east, then north-east, with flush ends,
+    // named by a text that binds its port; the pin B of U1 is on its run.
+    let stream = one(&[
+        path(
+            68,
+            Some(0),
+            Some(200),
+            None,
+            &[(0, 100), (1000, 100), (2000, 1100)],
+        ),
+        text(68, 5, "A", (100, 100)),
+    ]);
+    let map = LayerMap {
+        pins: vec![instance(
+            "B",
+            "U1",
+            Direction::Output,
+            "M1",
+            (700, 50),
+            (800, 150),
+        )],
+        ..labels_only()
+    };
+    let etched = |bias: &str| {
+        let text = STACKUP.replacen("etch_bias_um = 0.0", &format!("etch_bias_um = {bias}"), 1);
+        let stackup = Stackup::from_toml(&text).unwrap();
+        assert_eq!(
+            stackup.conductors[0].etch_bias_um,
+            bias.parse::<f64>().unwrap()
+        );
+        assert_eq!(stackup.conductors[1].etch_bias_um, 0.0);
+        stackup
+    };
+    let biased = etched("0.02");
+    let drawn = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&biased, &map)
+        .unwrap()
+        .layout;
+    assert_eq!(drawn.shapes.len(), 1);
+    assert_eq!(
+        drawn.shapes[0].outline,
+        vec![
+            Point::new(0, 0),
+            Point::new(1042, 0),
+            Point::new(2071, 1029),
+            Point::new(1929, 1171),
+            Point::new(958, 200),
+            Point::new(0, 200),
+        ]
+    );
+    // The same wire drawn at its etched size on a layer of no bias, M1
+    // etched by 0.02 µm: the ends 20 out, each 45 degree edge 14 on each
+    // axis, the corners where the moved edges cross. The pipeline gives
+    // the same SPEF, SPICE and JSON from the stream as from that model.
+    let mut model = drawn.clone();
+    model.shapes[0].outline = vec![
+        Point::new(-20, -20),
+        Point::new(1050, -20),
+        Point::new(2099, 1029),
+        Point::new(1929, 1199),
+        Point::new(950, 220),
+        Point::new(-20, 220),
+    ];
+    let options = options();
+    let from_stream = bytes(&extract(&drawn, &biased, &options));
+    let from_model = bytes(&extract(&model, &stackup(), &options));
+    assert_eq!(from_stream, from_model);
+    let extraction = extract(&drawn, &biased, &options);
+    check_invariants(&extraction.network, 1e-9, 1e-9);
+    assert_eq!(extraction.summary.net_count, 1);
+    let spef = &from_stream[0];
+    assert_eq!(
+        spef.lines()
+            .filter(|line| line.starts_with("*D_NET "))
+            .count(),
+        1
+    );
+    assert!(
+        spef.contains("*P A B\n") && spef.contains("*I U1:B O\n"),
+        "{spef}"
+    );
+    // More metal than drawn: the wire resists less and holds more charge.
+    // Etched the other way, more resistance and less charge.
+    let figures = |extraction: &Extraction| {
+        let net = &extraction.summary.nets[0];
+        (net.resistance_ohm[0].ohm, net.ground_capacitance_f)
+    };
+    let ignored = figures(&extract(&drawn, &stackup(), &options));
+    let shrunk = figures(&extract(&drawn, &etched("-0.02"), &options));
+    let (r, c) = figures(&extraction);
+    assert!(
+        r < ignored.0 && ignored.0 < shrunk.0,
+        "{r} {ignored:?} {shrunk:?}"
+    );
+    assert!(
+        c > ignored.1 && ignored.1 > shrunk.1,
+        "{c:e} {ignored:?} {shrunk:?}"
+    );
+}
+
+#[test]
 fn a_layer_map_that_cannot_be_read_is_refused_by_name() {
     use gds::*;
     let stream = one(&[

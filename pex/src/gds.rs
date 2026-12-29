@@ -87,8 +87,9 @@
 //! ends. After dropping vertices that bound no area, the outline must form
 //! a simple ring.
 //! An oblique outline merges where its edges cross other shapes on the
-//! grid and takes no etch bias. A `BOX` is a closed walk around the
-//! four corners of a rectangle. A `BOUNDARY` is read without its
+//! grid, and takes the etch bias of its layer as any outline does, its
+//! corners rounded to the grid ([`bias`](crate::bias)). A `BOX` is a
+//! closed walk around the four corners of a rectangle. A `BOUNDARY` is read without its
 //! closing point and without a vertex repeated next to itself, and is
 //! to be a simple ring.
 //!

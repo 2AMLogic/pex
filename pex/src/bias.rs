@@ -37,8 +37,9 @@
 //!
 //! Every edge moves the bias along its outward normal, away from the metal,
 //! a hole's edges included: the outline grows and each hole shrinks. A
-//! corner where the metal turns through 90 degrees is where its two moved
-//! edges meet, and so moves diagonally, by the bias on each axis: a convex
+//! moved edge is parallel to the drawn one, whatever its slope. A corner
+//! where the metal turns is where its two moved edges meet, and so moves
+//! diagonally: a corner of 90 degrees by the bias on each axis, a convex
 //! corner away from the metal under a positive bias and into it under a
 //! negative one, a concave corner the other way round. A vertex the ring
 //! runs straight through moves with its edge. The biased shape has the
@@ -46,14 +47,50 @@
 //! added and none is lost, so that a mesh of the biased shape is cut where
 //! a mesh of the same shape drawn at its final size is.
 //!
-//! # Manhattan outlines
+//! # Sloped edges
 //!
-//! An outline or a hole is biased when every edge of it is horizontal or
-//! vertical. A nonzero bias on one with an edge of another slope is an
-//! [`Error::ObliqueEdge`] naming the edge, not a rounded corner: an oblique
-//! edge moved along its normal does not land on database units, a 45 degree
-//! edge moved `d` units going `d / √2` on each axis. With zero bias an
-//! oblique shape is accepted as drawn.
+//! An edge of any slope is biased, a corner of 45 degrees as one of 90
+//! degrees. The move of an edge is the vector of the length of the bias
+//! along its normal, and a corner is where the lines of its two moved edges
+//! cross. Both are rounded to database units, as [Rounding](#rounding)
+//! says. A horizontal or a vertical edge moves by the bias on one axis
+//! alone, and nothing of it is rounded: in a shape with edges of other
+//! slopes too, each horizontal or vertical edge stays so and moves by
+//! exactly the bias. With zero bias a shape of any slopes is taken as drawn.
+//!
+//! # Rounding
+//!
+//! Each component of the move of an edge is rounded to the nearest database
+//! unit, halves away from zero, in exact integer arithmetic, and each corner
+//! likewise. A moved edge is therefore parallel to the drawn one and within
+//! `√2 / 2` of a unit of where the bias exactly puts it, a vector of two
+//! components each within a half unit: the largest error in the position of
+//! an edge. A corner is within `√2 / 2` of a unit of the crossing of the
+//! moved edges. An edge of 45 degrees moved `d` units goes `d / √2` on each
+//! axis, rounded.
+//!
+//! The moved line of an edge parallel to an axis or at 45 degrees passes
+//! through database points at every step of the drawn direction, and in a
+//! shape whose every edge is of one of those kinds every corner is a
+//! database point: its biased shape is its moved edges, exactly. At another
+//! slope the crossing of two moved edges is generally off the grid, and the
+//! biased edge, drawn from corner to rounded corner, is turned from its
+//! moved line by the rounding. A point within a drawn edge moves with the
+//! edge to a database point of the moved line, which lies on the biased
+//! edge only when both corners of the edge are on that line; an edge
+//! terminal within an edge of which they are not is an [`Error::EdgeOffGrid`],
+//! as [`Conductor::biased`](crate::resistance::Conductor::biased) reports.
+//!
+//! # Sharp corners
+//!
+//! Where a ring turns by `t`, the etched corner is `b / cos(t / 2)` from the
+//! drawn one. A turn of more than 150 degrees, a tip or a notch of less than
+//! 30 degrees, is refused as [`Error::SharpCorner`] naming the corner: its
+//! etched corner would be over `1 / cos 75°`, nearly four, times the bias
+//! from where it was drawn. The reader of a `PATH` bevels such a turn
+//! ([`gds`](crate::gds)); the bias keeps every vertex, so refuses it. An
+//! octagon, a chamfered rectangle and a triangle with no angle under 30
+//! degrees pass.
 //!
 //! # Database units
 //!
@@ -75,6 +112,8 @@
 //! its panels and its sheet keep their meaning. A bias that would change
 //! that is refused, not repaired:
 //!
+//! * a corner that turns by more than 150 degrees, [`Error::SharpCorner`],
+//!   as [Sharp corners](#sharp-corners) says;
 //! * an outline left with no area, [`Error::Vanished`]: the bias removes
 //!   the shape, as a negative bias does a bar drawn no wider than twice it;
 //! * an outline that crosses itself, [`Error::Split`]: a negative bias cuts
@@ -90,10 +129,14 @@
 //!
 //! The test is exact. An outline or a hole is moved by meeting its moved
 //! edges, and the result is taken only when every moved edge runs as it
-//! was drawn and meets its neighbours in a simple ring: then it is the
-//! shape moved, which the unit tests hold against the cells of the shape
-//! moved one by one. A part of the shape drawn narrower than twice the
-//! bias is not quietly done away with, then: the shape is refused.
+//! was drawn, before any rounding, and the moved ring is simple: then it is
+//! the shape moved, which the unit tests hold against the cells of the
+//! shape moved one by one. A part of the shape drawn narrower than twice the
+//! bias is not quietly done away with, then: the shape is refused. A ring
+//! that loses all its area is gone when it is made of horizontal and
+//! vertical edges, or is convex: then its etched ring has turned round. A
+//! ring of other slopes that is not convex and loses all its area is
+//! refused as crossed.
 //!
 //! # Example
 //!
@@ -126,6 +169,19 @@
 //! assert_eq!(shrunk.outline[0], Point::new(50, 50));
 //! assert_eq!(shrunk.holes[0][0], Point::new(350, 100));
 //!
+//! // A strip at 45 degrees, with vertical ends, grown by the same bias:
+//! // its ends move 50 units out, each 45 degree edge goes 50 / √2, 35
+//! // units on each axis, and each corner is where the moved edges cross.
+//! let strip = vec![
+//!     Point::new(0, 0),
+//!     Point::new(3000, 3000),
+//!     Point::new(3000, 5000),
+//!     Point::new(0, 2000),
+//! ];
+//! let grown = bias::apply(&strip, &[], 0.05, 0.001).unwrap();
+//! assert_eq!(grown.outline[1], Point::new(3050, 2980));
+//! assert_eq!(grown.outline[3], Point::new(-50, 2020));
+//!
 //! // A bias that is not a whole number of database units is refused.
 //! let error = bias::apply(&outline, &[], 0.0005, 0.001).unwrap_err();
 //! assert_eq!(
@@ -141,12 +197,20 @@ use std::fmt;
 
 use crate::resistance::{
     contains, in_range, name_of, twice_area, validate_polygon, validate_region, Point, RegionError,
-    Segment,
+    Segment, COORDINATE_LIMIT,
 };
 
 /// A bias is a whole number of database units when its size in units is
 /// within this fraction of one, of the larger of 1 and that number.
 pub const FRACTION_TOLERANCE: f64 = 1e-9;
+
+/// A ring with an edge of another slope than an axis is moved in `i128`
+/// arithmetic up to this bias; a larger one takes every corner of it past
+/// the coordinate limit, and is refused as such.
+const SLOPED_BIAS_LIMIT: i128 = 4 * COORDINATE_LIMIT as i128;
+
+/// A vector of the integer geometry, as a component on each axis.
+type Vector = (i128, i128);
 
 /// The etch bias of one layer, in whole database units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,13 +242,15 @@ pub enum Error {
         /// The length of one database unit, in micrometres.
         dbu_um: f64,
     },
-    /// Edge `edge` of the outline, or of hole `hole`, is not horizontal or
-    /// vertical.
-    ObliqueEdge { hole: Option<usize>, edge: usize },
+    /// Vertex `vertex` of the outline, or of hole `hole`, is a corner
+    /// where the ring turns by more than 150 degrees.
+    SharpCorner { hole: Option<usize>, vertex: usize },
     /// The outline as drawn is not a region `pex::resistance` accepts.
     InvalidRegion(RegionError),
     /// A coordinate of the biased shape is beyond the `2^40` limit, at
-    /// vertex `index` of the outline or of hole `hole`.
+    /// vertex `index` of the outline or of hole `hole`. A bias beyond
+    /// four times the limit on a ring with a sloped edge is reported at
+    /// vertex 0, with the bias as the value.
     CoordinateOutOfRange {
         hole: Option<usize>,
         index: usize,
@@ -211,6 +277,11 @@ pub enum Error {
         /// The hole, in input order.
         hole: usize,
     },
+    /// A terminal lies within edge `edge` of the outline, or of hole
+    /// `hole`, and a corner of the biased edge is off the line the bias
+    /// moves the edge to: no database point of that line is on the biased
+    /// edge, so the terminal cannot follow it.
+    EdgeOffGrid { hole: Option<usize>, edge: usize },
 }
 
 impl fmt::Display for Error {
@@ -227,9 +298,10 @@ impl fmt::Display for Error {
                 f,
                 "etch bias {etch_bias_um} um is not a whole number of {dbu_um} um database units"
             ),
-            Self::ObliqueEdge { hole, edge } => write!(
+            Self::SharpCorner { hole, vertex } => write!(
                 f,
-                "edge {edge} of {} is not horizontal or vertical",
+                "corner {vertex} of {} turns by more than 150 degrees: the etched corner would \
+                 be nearly four times the bias from the drawn one",
                 name_of(*hole)
             ),
             Self::InvalidRegion(error) => write!(
@@ -256,6 +328,12 @@ impl fmt::Display for Error {
             Self::HoleTouchesBoundary { hole } => {
                 write!(f, "etched hole {hole} meets the outline or another hole")
             }
+            Self::EdgeOffGrid { hole, edge } => write!(
+                f,
+                "etched edge {edge} of {} is off the database grid, so a terminal within it \
+                 cannot follow it",
+                name_of(*hole)
+            ),
         }
     }
 }
@@ -269,11 +347,10 @@ impl std::error::Error for Error {}
 /// # Errors
 ///
 /// Returns an [`Error`] for a bias that is not a whole number of database
-/// units, for a nonzero bias on an edge that is not horizontal or
-/// vertical, and for a bias that would leave the shape with another
-/// topology than the one drawn; the module documentation lists them. The
-/// outline as drawn is validated first, and a fault of it is an
-/// [`Error::InvalidRegion`].
+/// units, for a corner that turns by more than 150 degrees, and for a bias
+/// that would leave the shape with another topology than the one drawn; the
+/// module documentation lists them. The outline as drawn is validated
+/// first, and a fault of it is an [`Error::InvalidRegion`].
 pub fn apply(
     outline: &[Point],
     holes: &[Vec<Point>],
@@ -333,77 +410,10 @@ impl EtchBias {
     /// As [`apply`].
     pub fn apply(&self, outline: &[Point], holes: &[Vec<Point>]) -> Result<Region, Error> {
         let (outline, holes) = validate_region(outline, holes).map_err(Error::InvalidRegion)?;
-        let rings = std::iter::once((None, outline.as_slice())).chain(
-            holes
-                .iter()
-                .enumerate()
-                .map(|(hole, ring)| (Some(hole), ring.as_slice())),
-        );
-        for (hole, ring) in rings {
-            for (edge, segment) in ring.iter().enumerate() {
-                if self.units != 0 && segment.a.x != segment.b.x && segment.a.y != segment.b.y {
-                    return Err(Error::ObliqueEdge { hole, edge });
-                }
-            }
-        }
         if self.units == 0 {
             return Ok(points_of(&outline, &holes));
         }
-        self.move_region(&outline, &holes)
-    }
-
-    /// The validated drawn region moved, then checked: every ring within
-    /// the coordinate limit and of the fate it is allowed, and the rings
-    /// as a region again.
-    fn move_region(&self, outline: &[Segment], holes: &[Vec<Segment>]) -> Result<Region, Error> {
-        let moved_outline = offset(outline, self.shift(outline, true));
-        let moved_holes: Vec<Vec<Segment>> = holes
-            .iter()
-            .map(|hole| offset(hole, self.shift(hole, false)))
-            .collect();
-        for (hole, ring) in std::iter::once((None, moved_outline.as_slice())).chain(
-            moved_holes
-                .iter()
-                .enumerate()
-                .map(|(hole, ring)| (Some(hole), ring.as_slice())),
-        ) {
-            for (index, segment) in ring.iter().enumerate() {
-                if !in_range(segment.a.x, segment.a.y) {
-                    return Err(Error::CoordinateOutOfRange {
-                        hole,
-                        index,
-                        value: segment.a.x.wrapping_abs().max(segment.a.y.wrapping_abs()),
-                    });
-                }
-            }
-        }
-        let outline_fate = fate(outline, &moved_outline, None, self.units);
-        if outline_fate != Fate::Whole {
-            return Err(lost(outline_fate, None));
-        }
-        let hole_fates: Vec<Fate> = holes
-            .iter()
-            .zip(&moved_holes)
-            .enumerate()
-            .map(|(hole, (drawn, moved))| fate(drawn, moved, Some(hole), self.units))
-            .collect();
-        for (hole, &fate) in hole_fates.iter().enumerate() {
-            if fate != Fate::Whole {
-                return Err(lost(fate, Some(hole)));
-            }
-        }
-        let region = points_of(&moved_outline, &moved_holes);
-        match validate_region(&region.outline, &region.holes) {
-            Err(RegionError::HoleTouchesBoundary { hole }) => {
-                Err(Error::HoleTouchesBoundary { hole })
-            }
-            Err(RegionError::CoordinateOutOfRange { hole, index, value }) => {
-                Err(Error::CoordinateOutOfRange { hole, index, value })
-            }
-            Err(RegionError::DegeneratePolygon { hole, .. }) => Err(lost(Fate::Crossed, hole)),
-            Err(RegionError::SelfIntersecting { .. }) => Err(Error::Split),
-            Ok(_) => Ok(region),
-        }
+        Moved::of(self, &outline, &holes)?.region(&outline, &holes, self.units)
     }
 
     /// How far the edges of `ring` move along their right normal, which
@@ -418,31 +428,119 @@ impl EtchBias {
             -i128::from(self.units)
         }
     }
+}
+
+/// The rings of a validated drawn region, each moved by a bias.
+pub(crate) struct Moved {
+    outline: Offset,
+    holes: Vec<Offset>,
+}
+
+impl Moved {
+    /// The rings `outline` and `holes` moved by the bias, which is not zero.
+    pub(crate) fn of(
+        bias: &EtchBias,
+        outline: &[Segment],
+        holes: &[Vec<Segment>],
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            outline: Offset::of(outline, bias.shift(outline, true), None)?,
+            holes: holes
+                .iter()
+                .enumerate()
+                .map(|(hole, ring)| Offset::of(ring, bias.shift(ring, false), Some(hole)))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The moved region, checked: every ring within the coordinate limit
+    /// and of the fate it is allowed under a bias of `units`, and the rings
+    /// as a region again.
+    pub(crate) fn region(
+        &self,
+        outline: &[Segment],
+        holes: &[Vec<Segment>],
+        units: i64,
+    ) -> Result<Region, Error> {
+        for (hole, ring) in std::iter::once((None, &self.outline)).chain(
+            self.holes
+                .iter()
+                .enumerate()
+                .map(|(hole, ring)| (Some(hole), ring)),
+        ) {
+            for (index, corner) in ring.corners.iter().enumerate() {
+                if !in_range(corner.x, corner.y) {
+                    return Err(Error::CoordinateOutOfRange {
+                        hole,
+                        index,
+                        value: corner.x.wrapping_abs().max(corner.y.wrapping_abs()),
+                    });
+                }
+            }
+        }
+        let outcome = fate(outline, &self.outline, None, units);
+        if outcome != Fate::Whole {
+            return Err(lost(outcome, None));
+        }
+        for (hole, (drawn, moved)) in holes.iter().zip(&self.holes).enumerate() {
+            let outcome = fate(drawn, moved, Some(hole), units);
+            if outcome != Fate::Whole {
+                return Err(lost(outcome, Some(hole)));
+            }
+        }
+        let region = Region {
+            outline: self.outline.corners.clone(),
+            holes: self.holes.iter().map(|ring| ring.corners.clone()).collect(),
+        };
+        match validate_region(&region.outline, &region.holes) {
+            Err(RegionError::HoleTouchesBoundary { hole }) => {
+                Err(Error::HoleTouchesBoundary { hole })
+            }
+            Err(RegionError::CoordinateOutOfRange { hole, index, value }) => {
+                Err(Error::CoordinateOutOfRange { hole, index, value })
+            }
+            Err(RegionError::DegeneratePolygon { hole, .. }) => Err(lost(Fate::Crossed, hole)),
+            Err(RegionError::SelfIntersecting { .. }) => Err(Error::Split),
+            Ok(_) => Ok(region),
+        }
+    }
 
     /// Where the bias takes `p`, a vertex of the validated drawn region
     /// with rings `outline` and `holes` or a point inside one of their
     /// edges: a vertex as a vertex and a point of an edge with its edge.
-    /// `None` when `p` lies on neither, for the caller's own check of the
-    /// boundary to report.
+    /// `Ok(None)` when `p` lies on neither, for the caller's own check of
+    /// the boundary to report.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::EdgeOffGrid`] when `p` is inside an edge a corner of which
+    /// the rounding takes off the line the bias moves the edge to.
     pub(crate) fn on_boundary(
         &self,
         outline: &[Segment],
         holes: &[Vec<Segment>],
         p: Point,
-    ) -> Option<Point> {
-        let rings = std::iter::once((true, outline))
-            .chain(holes.iter().map(|ring| (false, ring.as_slice())));
-        for (is_outline, ring) in rings {
+    ) -> Result<Option<Point>, Error> {
+        let rings = std::iter::once((None, outline, &self.outline)).chain(
+            holes
+                .iter()
+                .zip(&self.holes)
+                .enumerate()
+                .map(|(hole, (ring, offset))| (Some(hole), ring.as_slice(), offset)),
+        );
+        for (hole, ring, offset) in rings {
             if let Some(index) = ring.iter().position(|s| s.a == p) {
-                return Some(vertex(ring, self.shift(ring, is_outline), index));
+                return Ok(Some(offset.corners[index]));
             }
-            if let Some(segment) = ring.iter().find(|s| inside(**s, p)) {
-                let shift = self.shift(ring, is_outline);
-                let (dx, dy) = normal(segment);
-                return Some(moved(p, shift * dx, shift * dy));
+            if let Some(edge) = ring.iter().position(|s| inside(*s, p)) {
+                if !offset.edge_on_line(edge) {
+                    return Err(Error::EdgeOffGrid { hole, edge });
+                }
+                let (dx, dy) = offset.shifts[edge];
+                return Ok(Some(moved(p, dx, dy)));
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -470,43 +568,98 @@ fn lost(fate: Fate, hole: Option<usize>) -> Error {
 
 /// What the bias did to `moved`, the image of the drawn ring `drawn`.
 ///
-/// An outline is gone when, shrunk, nothing of area is left in it, and a
-/// hole when, shrunk, nothing of area is left in it: a ring gone is
-/// reported before how its moved edges cross, which says nothing once
-/// they do. Otherwise the ring is
-/// crossed when an edge of it no longer runs as drawn or when it is not a
-/// simple ring, and whole when every moved edge runs as drawn and they
-/// meet in a simple ring of the orientation drawn.
-fn fate(drawn: &[Segment], moved: &[Segment], hole: Option<usize>, units: i64) -> Fate {
+/// An outline is gone when, shrunk, nothing is left in it, and a hole when,
+/// shrunk, nothing is left in it: a ring gone is reported before how its
+/// moved edges cross, which says nothing once they do, and is known by
+/// [`gone`]. Otherwise the ring is crossed when a moved edge no longer runs
+/// as drawn, when the moved ring is not simple, or when it runs the other
+/// way round, and whole when every moved edge runs as drawn and they meet
+/// in a simple ring of the orientation drawn.
+fn fate(drawn: &[Segment], moved: &Offset, hole: Option<usize>, units: i64) -> Fate {
     let shrink = match hole {
         None => -units,
         Some(_) => units,
     };
-    if shrink > 0 && shrinks_to_nothing(drawn, i128::from(shrink)) {
+    if shrink > 0 && gone(drawn, moved, i128::from(shrink)) {
         return Fate::Gone;
     }
-    let run = |axis: fn(Point) -> i64, drawn: &Segment, moved: &Segment| {
-        (i128::from(axis(drawn.b)) - i128::from(axis(drawn.a)))
-            * (i128::from(axis(moved.b)) - i128::from(axis(moved.a)))
-    };
-    let runs: Vec<i128> = drawn
-        .iter()
-        .zip(moved)
-        .map(|(drawn, moved)| {
-            if drawn.a.x != drawn.b.x {
-                run(|p| p.x, drawn, moved)
-            } else {
-                run(|p| p.y, drawn, moved)
-            }
-        })
-        .collect();
-    if runs.iter().any(|&run| run <= 0)
-        || validate_polygon(&moved.iter().map(|s| s.a).collect::<Vec<_>>(), hole).is_err()
-    {
+    let turned_round = twice_area(&moved.segments()) * twice_area(drawn) <= 0;
+    if !moved.runs_as_drawn() || turned_round || validate_polygon(&moved.corners, hole).is_err() {
         Fate::Crossed
     } else {
         Fate::Whole
     }
+}
+
+/// Whether shrinking the inside of `drawn` by `s` on every side leaves
+/// nothing, under its image `moved`. A ring of horizontal and vertical
+/// edges shrinks as its cells do ([`shrinks_to_nothing`]). Any other ring
+/// is taken to be gone only when it is convex, by [`inset_is_empty`]. A
+/// ring of other slopes that is not convex is never taken to be gone: with
+/// all its area lost it is crossed.
+fn gone(drawn: &[Segment], moved: &Offset, s: i128) -> bool {
+    if drawn.iter().all(|s| s.a.x == s.b.x || s.a.y == s.b.y) {
+        shrinks_to_nothing(drawn, s)
+    } else {
+        convex(drawn) && inset_is_empty(drawn, moved)
+    }
+}
+
+/// Whether every corner of the ring turns the way of its orientation or
+/// runs straight, which a simple ring that is convex does, and only one.
+fn convex(ring: &[Segment]) -> bool {
+    let orientation = twice_area(ring).signum();
+    (0..ring.len()).all(|index| {
+        cross(
+            direction(ring[(index + ring.len() - 1) % ring.len()]),
+            direction(ring[index]),
+        ) * orientation
+            >= 0
+    })
+}
+
+/// Whether nothing is left of the inside of the convex ring `drawn` once
+/// every edge is where its move in `moved` puts it, parallel to itself:
+/// the half-plane each moved edge bounds on the inside of the ring is to
+/// hold no point in common with the others. The drawn ring is bounded, so
+/// a region left, if any, is bounded and has a corner where two moved
+/// edges cross; the region is empty when no crossing of two moved edges
+/// lies on the inside of every moved edge. Each crossing is `base + t`
+/// times the direction of its first edge, `t = num / den`, and is on the
+/// inside of edge `k` when the normal of `k` turned towards the inside
+/// gives a negative value there; the products are of 256 bits. The cost
+/// is cubic in the edges of the ring, and is paid only for a convex ring
+/// of sloped edges that is being lost.
+fn inset_is_empty(drawn: &[Segment], moved: &Offset) -> bool {
+    let count = drawn.len();
+    let orientation = twice_area(drawn).signum();
+    let lines: Vec<(Vector, Vector, Vector)> = (0..count)
+        .map(|index| {
+            let unit = primitive(drawn[index]);
+            let base = (
+                i128::from(drawn[index].a.x) + moved.shifts[index].0,
+                i128::from(drawn[index].a.y) + moved.shifts[index].1,
+            );
+            (base, unit, (unit.1, -unit.0))
+        })
+        .collect();
+    (0..count).all(|i| {
+        ((i + 1)..count).all(|j| {
+            let ((a, e, _), (b, f, _)) = (lines[i], lines[j]);
+            let den = cross(e, f);
+            den == 0 || {
+                let num = cross((b.0 - a.0, b.1 - a.1), f);
+                (0..count).any(|k| {
+                    let (c, _, normal) = lines[k];
+                    let value = wide_add(
+                        wide(dot(normal, (a.0 - c.0, a.1 - c.1)), den),
+                        wide(num, cross(e, lines[k].1)),
+                    );
+                    orientation * den.signum() * wide_sign(value) > 0
+                })
+            }
+        })
+    })
 }
 
 /// Whether shrinking the inside of the simple ring `ring` by `s` on every
@@ -595,14 +748,128 @@ fn points_of(outline: &[Segment], holes: &[Vec<Segment>]) -> Region {
     }
 }
 
-/// The unit normal of a horizontal or vertical segment, to the right of
-/// its direction.
-fn normal(segment: &Segment) -> (i128, i128) {
-    let sign = |up: bool, down: bool| up as i128 - down as i128;
+/// The move of `segment` along its right normal: the vector of length
+/// `shift` in that direction, each component rounded to the nearest
+/// database unit. Nothing is rounded for a horizontal or a vertical edge.
+fn edge_shift(segment: &Segment, shift: i128) -> Vector {
+    let (dx, dy) = direction(*segment);
+    if dy == 0 {
+        (0, -shift * dx.signum())
+    } else if dx == 0 {
+        (shift * dy.signum(), 0)
+    } else {
+        (scaled(shift, dy, (dx, dy)), scaled(shift, -dx, (dx, dy)))
+    }
+}
+
+/// `length * part / |d|` to the nearest integer, halves away from zero,
+/// exactly: the greatest `r` with `(r - 1/2) |d| <= |length * part|`. The
+/// length is at most [`SLOPED_BIAS_LIMIT`] and a component of `d` at most
+/// twice [`COORDINATE_LIMIT`], so every product here fits 256 bits.
+fn scaled(length: i128, part: i128, d: Vector) -> i128 {
+    let norm = dot(d, d).unsigned_abs();
+    let target = square(2 * length.unsigned_abs() * part.unsigned_abs());
+    let (mut low, mut high) = (0, length.unsigned_abs());
+    while low < high {
+        let r = low + (high - low).div_ceil(2);
+        if product((2 * r - 1) * (2 * r - 1), norm) <= target {
+            low = r;
+        } else {
+            high = r - 1;
+        }
+    }
+    low as i128 * length.signum() * part.signum()
+}
+
+/// The 256-bit product of `a` and `b`, high half first, so that two
+/// products compare as their tuples.
+fn product(a: u128, b: u128) -> (u128, u128) {
+    let (low, high) = a.carrying_mul(b, 0);
+    (high, low)
+}
+
+fn square(a: u128) -> (u128, u128) {
+    product(a, a)
+}
+
+/// The 256-bit product of `a` and `b`, as a signed value of high half and
+/// low half.
+fn wide(a: i128, b: i128) -> (i128, u128) {
+    let (low, high) = a.unsigned_abs().carrying_mul(b.unsigned_abs(), 0);
+    if (a < 0) == (b < 0) {
+        (high as i128, low)
+    } else {
+        let (low, carry) = (!low).overflowing_add(1);
+        ((!high).wrapping_add(u128::from(carry)) as i128, low)
+    }
+}
+
+/// The sum of two signed 256-bit values.
+fn wide_add(a: (i128, u128), b: (i128, u128)) -> (i128, u128) {
+    let (low, carry) = a.1.overflowing_add(b.1);
+    (a.0 + b.0 + i128::from(carry), low)
+}
+
+/// The sign of a signed 256-bit value.
+fn wide_sign(a: (i128, u128)) -> i128 {
+    if a.0 != 0 {
+        a.0.signum()
+    } else {
+        i128::from(a.1 != 0)
+    }
+}
+
+/// `num / den` to the nearest integer, halves away from zero.
+fn nearest(num: i128, den: i128) -> i128 {
+    let (quotient, rest) = (num / den, (num % den).unsigned_abs());
+    if rest >= den.unsigned_abs() - rest {
+        quotient + num.signum() * den.signum()
+    } else {
+        quotient
+    }
+}
+
+fn direction(segment: Segment) -> Vector {
     (
-        sign(segment.b.y > segment.a.y, segment.b.y < segment.a.y),
-        sign(segment.b.x < segment.a.x, segment.b.x > segment.a.x),
+        i128::from(segment.b.x - segment.a.x),
+        i128::from(segment.b.y - segment.a.y),
     )
+}
+
+fn dot(a: Vector, b: Vector) -> i128 {
+    a.0 * b.0 + a.1 * b.1
+}
+
+fn cross(a: Vector, b: Vector) -> i128 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+/// The direction of `segment` as its primitive vector, which spans its
+/// database points.
+fn primitive(segment: Segment) -> Vector {
+    let (dx, dy) = direction(segment);
+    let (mut a, mut b) = (dx.unsigned_abs(), dy.unsigned_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (dx / a as i128, dy / a as i128)
+}
+
+/// Whether edges of primitive directions `before` and `after` meet in a
+/// corner that turns by more than 150 degrees, which [`Error::SharpCorner`]
+/// refuses. The cosine of the turn is `g / sqrt(p q)`, `g` their dot
+/// product and `p` and `q` their squared lengths, and is at least the
+/// cosine of 150 degrees when `g` is not negative or `4 g² <= 3 p q`.
+fn sharp(before: Vector, after: Vector) -> bool {
+    let g = dot(before, after);
+    g < 0 && {
+        let g = g.unsigned_abs();
+        product(4 * g, g)
+            > product(
+                3 * dot(before, before).unsigned_abs(),
+                dot(after, after).unsigned_abs(),
+            )
+    }
 }
 
 /// `p` moved `dx` and `dy`, beyond `i64` only as far as the limit check
@@ -611,28 +878,157 @@ fn moved(p: Point, dx: i128, dy: i128) -> Point {
     Point::new((i128::from(p.x) + dx) as i64, (i128::from(p.y) + dy) as i64)
 }
 
-/// Vertex `index` of `ring` with every edge moved `shift` along its right
-/// normal: where the two edges that meet there meet after the move. Edges
-/// that run straight through it land on one line and move it once.
-fn vertex(ring: &[Segment], shift: i128, index: usize) -> Point {
-    let previous = normal(&ring[(index + ring.len() - 1) % ring.len()]);
-    let next = normal(&ring[index]);
-    let (dx, dy) = if previous == next {
-        previous
-    } else {
-        (previous.0 + next.0, previous.1 + next.1)
-    };
-    moved(ring[index].a, shift * dx, shift * dy)
+/// A ring moved by a bias: every edge along its right normal by its
+/// rounded move, each corner where the lines of the moved edges cross.
+struct Offset {
+    /// Vertex `i` moved, each component rounded to the nearest database unit.
+    corners: Vec<Point>,
+    /// The move of edge `i`, each component rounded to the nearest
+    /// database unit.
+    shifts: Vec<Vector>,
+    /// The length of edge `i` in steps of its primitive direction.
+    steps: Vec<i128>,
+    /// The crossing of moved edges `i - 1` and `i` before the rounding.
+    crossings: Vec<Crossing>,
+    /// Whether corner `i` is on the line the bias moves edge `i` to.
+    on_line: Vec<bool>,
 }
 
-/// `ring` with every edge moved `shift` along its right normal.
-fn offset(ring: &[Segment], shift: i128) -> Vec<Segment> {
-    (0..ring.len())
-        .map(|index| Segment {
-            a: vertex(ring, shift, index),
-            b: vertex(ring, shift, (index + 1) % ring.len()),
+/// The crossing of moved edges `i - 1` and `i` of a ring, before the
+/// rounding, as its place on each of the two lines.
+struct Crossing {
+    /// Along edge `i`, in steps of its direction, from where the move of
+    /// edge `i` takes the start of the edge: `own / den`.
+    own: i128,
+    /// Along edge `i - 1`, in steps of its direction, from where the move
+    /// of edge `i - 1` takes the end of the edge: `prev / den`.
+    prev: i128,
+    /// Positive.
+    den: i128,
+}
+
+impl Offset {
+    /// The ring `ring`, of hole `hole`, with every edge moved `shift` along
+    /// its right normal.
+    fn of(ring: &[Segment], shift: i128, hole: Option<usize>) -> Result<Self, Error> {
+        let count = ring.len();
+        let sloped = ring.iter().any(|s| s.a.x != s.b.x && s.a.y != s.b.y);
+        if sloped && shift.abs() >= SLOPED_BIAS_LIMIT {
+            return Err(Error::CoordinateOutOfRange {
+                hole,
+                index: 0,
+                value: shift as i64,
+            });
+        }
+        let directions: Vec<Vector> = ring.iter().map(|s| primitive(*s)).collect();
+        let shifts: Vec<Vector> = ring.iter().map(|s| edge_shift(s, shift)).collect();
+        let steps: Vec<i128> = ring
+            .iter()
+            .zip(&directions)
+            .map(|(s, unit)| {
+                let (dx, dy) = direction(*s);
+                if unit.0 != 0 {
+                    dx / unit.0
+                } else {
+                    dy / unit.1
+                }
+            })
+            .collect();
+        let mut corners = Vec::with_capacity(count);
+        let mut crossings = Vec::with_capacity(count);
+        let mut on_line = Vec::with_capacity(count);
+        for index in 0..count {
+            let previous = (index + count - 1) % count;
+            let (before, after) = (directions[previous], directions[index]);
+            if sharp(before, after) {
+                return Err(Error::SharpCorner {
+                    hole,
+                    vertex: index,
+                });
+            }
+            let between = (
+                shifts[index].0 - shifts[previous].0,
+                shifts[index].1 - shifts[previous].1,
+            );
+            let base = (
+                i128::from(ring[index].a.x) + shifts[index].0,
+                i128::from(ring[index].a.y) + shifts[index].1,
+            );
+            let den = cross(before, after);
+            let (corner, crossing) = if den == 0 {
+                (
+                    moved(ring[index].a, shifts[index].0, shifts[index].1),
+                    Crossing {
+                        own: 0,
+                        prev: 0,
+                        den: 1,
+                    },
+                )
+            } else {
+                let own = cross(between, before);
+                (
+                    Point::new(
+                        nearest(base.0 * den + own * after.0, den) as i64,
+                        nearest(base.1 * den + own * after.1, den) as i64,
+                    ),
+                    Crossing {
+                        own: own * den.signum(),
+                        prev: cross(between, after) * den.signum(),
+                        den: den.abs(),
+                    },
+                )
+            };
+            on_line.push(
+                cross(
+                    (i128::from(corner.x) - base.0, i128::from(corner.y) - base.1),
+                    after,
+                ) == 0,
+            );
+            corners.push(corner);
+            crossings.push(crossing);
+        }
+        Ok(Self {
+            corners,
+            shifts,
+            steps,
+            crossings,
+            on_line,
         })
-        .collect()
+    }
+
+    fn segments(&self) -> Vec<Segment> {
+        (0..self.corners.len())
+            .map(|index| Segment {
+                a: self.corners[index],
+                b: self.corners[(index + 1) % self.corners.len()],
+            })
+            .collect()
+    }
+
+    /// Whether both corners of edge `edge` are on the line the bias moves
+    /// it to, so that the biased edge lies on that line.
+    fn edge_on_line(&self, edge: usize) -> bool {
+        self.on_line[edge] && self.on_line[(edge + 1) % self.corners.len()]
+    }
+
+    /// Whether every moved edge runs as drawn, before the rounding: along
+    /// edge `i`, corner `i + 1` is beyond corner `i`. The place of corner
+    /// `i` on edge `i` is `own / den` and that of corner `i + 1` is
+    /// `steps + prev / den` of the next crossing, so the edge runs as
+    /// drawn when `steps * den * den' + prev' * den - own * den'` is
+    /// positive; the products are of 256 bits.
+    fn runs_as_drawn(&self) -> bool {
+        (0..self.corners.len()).all(|edge| {
+            let (here, next) = (
+                &self.crossings[edge],
+                &self.crossings[(edge + 1) % self.corners.len()],
+            );
+            let total = wide(self.steps[edge] * here.den, next.den);
+            let total = wide_add(total, wide(next.prev, here.den));
+            let total = wide_add(total, wide(-here.own, next.den));
+            wide_sign(total) > 0
+        })
+    }
 }
 
 /// Whether `p` lies strictly between the endpoints of `segment`.
@@ -849,46 +1245,525 @@ mod tests {
         assert_eq!(EtchBias::new(-0.0, DBU_UM).unwrap().units(), 0);
     }
 
+    /// A strip at 45 degrees between vertical ends, from `x` = 0 to 3000,
+    /// between the lines `y = x` and `y = x + 2000`: 1414 wide.
+    fn strip() -> Vec<Point> {
+        vec![
+            Point::new(0, 0),
+            Point::new(3000, 3000),
+            Point::new(3000, 5000),
+            Point::new(0, 2000),
+        ]
+    }
+
+    /// A square of side 1414 turned by 45 degrees.
+    fn turned() -> Vec<Point> {
+        vec![
+            Point::new(1000, 1000),
+            Point::new(3000, 3000),
+            Point::new(2000, 4000),
+            Point::new(0, 2000),
+        ]
+    }
+
+    /// A diamond about (500, 500), 200 from its centre to each corner.
+    fn diamond() -> Vec<Point> {
+        vec![
+            Point::new(500, 300),
+            Point::new(300, 500),
+            Point::new(500, 700),
+            Point::new(700, 500),
+        ]
+    }
+
     #[test]
-    fn an_oblique_edge_is_refused_by_a_nonzero_bias() {
-        let oblique_outline = vec![
+    fn a_sloped_edge_moves_along_its_normal_and_its_corners_are_where_the_moved_edges_meet() {
+        // Grown by 50: the ends move 50 out, each 45 degree edge goes
+        // 50 / sqrt(2), 35 units on each axis, and each corner is where
+        // the moved edges cross.
+        assert_eq!(
+            apply(&strip(), &[], 0.05).unwrap().outline,
+            vec![
+                Point::new(-50, -120),
+                Point::new(3050, 2980),
+                Point::new(3050, 5120),
+                Point::new(-50, 2020),
+            ]
+        );
+        // Shrunk by 50 the same way, in.
+        assert_eq!(
+            apply(&strip(), &[], -0.05).unwrap().outline,
+            vec![
+                Point::new(50, 120),
+                Point::new(2950, 3020),
+                Point::new(2950, 4880),
+                Point::new(50, 1980),
+            ]
+        );
+        // A square turned by 45 degrees, grown by 100: each corner moves
+        // 100 sqrt(2), 142 units, along an axis.
+        assert_eq!(
+            apply(&turned(), &[], 0.1).unwrap().outline,
+            vec![
+                Point::new(1000, 858),
+                Point::new(3142, 3000),
+                Point::new(2000, 4142),
+                Point::new(-142, 2000),
+            ]
+        );
+        // Drawn the other way round, the biased ring is the same one the
+        // other way round.
+        let reversed = |ring: &[Point]| ring.iter().rev().copied().collect::<Vec<_>>();
+        assert_eq!(
+            apply(&reversed(&turned()), &[], 0.1).unwrap().outline,
+            reversed(&apply(&turned(), &[], 0.1).unwrap().outline)
+        );
+        // Turned by a quarter and moved, it is the same shape turned and
+        // moved: nothing depends on where on the grid it lies.
+        let quarter = |p: Point| Point::new(7_000_000_000i64 - p.y, p.x - 5_000_000_000);
+        let far: Vec<Point> = turned().iter().map(|&p| quarter(p)).collect();
+        assert_eq!(
+            apply(&far, &[], 0.1).unwrap().outline,
+            apply(&turned(), &[], 0.1)
+                .unwrap()
+                .outline
+                .iter()
+                .map(|&p| quarter(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_axis_aligned_edge_of_a_shape_with_sloped_edges_moves_by_exactly_the_bias() {
+        // A 1000 by 500 rectangle with its top right corner cut off at 45
+        // degrees, grown by 50: the horizontal and the vertical edges move
+        // 50, the chamfer goes 35 on each axis, and the corners are where
+        // the moved edges cross.
+        let chamfered = vec![
+            Point::new(0, 0),
+            Point::new(1000, 0),
+            Point::new(1000, 300),
+            Point::new(800, 500),
+            Point::new(0, 500),
+        ];
+        assert_eq!(
+            apply(&chamfered, &[], 0.05).unwrap().outline,
+            vec![
+                Point::new(-50, -50),
+                Point::new(1050, -50),
+                Point::new(1050, 320),
+                Point::new(820, 550),
+                Point::new(-50, 550),
+            ]
+        );
+        // A trapezoid with one edge at 45 degrees, grown by 10.
+        let trapezoid = vec![
             Point::new(0, 0),
             Point::new(300, 0),
             Point::new(300, 400),
             Point::new(0, 100),
         ];
-        let oblique_hole = vec![
-            Point::new(300, 100),
-            Point::new(500, 120),
-            Point::new(480, 300),
-            Point::new(300, 300),
-        ];
+        assert_eq!(
+            apply(&trapezoid, &[], 0.01).unwrap().outline,
+            vec![
+                Point::new(-10, -10),
+                Point::new(310, -10),
+                Point::new(310, 424),
+                Point::new(-10, 104),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hole_with_sloped_edges_shrinks_as_the_outline_grows() {
+        let outline = rect(0, 0, 1000, 1000);
+        let grown = apply(&outline, std::slice::from_ref(&diamond()), 0.05).unwrap();
+        assert_eq!(grown.outline, rect(-50, -50, 1050, 1050));
+        assert_eq!(
+            grown.holes,
+            vec![vec![
+                Point::new(500, 370),
+                Point::new(370, 500),
+                Point::new(500, 630),
+                Point::new(630, 500),
+            ]]
+        );
+        let shrunk = apply(&outline, &[diamond()], -0.05).unwrap();
+        assert_eq!(shrunk.outline, rect(50, 50, 950, 950));
+        assert_eq!(
+            shrunk.holes,
+            vec![vec![
+                Point::new(500, 230),
+                Point::new(230, 500),
+                Point::new(500, 770),
+                Point::new(770, 500),
+            ]]
+        );
+    }
+
+    #[test]
+    fn a_sharp_corner_is_refused_and_named() {
+        // A wedge whose tip at (400, 0) is of 2 atan(60 / 400), 17 degrees.
+        let wedge = vec![Point::new(0, 0), Point::new(400, 0), Point::new(0, 60)];
         for bias in [0.01, -0.01] {
             assert_eq!(
-                apply(&oblique_outline, &[], bias).unwrap_err(),
-                Error::ObliqueEdge {
+                apply(&wedge, &[], bias).unwrap_err(),
+                Error::SharpCorner {
                     hole: None,
-                    edge: 2
-                }
-            );
-            assert_eq!(
-                apply(
-                    &rect(0, 0, 1000, 1000),
-                    &[rect(100, 100, 200, 300), oblique_hole.clone()],
-                    bias
-                )
-                .unwrap_err(),
-                Error::ObliqueEdge {
-                    hole: Some(1),
-                    edge: 0
+                    vertex: 1
                 }
             );
         }
-        // Drawn as they are, with no bias, both are regions.
+        // A notch 20 wide and 900 deep in the top of a plate: a tip of
+        // 1.3 degrees, the fourth vertex.
+        let notched = vec![
+            Point::new(0, 0),
+            Point::new(1000, 0),
+            Point::new(1000, 1000),
+            Point::new(510, 1000),
+            Point::new(500, 100),
+            Point::new(490, 1000),
+            Point::new(0, 1000),
+        ];
+        for bias in [0.01, -0.01] {
+            assert_eq!(
+                apply(&notched, &[], bias).unwrap_err(),
+                Error::SharpCorner {
+                    hole: None,
+                    vertex: 4
+                }
+            );
+        }
+        // In a hole, named as a hole.
+        let wedge_in = vec![
+            Point::new(500, 500),
+            Point::new(900, 500),
+            Point::new(500, 560),
+        ];
         assert_eq!(
-            apply(&oblique_outline, &[], 0.0).unwrap().outline,
-            oblique_outline
+            apply(
+                &rect(0, 0, 2000, 2000),
+                std::slice::from_ref(&wedge_in),
+                0.01
+            )
+            .unwrap_err(),
+            Error::SharpCorner {
+                hole: Some(0),
+                vertex: 1
+            }
         );
+        // The message names the corner.
+        assert_eq!(
+            apply(&wedge, &[], 0.01).unwrap_err().to_string(),
+            "corner 1 of the outline turns by more than 150 degrees: the etched corner would be \
+             nearly four times the bias from the drawn one"
+        );
+        // With no bias the sharp shapes are taken as drawn.
+        assert_eq!(apply(&wedge, &[], 0.0).unwrap().outline, wedge);
+        // A triangle of 3, 4 and 5 turns by 143 degrees at its sharpest
+        // and passes, grown by 10: its edge of slope 4 / 3 goes (8, 6),
+        // and each corner is where the moved edges cross, exactly.
+        let triangle = vec![Point::new(0, 0), Point::new(300, 0), Point::new(0, 400)];
+        assert_eq!(
+            apply(&triangle, &[], 0.01).unwrap().outline,
+            vec![
+                Point::new(-10, -10),
+                Point::new(320, -10),
+                Point::new(-10, 430)
+            ]
+        );
+        assert!(apply(
+            &[Point::new(0, 0), Point::new(300, 0), Point::new(0, 300)],
+            &[],
+            0.01
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_sloped_shape_that_loses_its_area_is_refused() {
+        // The strip is 1000 / sqrt(2), 707 wide. Shrunk by 350 a hair of it
+        // is left, 12 units tall at its ends; by 360 none is, and by 2000
+        // the outline has turned right round: gone all the same.
+        let narrow = vec![
+            Point::new(0, 0),
+            Point::new(1000, 1000),
+            Point::new(1000, 2000),
+            Point::new(0, 1000),
+        ];
+        assert_eq!(
+            apply(&narrow, &[], -0.35).unwrap().outline,
+            vec![
+                Point::new(350, 844),
+                Point::new(650, 1144),
+                Point::new(650, 1156),
+                Point::new(350, 856),
+            ]
+        );
+        for bias in [-0.36, -0.5, -1.0, -2.0] {
+            assert_eq!(apply(&narrow, &[], bias).unwrap_err(), Error::Vanished);
+        }
+        // An 80 by 80 plate with 10 cut off each corner, shrunk by 30: the
+        // chamfers are cut away and the outline crosses itself, though 20
+        // by 20 of the plate is left; it is not gone. Shrunk by 41, more
+        // than the 40 from its centre to each side, it is.
+        let plate = vec![
+            Point::new(10, 0),
+            Point::new(70, 0),
+            Point::new(80, 10),
+            Point::new(80, 70),
+            Point::new(70, 80),
+            Point::new(10, 80),
+            Point::new(0, 70),
+            Point::new(0, 10),
+        ];
+        assert_eq!(apply(&plate, &[], -0.03).unwrap_err(), Error::Split);
+        for bias in [-0.041, -0.05, -0.3] {
+            assert_eq!(apply(&plate, &[], bias).unwrap_err(), Error::Vanished);
+        }
+        // A diamond hole 141 from its centre to each side is narrowed by
+        // 100. By 141 or 142 its walls meet on one line, 100 sqrt(2) from
+        // the centre: it has no area, and is crossed. By 143 it is closed,
+        // the later hole named.
+        let outline = rect(0, 0, 1000, 1000);
+        assert_eq!(
+            apply(&outline, std::slice::from_ref(&diamond()), 0.1)
+                .unwrap()
+                .holes,
+            vec![vec![
+                Point::new(500, 442),
+                Point::new(442, 500),
+                Point::new(500, 558),
+                Point::new(558, 500),
+            ]]
+        );
+        for bias in [0.141, 0.142] {
+            assert_eq!(
+                apply(&outline, std::slice::from_ref(&diamond()), bias).unwrap_err(),
+                Error::SplitHole { hole: 0 }
+            );
+        }
+        let holes = vec![rect(1000, 100, 1900, 900), diamond()];
+        assert_eq!(
+            apply(&rect(0, 0, 2000, 1000), &holes, 0.143).unwrap_err(),
+            Error::ClosedHole { hole: 1 }
+        );
+        // Two towers on a bar, joined by a neck 600 tall, the outer corners
+        // chamfered: shrunk by 250 the neck is 100 tall and its corner at
+        // (1200, 600) moves to (1700, 350); by 300 or more it closes, and
+        // the outline crosses itself.
+        let necked = vec![
+            Point::new(0, 0),
+            Point::new(2000, 0),
+            Point::new(2000, 800),
+            Point::new(1800, 1000),
+            Point::new(1200, 1000),
+            Point::new(1200, 600),
+            Point::new(800, 600),
+            Point::new(800, 1000),
+            Point::new(200, 1000),
+            Point::new(0, 800),
+        ];
+        let shrunk = apply(&necked, &[], -0.25).unwrap();
+        assert_eq!(shrunk.outline[5], Point::new(1450, 350));
+        assert_eq!(shrunk.outline[3], Point::new(1696, 750));
+        assert_eq!(shrunk.outline[2], Point::new(1750, 696));
+        for bias in [-0.3, -0.31] {
+            assert_eq!(apply(&necked, &[], bias).unwrap_err(), Error::Split);
+        }
+    }
+
+    /// The convex hull of `points`, counter-clockwise.
+    fn hull(points: &[Point]) -> Vec<Point> {
+        let mut points = points.to_vec();
+        points.sort_unstable_by_key(|p| (p.x, p.y));
+        points.dedup();
+        let turn = |a: Point, b: Point, c: Point| {
+            i128::from(b.x - a.x) * i128::from(c.y - a.y)
+                - i128::from(b.y - a.y) * i128::from(c.x - a.x)
+        };
+        let walk = |points: &[Point]| {
+            let mut ring: Vec<Point> = Vec::new();
+            for &p in points {
+                while ring.len() >= 2 && turn(ring[ring.len() - 2], ring[ring.len() - 1], p) <= 0 {
+                    ring.pop();
+                }
+                ring.push(p);
+            }
+            ring.pop();
+            ring
+        };
+        let lower = walk(&points);
+        let upper = walk(&points.iter().rev().copied().collect::<Vec<_>>());
+        lower.into_iter().chain(upper).collect()
+    }
+
+    /// A convex sloped shape: the hull of `count` random points of a box
+    /// `size` on a side, with a sloped edge, its lowest corner at the
+    /// origin.
+    fn sloped(rng: &mut Rng, count: usize, size: i64) -> Vec<Point> {
+        loop {
+            let points: Vec<Point> = (0..count)
+                .map(|_| Point::new(rng.below(size as u64) as i64, rng.below(size as u64) as i64))
+                .collect();
+            let ring = hull(&points);
+            let sloped = (0..ring.len()).any(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                a.x != b.x && a.y != b.y
+            });
+            if ring.len() >= 3 && sloped {
+                let least = ring.iter().map(|p| (p.x, p.y)).min().unwrap();
+                return ring
+                    .iter()
+                    .map(|&p| Point::new(p.x - least.0, p.y - least.1))
+                    .collect();
+            }
+        }
+    }
+
+    #[test]
+    fn every_moved_edge_is_within_the_rounding_of_its_exact_place() {
+        // The move of each edge is within sqrt(2) / 2 of the bias along its
+        // normal, and each corner within sqrt(2) / 2 of the crossing of the
+        // moved edges: the largest error in the position of an edge, here
+        // against the places in floating point.
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        let (mut accepted, mut refused) = (0, 0);
+        let bound = std::f64::consts::SQRT_2 / 2.0 + 1e-9;
+        for _ in 0..400 {
+            let (count, size) = (3 + rng.below(6) as usize, 1 + rng.below(3000) as i64);
+            let shape = sloped(&mut rng, count, size);
+            let far = rng.below(2) == 0;
+            let outline: Vec<Point> = shape
+                .iter()
+                .map(|&p| Point::new(p.x + if far { 900_000_000 } else { 0 }, p.y))
+                .collect();
+            let units = (1 + rng.below(400)) as i64 * if rng.below(2) == 0 { 1 } else { -1 };
+            let drawn = validate_polygon(&outline, None).unwrap();
+            let Ok(moved) = Offset::of(&drawn, i128::from(units), None) else {
+                refused += 1;
+                continue;
+            };
+            for (edge, (sx, sy)) in drawn.iter().zip(&moved.shifts) {
+                let (dx, dy) = direction(*edge);
+                let length = ((dx * dx + dy * dy) as f64).sqrt();
+                let along_normal = (*sx as f64 * dy as f64 - *sy as f64 * dx as f64) / length;
+                assert!(
+                    (along_normal - units as f64).abs() <= bound,
+                    "edge {edge:?} moved by ({sx}, {sy}) under {units}"
+                );
+            }
+            for index in 0..drawn.len() {
+                let previous = (index + drawn.len() - 1) % drawn.len();
+                let base = (
+                    i128::from(drawn[index].a.x) + moved.shifts[index].0,
+                    i128::from(drawn[index].a.y) + moved.shifts[index].1,
+                );
+                let (here, before) = (primitive(drawn[index]), primitive(drawn[previous]));
+                let den = cross(before, here);
+                let crossing = if den == 0 {
+                    (base.0 as f64, base.1 as f64)
+                } else {
+                    let between = (
+                        moved.shifts[index].0 - moved.shifts[previous].0,
+                        moved.shifts[index].1 - moved.shifts[previous].1,
+                    );
+                    let t = cross(between, before) as f64 / den as f64;
+                    (
+                        base.0 as f64 + t * here.0 as f64,
+                        base.1 as f64 + t * here.1 as f64,
+                    )
+                };
+                let corner = moved.corners[index];
+                let error = ((corner.x as f64 - crossing.0).powi(2)
+                    + (corner.y as f64 - crossing.1).powi(2))
+                .sqrt();
+                assert!(
+                    error <= bound,
+                    "corner {index} at {corner:?} against the crossing at {crossing:?}, by {units}"
+                );
+            }
+            accepted += 1;
+        }
+        eprintln!("accepted {accepted}, refused {refused}");
+        assert!(accepted > 200 && refused > 0);
+    }
+
+    #[test]
+    fn an_edge_at_45_degrees_or_along_an_axis_keeps_its_line_and_its_corners_land_on_the_grid() {
+        // A convex ring of edges along the axes and at 45 degrees: a walk
+        // east, north-east, north and so round, of legs that close. Every
+        // corner falls on a database point of both its moved edges, so the
+        // biased ring is the drawn one with every edge moved, exactly.
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut count = 0;
+        for _ in 0..300 {
+            let east = rng.below(40) as i64;
+            let north_east = rng.below(20) as i64;
+            let north = rng.below(40) as i64;
+            let north_west = rng.below(20) as i64;
+            let south_west = rng.below(20) as i64;
+            let south_east = rng.below(20) as i64;
+            let west = east + north_east - north_west - south_west + south_east;
+            let south = north_east + north + north_west - south_west - south_east;
+            if west < 0 || south < 0 {
+                continue;
+            }
+            let legs = [
+                ((1, 0), east),
+                ((1, 1), north_east),
+                ((0, 1), north),
+                ((-1, 1), north_west),
+                ((-1, 0), west),
+                ((-1, -1), south_west),
+                ((0, -1), south),
+                ((1, -1), south_east),
+            ];
+            let mut ring: Vec<Point> = vec![Point::new(0, 0)];
+            for ((dx, dy), length) in legs {
+                let last = *ring.last().unwrap();
+                if length > 0 {
+                    ring.push(Point::new(last.x + dx * length, last.y + dy * length));
+                }
+            }
+            assert_eq!(*ring.last().unwrap(), Point::new(0, 0));
+            ring.pop();
+            let Ok(drawn) = validate_polygon(&ring, None) else {
+                continue;
+            };
+            for units in [7i64, -7, 100, -100, 1, -1] {
+                let Ok(moved) = Offset::of(&drawn, i128::from(units), None) else {
+                    continue;
+                };
+                for index in 0..drawn.len() {
+                    assert!(
+                        moved.on_line[index],
+                        "corner {index} of {ring:?} off its line by {units}"
+                    );
+                    assert!(
+                        moved.edge_on_line(index),
+                        "edge {index} of {ring:?} off its line by {units}"
+                    );
+                }
+                let Ok(region) = Moved::of(&EtchBias { units }, &drawn, &[])
+                    .and_then(|moved| moved.region(&drawn, &[], units))
+                else {
+                    continue;
+                };
+                assert_eq!(region.outline.len(), drawn.len());
+                let moved_to = region.outline.iter().cycle().skip(1);
+                for (edge, (a, b)) in drawn.iter().zip(region.outline.iter().zip(moved_to)) {
+                    let (dx, dy) = (i128::from(b.x - a.x), i128::from(b.y - a.y));
+                    assert!(
+                        cross((dx, dy), direction(*edge)) == 0,
+                        "edge {edge:?} turned by {units} in {ring:?}"
+                    );
+                }
+                count += 1;
+            }
+        }
+        eprintln!("octilinear rings biased {count}");
+        assert!(count > 500);
     }
 
     #[test]
