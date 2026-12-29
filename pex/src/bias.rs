@@ -49,37 +49,33 @@
 //!
 //! # Sloped edges
 //!
-//! An edge of any slope is biased, a corner of 45 degrees as one of 90
-//! degrees. The move of an edge is the vector of the length of the bias
-//! along its normal, and a corner is where the lines of its two moved edges
-//! cross. Both are rounded to database units, as [Rounding](#rounding)
-//! says. A horizontal or a vertical edge moves by the bias on one axis
-//! alone, and nothing of it is rounded: in a shape with edges of other
-//! slopes too, each horizontal or vertical edge stays so and moves by
-//! exactly the bias. With zero bias a shape of any slopes is taken as drawn.
+//! The translated line of each edge is parallel to the drawn line. A
+//! horizontal or vertical edge stays horizontal or vertical in the returned
+//! outline and moves by exactly the bias, including in a ring of mixed slopes.
+//! With zero bias a shape of any slopes is taken as drawn.
 //!
 //! # Rounding
 //!
-//! Each component of the move of an edge is rounded to the nearest database
-//! unit, halves away from zero, in exact integer arithmetic, and each corner
-//! likewise. A moved edge is therefore parallel to the drawn one and within
-//! `√2 / 2` of a unit of where the bias exactly puts it, a vector of two
-//! components each within a half unit: the largest error in the position of
-//! an edge. A corner is within `√2 / 2` of a unit of the crossing of the
-//! moved edges. An edge of 45 degrees moved `d` units goes `d / √2` on each
-//! axis, rounded.
+//! In a ring made up of axis-aligned and 45 degree edges, each 45 degree
+//! line moves by the bias divided by `√2` on each axis, rounded to the
+//! nearest database unit. The resulting lines meet at grid points and
+//! each returned segment is within `√2 / 2` database units of its ideal
+//! etched line.
 //!
-//! The moved line of an edge parallel to an axis or at 45 degrees passes
-//! through database points at every step of the drawn direction, and in a
-//! shape whose every edge is of one of those kinds every corner is a
-//! database point: its biased shape is its moved edges, exactly. At another
-//! slope the crossing of two moved edges is generally off the grid, and the
-//! biased edge, drawn from corner to rounded corner, is turned from its
-//! moved line by the rounding. A point within a drawn edge moves with the
-//! edge to a database point of the moved line, which lies on the biased
-//! edge only when both corners of the edge are on that line; an edge
-//! terminal within an edge of which they are not is an [`Error::EdgeOffGrid`],
-//! as [`Conductor::biased`](crate::resistance::Conductor::biased) reports.
+//! In a ring with any other slope, the ideal lines intersect before the
+//! corner displacement is rounded, per coordinate, to the nearest grid
+//! point, with halves rounded away from zero. The bisector of the two unit
+//! normals gives the displacement even at shallow turns. Rounding changes
+//! a corner by at most `√2 / 2` units, and the floating-point intersection
+//! adds less than 0.04 units within the bias and turn limits below. Both
+//! endpoints, and thus the entire returned segment, are within 0.75
+//! database units of the ideal etched line.
+//!
+//! A terminal at a vertex follows the corner. Within an edge its endpoint
+//! moves by the rounded normal translation. If the two rounded corners
+//! do not both lie on that translated edge line, an interior endpoint
+//! gives [`Error::EdgeOffGrid`], as
+//! [`Conductor::biased`](crate::resistance::Conductor::biased) reports.
 //!
 //! # Sharp corners
 //!
@@ -127,16 +123,15 @@
 //!   [`Error::HoleTouchesBoundary`]: a negative bias lets a hole grow into
 //!   the edge of the shape or into its neighbour.
 //!
-//! The test is exact. An outline or a hole is moved by meeting its moved
-//! edges, and the result is taken only when every moved edge runs as it
-//! was drawn, before any rounding, and the moved ring is simple: then it is
-//! the shape moved, which the unit tests hold against the cells of the
-//! shape moved one by one. A part of the shape drawn narrower than twice the
-//! bias is not quietly done away with, then: the shape is refused. A ring
-//! that loses all its area is gone when it is made of horizontal and
-//! vertical edges, or is convex: then its etched ring has turned round. A
-//! ring of other slopes that is not convex and loses all its area is
-//! refused as crossed.
+//! Each etched edge must run forward before and after rounding, and its
+//! rounded ring must be simple. The unit tests check axis-aligned shapes
+//! against an independent cell-by-cell reference. If a convex sloped ring
+//! fails these checks under shrinkage, the inset half-planes distinguish
+//! a remaining area from closure to a point, a segment or the empty set.
+//! For general slopes, the half-plane test treats distances within 16
+//! floating-point epsilons times the larger of the shrink distance and the
+//! farthest coordinate difference from the first vertex as zero. A non-convex
+//! sloped ring whose edges fail the checks is reported as crossed.
 //!
 //! # Example
 //!
@@ -196,21 +191,21 @@
 use std::fmt;
 
 use crate::resistance::{
-    contains, in_range, name_of, twice_area, validate_polygon, validate_region, Point, RegionError,
-    Segment, COORDINATE_LIMIT,
+    contains, name_of, twice_area, validate_polygon, validate_region, Point, RegionError, Segment,
+    COORDINATE_LIMIT,
 };
 
 /// A bias is a whole number of database units when its size in units is
 /// within this fraction of one, of the larger of 1 and that number.
 pub const FRACTION_TOLERANCE: f64 = 1e-9;
 
-/// A ring with an edge of another slope than an axis is moved in `i128`
-/// arithmetic up to this bias; a larger one takes every corner of it past
-/// the coordinate limit, and is refused as such.
+/// A sloped ring cannot stay within the coordinate limit under a move
+/// greater than the diagonal of the entire coordinate range.
 const SLOPED_BIAS_LIMIT: i128 = 4 * COORDINATE_LIMIT as i128;
 
 /// A vector of the integer geometry, as a component on each axis.
 type Vector = (i128, i128);
+type RealVector = (f64, f64);
 
 /// The etch bias of one layer, in whole database units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,9 +273,8 @@ pub enum Error {
         hole: usize,
     },
     /// A terminal lies within edge `edge` of the outline, or of hole
-    /// `hole`, and a corner of the biased edge is off the line the bias
-    /// moves the edge to: no database point of that line is on the biased
-    /// edge, so the terminal cannot follow it.
+    /// `hole`, and the etched segment does not follow the edge's rounded
+    /// normal translation. The terminal cannot follow that translation.
     EdgeOffGrid { hole: Option<usize>, edge: usize },
 }
 
@@ -462,22 +456,6 @@ impl Moved {
         holes: &[Vec<Segment>],
         units: i64,
     ) -> Result<Region, Error> {
-        for (hole, ring) in std::iter::once((None, &self.outline)).chain(
-            self.holes
-                .iter()
-                .enumerate()
-                .map(|(hole, ring)| (Some(hole), ring)),
-        ) {
-            for (index, corner) in ring.corners.iter().enumerate() {
-                if !in_range(corner.x, corner.y) {
-                    return Err(Error::CoordinateOutOfRange {
-                        hole,
-                        index,
-                        value: corner.x.wrapping_abs().max(corner.y.wrapping_abs()),
-                    });
-                }
-            }
-        }
         let outcome = fate(outline, &self.outline, None, units);
         if outcome != Fate::Whole {
             return Err(lost(outcome, None));
@@ -533,7 +511,7 @@ impl Moved {
                 return Ok(Some(offset.corners[index]));
             }
             if let Some(edge) = ring.iter().position(|s| inside(*s, p)) {
-                if !offset.edge_on_line(edge) {
+                if !offset.edge_on_line(edge, ring[edge]) {
                     return Err(Error::EdgeOffGrid { hole, edge });
                 }
                 let (dx, dy) = offset.shifts[edge];
@@ -569,39 +547,36 @@ fn lost(fate: Fate, hole: Option<usize>) -> Error {
 /// What the bias did to `moved`, the image of the drawn ring `drawn`.
 ///
 /// An outline is gone when, shrunk, nothing is left in it, and a hole when,
-/// shrunk, nothing is left in it: a ring gone is reported before how its
-/// moved edges cross, which says nothing once they do, and is known by
-/// [`gone`]. Otherwise the ring is crossed when a moved edge no longer runs
-/// as drawn, when the moved ring is not simple, or when it runs the other
-/// way round, and whole when every moved edge runs as drawn and they meet
-/// in a simple ring of the orientation drawn.
+/// shrunk, nothing is left in it, as determined by [`gone`]. The ring is
+/// whole when every moved edge runs as drawn and they meet in a simple
+/// ring of the orientation drawn. Other rings are crossed.
 fn fate(drawn: &[Segment], moved: &Offset, hole: Option<usize>, units: i64) -> Fate {
     let shrink = match hole {
-        None => -units,
-        Some(_) => units,
+        None => -i128::from(units),
+        Some(_) => i128::from(units),
     };
-    if shrink > 0 && gone(drawn, moved, i128::from(shrink)) {
-        return Fate::Gone;
+    let turned_round = twice_area(&moved.segments()).signum() != twice_area(drawn).signum();
+    if moved.runs_as_drawn && !turned_round && validate_polygon(&moved.corners, hole).is_ok() {
+        return Fate::Whole;
     }
-    let turned_round = twice_area(&moved.segments()) * twice_area(drawn) <= 0;
-    if !moved.runs_as_drawn() || turned_round || validate_polygon(&moved.corners, hole).is_err() {
-        Fate::Crossed
+    if shrink > 0 && gone(drawn, moved, shrink) {
+        Fate::Gone
     } else {
-        Fate::Whole
+        Fate::Crossed
     }
 }
 
 /// Whether shrinking the inside of `drawn` by `s` on every side leaves
 /// nothing, under its image `moved`. A ring of horizontal and vertical
 /// edges shrinks as its cells do ([`shrinks_to_nothing`]). Any other ring
-/// is taken to be gone only when it is convex, by [`inset_is_empty`]. A
+/// is taken to be gone only when it is convex, by [`inset_has_area`]. A
 /// ring of other slopes that is not convex is never taken to be gone: with
 /// all its area lost it is crossed.
 fn gone(drawn: &[Segment], moved: &Offset, s: i128) -> bool {
     if drawn.iter().all(|s| s.a.x == s.b.x || s.a.y == s.b.y) {
         shrinks_to_nothing(drawn, s)
     } else {
-        convex(drawn) && inset_is_empty(drawn, moved)
+        convex(drawn) && !inset_has_area(drawn, moved, s)
     }
 }
 
@@ -618,48 +593,90 @@ fn convex(ring: &[Segment]) -> bool {
     })
 }
 
-/// Whether nothing is left of the inside of the convex ring `drawn` once
-/// every edge is where its move in `moved` puts it, parallel to itself:
-/// the half-plane each moved edge bounds on the inside of the ring is to
-/// hold no point in common with the others. The drawn ring is bounded, so
-/// a region left, if any, is bounded and has a corner where two moved
-/// edges cross; the region is empty when no crossing of two moved edges
-/// lies on the inside of every moved edge. Each crossing is `base + t`
-/// times the direction of its first edge, `t = num / den`, and is on the
-/// inside of edge `k` when the normal of `k` turned towards the inside
-/// gives a negative value there; the products are of 256 bits. The cost
-/// is cubic in the edges of the ring, and is paid only for a convex ring
-/// of sloped edges that is being lost.
-fn inset_is_empty(drawn: &[Segment], moved: &Offset) -> bool {
-    let count = drawn.len();
-    let orientation = twice_area(drawn).signum();
-    let lines: Vec<(Vector, Vector, Vector)> = (0..count)
-        .map(|index| {
-            let unit = primitive(drawn[index]);
-            let base = (
-                i128::from(drawn[index].a.x) + moved.shifts[index].0,
-                i128::from(drawn[index].a.y) + moved.shifts[index].1,
-            );
-            (base, unit, (unit.1, -unit.0))
-        })
-        .collect();
-    (0..count).all(|i| {
-        ((i + 1)..count).all(|j| {
-            let ((a, e, _), (b, f, _)) = (lines[i], lines[j]);
-            let den = cross(e, f);
-            den == 0 || {
-                let num = cross((b.0 - a.0, b.1 - a.1), f);
-                (0..count).any(|k| {
-                    let (c, _, normal) = lines[k];
-                    let value = wide_add(
-                        wide(dot(normal, (a.0 - c.0, a.1 - c.1)), den),
-                        wide(num, cross(e, lines[k].1)),
-                    );
-                    orientation * den.signum() * wide_sign(value) > 0
-                })
+/// Clip the drawn convex ring to the inside half-plane of each inset line.
+/// The intersection has positive area if each line has a surviving vertex
+/// strictly inside it: the average of those witnesses is strictly inside
+/// all the lines. This also rejects an intersection reduced to a point or
+/// segment, including when other edges have become redundant.
+fn inset_has_area(drawn: &[Segment], moved: &Offset, shrink: i128) -> bool {
+    let orientation = twice_area(drawn).signum() as f64;
+    let origin = drawn[0].a;
+    let relative = |p: Point| ((p.x - origin.x) as f64, (p.y - origin.y) as f64);
+    let mut polygon: Vec<RealVector> = drawn.iter().map(|edge| relative(edge.a)).collect();
+    let scale = polygon
+        .iter()
+        .map(|&(x, y)| x.abs().max(y.abs()))
+        .fold(shrink as f64, f64::max);
+    let tolerance = if moved.octilinear {
+        0.0
+    } else {
+        16.0 * f64::EPSILON * scale
+    };
+    let lines: Vec<_> = drawn
+        .iter()
+        .zip(&moved.shifts)
+        .map(|(&edge, &shift)| {
+            let (x, y) = primitive(edge);
+            let (nx, ny, offset) = if moved.octilinear {
+                (
+                    y as f64,
+                    -x as f64,
+                    -orientation * dot((y, -x), shift) as f64,
+                )
+            } else {
+                let (nx, ny) = right_normal((x, y));
+                (nx, ny, shrink as f64)
+            };
+            let base = relative(edge.a);
+            move |p: RealVector| {
+                -orientation * nx.mul_add(p.0 - base.0, ny * (p.1 - base.1)) - offset
             }
         })
-    })
+        .collect();
+    let mut clipped = Vec::new();
+    for distance in &lines {
+        let signed_distance = |point| {
+            let d = distance(point);
+            if d.abs() <= tolerance {
+                0.0
+            } else {
+                d
+            }
+        };
+        let mut previous = *polygon.last().unwrap();
+        let mut from = signed_distance(previous);
+        for &point in &polygon {
+            let to = signed_distance(point);
+            if (from < 0.0 && to > 0.0) || (from > 0.0 && to < 0.0) {
+                let t = from / (from - to);
+                let (x, y) = (
+                    (point.0 - previous.0).mul_add(t, previous.0),
+                    (point.1 - previous.1).mul_add(t, previous.1),
+                );
+                // Axis and 45 degree lines with integral constants cross on
+                // the half grid. Recover the intersection exactly in that case.
+                let intersection = if moved.octilinear {
+                    ((2.0 * x).round() / 2.0, (2.0 * y).round() / 2.0)
+                } else {
+                    (x, y)
+                };
+                clipped.push(intersection);
+            }
+            if to >= 0.0 {
+                clipped.push(point);
+            }
+            previous = point;
+            from = to;
+        }
+        if clipped.len() < 3 {
+            return false;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+        clipped.clear();
+    }
+    lines
+        .iter()
+        .all(|distance| polygon.iter().any(|&p| distance(p) > tolerance))
 }
 
 /// Whether shrinking the inside of the simple ring `ring` by `s` on every
@@ -792,43 +809,6 @@ fn square(a: u128) -> (u128, u128) {
     product(a, a)
 }
 
-/// The 256-bit product of `a` and `b`, as a signed value of high half and
-/// low half.
-fn wide(a: i128, b: i128) -> (i128, u128) {
-    let (low, high) = a.unsigned_abs().carrying_mul(b.unsigned_abs(), 0);
-    if (a < 0) == (b < 0) {
-        (high as i128, low)
-    } else {
-        let (low, carry) = (!low).overflowing_add(1);
-        ((!high).wrapping_add(u128::from(carry)) as i128, low)
-    }
-}
-
-/// The sum of two signed 256-bit values.
-fn wide_add(a: (i128, u128), b: (i128, u128)) -> (i128, u128) {
-    let (low, carry) = a.1.overflowing_add(b.1);
-    (a.0 + b.0 + i128::from(carry), low)
-}
-
-/// The sign of a signed 256-bit value.
-fn wide_sign(a: (i128, u128)) -> i128 {
-    if a.0 != 0 {
-        a.0.signum()
-    } else {
-        i128::from(a.1 != 0)
-    }
-}
-
-/// `num / den` to the nearest integer, halves away from zero.
-fn nearest(num: i128, den: i128) -> i128 {
-    let (quotient, rest) = (num / den, (num % den).unsigned_abs());
-    if rest >= den.unsigned_abs() - rest {
-        quotient + num.signum() * den.signum()
-    } else {
-        quotient
-    }
-}
-
 fn direction(segment: Segment) -> Vector {
     (
         i128::from(segment.b.x - segment.a.x),
@@ -878,65 +858,71 @@ fn moved(p: Point, dx: i128, dy: i128) -> Point {
     Point::new((i128::from(p.x) + dx) as i64, (i128::from(p.y) + dy) as i64)
 }
 
-/// A ring moved by a bias: every edge along its right normal by its
-/// rounded move, each corner where the lines of the moved edges cross.
-struct Offset {
-    /// Vertex `i` moved, each component rounded to the nearest database unit.
-    corners: Vec<Point>,
-    /// The move of edge `i`, each component rounded to the nearest
-    /// database unit.
-    shifts: Vec<Vector>,
-    /// The length of edge `i` in steps of its primitive direction.
-    steps: Vec<i128>,
-    /// The crossing of moved edges `i - 1` and `i` before the rounding.
-    crossings: Vec<Crossing>,
-    /// Whether corner `i` is on the line the bias moves edge `i` to.
-    on_line: Vec<bool>,
+/// Unit normal pointing right of a nonzero direction.
+fn right_normal((dx, dy): Vector) -> RealVector {
+    let length = (dot((dx, dy), (dx, dy)) as f64).sqrt();
+    (dy as f64 / length, -dx as f64 / length)
 }
 
-/// The crossing of moved edges `i - 1` and `i` of a ring, before the
-/// rounding, as its place on each of the two lines.
-struct Crossing {
-    /// Along edge `i`, in steps of its direction, from where the move of
-    /// edge `i` takes the start of the edge: `own / den`.
-    own: i128,
-    /// Along edge `i - 1`, in steps of its direction, from where the move
-    /// of edge `i - 1` takes the end of the edge: `prev / den`.
-    prev: i128,
-    /// Positive.
-    den: i128,
+/// The intersection of grid-aligned moved lines, relative to their drawn
+/// corner. Primitive axis and diagonal directions have determinant 1 or 2
+/// in magnitude. All diagonal line constants change by an even integer,
+/// so every intersection is on the grid, including between two diagonals.
+fn grid_corner(before: Vector, after: Vector, previous: Vector, shift: Vector) -> Vector {
+    let den = cross(before, after);
+    if den == 0 {
+        return shift;
+    }
+    let between = (shift.0 - previous.0, shift.1 - previous.1);
+    let steps = cross(between, before) / den;
+    (shift.0 + steps * after.0, shift.1 + steps * after.1)
+}
+
+/// The unrounded offset intersection relative to the drawn corner. Its
+/// displacement lies along the sum of the two unit normals and projects
+/// to `shift` on both. The sharp-corner check keeps the sum's length above
+/// 0.5; this formula also stays well conditioned as the turn tends to zero.
+/// Normalization and addition perturb the sum by at most 8 units of
+/// roundoff (`2^-53` each). Inverting the sum scales this error by at most
+/// `2 * |shift| / (2 cos 75°)^2` to rounding precision. With the bias
+/// below `2^42`, the total absolute error including arithmetic here is
+/// below 0.04 database units.
+fn offset_corner(before: RealVector, after: RealVector, shift: f64) -> RealVector {
+    let (x, y) = (before.0 + after.0, before.1 + after.1);
+    let scale = 2.0 * shift / (x * x + y * y);
+    (x * scale, y * scale)
+}
+
+/// A ring moved by a bias, with its corners rounded to the database grid.
+struct Offset {
+    corners: Vec<Point>,
+    /// Rounded normal translations used for partial edge terminals and
+    /// for the supporting lines of an axis-aligned or 45 degree ring.
+    shifts: Vec<Vector>,
+    octilinear: bool,
+    runs_as_drawn: bool,
 }
 
 impl Offset {
-    /// The ring `ring`, of hole `hole`, with every edge moved `shift` along
-    /// its right normal.
+    /// Move each edge of `ring` by `shift` along its right normal.
     fn of(ring: &[Segment], shift: i128, hole: Option<usize>) -> Result<Self, Error> {
         let count = ring.len();
-        let sloped = ring.iter().any(|s| s.a.x != s.b.x && s.a.y != s.b.y);
+        let directions: Vec<Vector> = ring.iter().map(|&edge| primitive(edge)).collect();
+        let sloped = directions.iter().any(|&(x, y)| x != 0 && y != 0);
         if sloped && shift.abs() >= SLOPED_BIAS_LIMIT {
             return Err(Error::CoordinateOutOfRange {
                 hole,
                 index: 0,
-                value: shift as i64,
+                value: i64::try_from(shift).unwrap_or(i64::MAX),
             });
         }
-        let directions: Vec<Vector> = ring.iter().map(|s| primitive(*s)).collect();
-        let shifts: Vec<Vector> = ring.iter().map(|s| edge_shift(s, shift)).collect();
-        let steps: Vec<i128> = ring
+        let octilinear = directions
             .iter()
-            .zip(&directions)
-            .map(|(s, unit)| {
-                let (dx, dy) = direction(*s);
-                if unit.0 != 0 {
-                    dx / unit.0
-                } else {
-                    dy / unit.1
-                }
-            })
-            .collect();
+            .all(|&(x, y)| x == 0 || y == 0 || x.abs() == y.abs());
+        let shifts: Vec<Vector> = ring.iter().map(|edge| edge_shift(edge, shift)).collect();
+        let normals: Vec<_> = directions.iter().copied().map(right_normal).collect();
         let mut corners = Vec::with_capacity(count);
-        let mut crossings = Vec::with_capacity(count);
-        let mut on_line = Vec::with_capacity(count);
+        let mut displacements = Vec::with_capacity(count);
         for index in 0..count {
             let previous = (index + count - 1) % count;
             let (before, after) = (directions[previous], directions[index]);
@@ -946,53 +932,58 @@ impl Offset {
                     vertex: index,
                 });
             }
-            let between = (
-                shifts[index].0 - shifts[previous].0,
-                shifts[index].1 - shifts[previous].1,
-            );
-            let base = (
-                i128::from(ring[index].a.x) + shifts[index].0,
-                i128::from(ring[index].a.y) + shifts[index].1,
-            );
-            let den = cross(before, after);
-            let (corner, crossing) = if den == 0 {
-                (
-                    moved(ring[index].a, shifts[index].0, shifts[index].1),
-                    Crossing {
-                        own: 0,
-                        prev: 0,
-                        den: 1,
-                    },
-                )
+            let (step, displacement) = if octilinear {
+                let step = grid_corner(before, after, shifts[previous], shifts[index]);
+                (step, (step.0 as f64, step.1 as f64))
             } else {
-                let own = cross(between, before);
-                (
-                    Point::new(
-                        nearest(base.0 * den + own * after.0, den) as i64,
-                        nearest(base.1 * den + own * after.1, den) as i64,
-                    ),
-                    Crossing {
-                        own: own * den.signum(),
-                        prev: cross(between, after) * den.signum(),
-                        den: den.abs(),
-                    },
-                )
+                let (mut dx, mut dy) =
+                    offset_corner(normals[previous], normals[index], shift as f64);
+                // The axis-aligned line fixes one coordinate exactly.
+                if before.0 == 0 {
+                    dx = shifts[previous].0 as f64;
+                } else if after.0 == 0 {
+                    dx = shifts[index].0 as f64;
+                }
+                if before.1 == 0 {
+                    dy = shifts[previous].1 as f64;
+                } else if after.1 == 0 {
+                    dy = shifts[index].1 as f64;
+                }
+                ((dx.round() as i128, dy.round() as i128), (dx, dy))
             };
-            on_line.push(
-                cross(
-                    (i128::from(corner.x) - base.0, i128::from(corner.y) - base.1),
-                    after,
-                ) == 0,
-            );
-            corners.push(corner);
-            crossings.push(crossing);
+            let point = ring[index].a;
+            let (x, y) = (i128::from(point.x) + step.0, i128::from(point.y) + step.1);
+            let magnitude = x.abs().max(y.abs());
+            if magnitude > i128::from(COORDINATE_LIMIT) {
+                return Err(Error::CoordinateOutOfRange {
+                    hole,
+                    index,
+                    value: i64::try_from(magnitude).unwrap_or(i64::MAX),
+                });
+            }
+            corners.push(Point::new(x as i64, y as i64));
+            displacements.push(displacement);
         }
+        // Check for edges that collapse or run backwards, both before and
+        // after rounding. Use the change in displacement before rounding
+        // to avoid losing precision from the absolute coordinates.
+        let runs_as_drawn = (0..count).all(|edge| {
+            let next = (edge + 1) % count;
+            let (a, b) = (displacements[edge], displacements[next]);
+            let (dx, dy) = direction(ring[edge]);
+            let (nx, ny) = normals[edge];
+            let length = (dx as f64 + (b.0 - a.0)).mul_add(-ny, (dy as f64 + (b.1 - a.1)) * nx);
+            let grid = Segment {
+                a: corners[edge],
+                b: corners[next],
+            };
+            length > 0.0 && dot(direction(grid), (dx, dy)) > 0
+        });
         Ok(Self {
             corners,
             shifts,
-            steps,
-            crossings,
-            on_line,
+            octilinear,
+            runs_as_drawn,
         })
     }
 
@@ -1005,29 +996,17 @@ impl Offset {
             .collect()
     }
 
-    /// Whether both corners of edge `edge` are on the line the bias moves
-    /// it to, so that the biased edge lies on that line.
-    fn edge_on_line(&self, edge: usize) -> bool {
-        self.on_line[edge] && self.on_line[(edge + 1) % self.corners.len()]
-    }
-
-    /// Whether every moved edge runs as drawn, before the rounding: along
-    /// edge `i`, corner `i + 1` is beyond corner `i`. The place of corner
-    /// `i` on edge `i` is `own / den` and that of corner `i + 1` is
-    /// `steps + prev / den` of the next crossing, so the edge runs as
-    /// drawn when `steps * den * den' + prev' * den - own * den'` is
-    /// positive; the products are of 256 bits.
-    fn runs_as_drawn(&self) -> bool {
-        (0..self.corners.len()).all(|edge| {
-            let (here, next) = (
-                &self.crossings[edge],
-                &self.crossings[(edge + 1) % self.corners.len()],
-            );
-            let total = wide(self.steps[edge] * here.den, next.den);
-            let total = wide_add(total, wide(next.prev, here.den));
-            let total = wide_add(total, wide(-here.own, next.den));
-            wide_sign(total) > 0
-        })
+    /// The rounded normal translation places a partial terminal on the
+    /// line through the translated edge. Check both etched corners against
+    /// that edge's line, using the same origin and direction for both.
+    fn edge_on_line(&self, index: usize, edge: Segment) -> bool {
+        let (dx, dy) = self.shifts[index];
+        let translated = Segment {
+            a: moved(edge.a, dx, dy),
+            b: moved(edge.b, dx, dy),
+        };
+        let next = (index + 1) % self.corners.len();
+        translated.side(self.corners[index]) == 0 && translated.side(self.corners[next]) == 0
     }
 }
 
@@ -1037,8 +1016,8 @@ fn inside(segment: Segment, p: Point) -> bool {
     if p == a || p == b {
         return false;
     }
-    let cross = i128::from(p.x - a.x) * i128::from(b.y - a.y)
-        - i128::from(p.y - a.y) * i128::from(b.x - a.x);
+    let cross = (i128::from(p.x) - i128::from(a.x)) * i128::from(b.y - a.y)
+        - (i128::from(p.y) - i128::from(a.y)) * i128::from(b.x - a.x);
     cross == 0
         && a.x.min(b.x) <= p.x
         && p.x <= a.x.max(b.x)
@@ -1521,10 +1500,8 @@ mod tests {
         for bias in [-0.041, -0.05, -0.3] {
             assert_eq!(apply(&plate, &[], bias).unwrap_err(), Error::Vanished);
         }
-        // A diamond hole 141 from its centre to each side is narrowed by
-        // 100. By 141 or 142 its walls meet on one line, 100 sqrt(2) from
-        // the centre: it has no area, and is crossed. By 143 it is closed,
-        // the later hole named.
+        // The rounded diagonal moves at 141 and 142 take all four walls
+        // through the centre. At 143 the inset half-planes are disjoint.
         let outline = rect(0, 0, 1000, 1000);
         assert_eq!(
             apply(&outline, std::slice::from_ref(&diamond()), 0.1)
@@ -1540,8 +1517,9 @@ mod tests {
         for bias in [0.141, 0.142] {
             assert_eq!(
                 apply(&outline, std::slice::from_ref(&diamond()), bias).unwrap_err(),
-                Error::SplitHole { hole: 0 }
+                Error::ClosedHole { hole: 0 }
             );
+            assert_eq!(apply(&diamond(), &[], -bias).unwrap_err(), Error::Vanished);
         }
         let holes = vec![rect(1000, 100, 1900, 900), diamond()];
         assert_eq!(
@@ -1622,71 +1600,129 @@ mod tests {
     }
 
     #[test]
-    fn every_moved_edge_is_within_the_rounding_of_its_exact_place() {
-        // The move of each edge is within sqrt(2) / 2 of the bias along its
-        // normal, and each corner within sqrt(2) / 2 of the crossing of the
-        // moved edges: the largest error in the position of an edge, here
-        // against the places in floating point.
+    fn large_manhattan_outlines_keep_their_orientation() {
+        let half = 1_500_000_000;
+        let mut outline = rect(-half, -half, half, half);
+        let mut expected = rect(-half - 1, -half - 1, half + 1, half + 1);
+        for _ in 0..2 {
+            assert_eq!(apply(&outline, &[], DBU_UM).unwrap().outline, expected);
+            outline.reverse();
+            expected.reverse();
+        }
+    }
+
+    #[test]
+    fn a_shallow_turn_does_not_amplify_rounding() {
+        for ((x, y), (far_x, far_y)) in [((97, 56), (168, 97)), ((1000, 577), (2000, 1155))] {
+            let outline = [
+                Point::new(0, 0),
+                Point::new(x, y),
+                Point::new(far_x, far_y),
+                Point::new(far_x, far_x + 32),
+                Point::new(0, far_x + 32),
+            ];
+            let etched = apply(&outline, &[], DBU_UM).unwrap().outline;
+            assert_eq!(etched[1], Point::new(x + 1, y - 1));
+            assert_edge_positions(&outline, &etched, 1);
+        }
+    }
+
+    #[test]
+    fn a_sloped_ring_that_shrinks_to_a_segment_has_no_area() {
+        // The walls of slope 4/3 are 240 units apart. At 120 units of
+        // shrinkage they share a supporting line between the shortened ends.
+        let strip = [
+            Point::new(0, 0),
+            Point::new(300, 400),
+            Point::new(300, 800),
+            Point::new(0, 400),
+        ];
+        let outer = rect(-400, -400, 1000, 1200);
+        for (outline, hole) in [(&strip[..], vec![]), (&outer[..], vec![strip.to_vec()])] {
+            let units = if hole.is_empty() { -1.0 } else { 1.0 };
+            assert!(apply(outline, &hole, units * 0.119).is_ok());
+            assert_eq!(
+                apply(outline, &hole, units * 0.12).unwrap_err(),
+                if hole.is_empty() {
+                    Error::Vanished
+                } else {
+                    Error::ClosedHole { hole: 0 }
+                }
+            );
+        }
+    }
+
+    /// Measure the signed distance of each returned endpoint from the
+    /// drawn edge, independently of how the offset found its corners.
+    fn assert_edge_positions(drawn: &[Point], etched: &[Point], units: i64) {
+        assert_eq!(drawn.len(), etched.len());
+        for i in 0..drawn.len() {
+            let next = (i + 1) % drawn.len();
+            let a = drawn[i];
+            let (dx, dy) = ((drawn[next].x - a.x) as f64, (drawn[next].y - a.y) as f64);
+            let length = dx.hypot(dy);
+            for p in [etched[i], etched[next]] {
+                let (x, y) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
+                let distance = (x * dy - y * dx) / length;
+                assert!(
+                    (distance - units as f64).abs() <= 0.75,
+                    "edge {i} of {drawn:?}, endpoint {p:?}: distance {distance} for bias {units}"
+                );
+                if dx == 0.0 {
+                    assert_eq!((p.x - a.x) * (drawn[next].y - a.y).signum(), units);
+                }
+                if dy == 0.0 {
+                    assert_eq!((a.y - p.y) * (drawn[next].x - a.x).signum(), units);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_returned_edge_stays_within_the_rounding_of_its_ideal_line() {
+        let outline = [
+            Point::new(0, 0),
+            Point::new(40, 30),
+            Point::new(40, 70),
+            Point::new(0, 40),
+        ];
+        let etched = apply(&outline, &[], DBU_UM).unwrap().outline;
+        assert_eq!(etched[0], Point::new(-1, -2));
+        assert_edge_positions(&outline, &etched, 1);
+
+        let large = outline.map(|p| {
+            let scale = COORDINATE_LIMIT / 128;
+            Point::new(p.x * scale, p.y * scale - COORDINATE_LIMIT / 8)
+        });
+        let units = COORDINATE_LIMIT / 4 + 1;
+        let etched = super::apply(&large, &[], units as f64, 1.0).unwrap();
+        assert_edge_positions(&large, &etched.outline, units);
+
         let mut rng = Rng(0xA076_1D64_78BD_642F);
         let (mut accepted, mut refused) = (0, 0);
-        let bound = std::f64::consts::SQRT_2 / 2.0 + 1e-9;
         for _ in 0..400 {
             let (count, size) = (3 + rng.below(6) as usize, 1 + rng.below(3000) as i64);
             let shape = sloped(&mut rng, count, size);
-            let far = rng.below(2) == 0;
+            let (scale, origin) = match rng.below(3) {
+                0 => (1, 0),
+                1 => (1, COORDINATE_LIMIT - 10_000),
+                _ => (100_000_000, -COORDINATE_LIMIT / 2),
+            };
             let outline: Vec<Point> = shape
                 .iter()
-                .map(|&p| Point::new(p.x + if far { 900_000_000 } else { 0 }, p.y))
+                .map(|&p| Point::new(p.x * scale + origin, p.y * scale))
                 .collect();
-            let units = (1 + rng.below(400)) as i64 * if rng.below(2) == 0 { 1 } else { -1 };
-            let drawn = validate_polygon(&outline, None).unwrap();
-            let Ok(moved) = Offset::of(&drawn, i128::from(units), None) else {
+            let units =
+                (1 + rng.below(400)) as i64 * scale * if rng.below(2) == 0 { 1 } else { -1 };
+            let Ok(etched) = super::apply(&outline, &[], units as f64, 1.0) else {
                 refused += 1;
                 continue;
             };
-            for (edge, (sx, sy)) in drawn.iter().zip(&moved.shifts) {
-                let (dx, dy) = direction(*edge);
-                let length = ((dx * dx + dy * dy) as f64).sqrt();
-                let along_normal = (*sx as f64 * dy as f64 - *sy as f64 * dx as f64) / length;
-                assert!(
-                    (along_normal - units as f64).abs() <= bound,
-                    "edge {edge:?} moved by ({sx}, {sy}) under {units}"
-                );
-            }
-            for index in 0..drawn.len() {
-                let previous = (index + drawn.len() - 1) % drawn.len();
-                let base = (
-                    i128::from(drawn[index].a.x) + moved.shifts[index].0,
-                    i128::from(drawn[index].a.y) + moved.shifts[index].1,
-                );
-                let (here, before) = (primitive(drawn[index]), primitive(drawn[previous]));
-                let den = cross(before, here);
-                let crossing = if den == 0 {
-                    (base.0 as f64, base.1 as f64)
-                } else {
-                    let between = (
-                        moved.shifts[index].0 - moved.shifts[previous].0,
-                        moved.shifts[index].1 - moved.shifts[previous].1,
-                    );
-                    let t = cross(between, before) as f64 / den as f64;
-                    (
-                        base.0 as f64 + t * here.0 as f64,
-                        base.1 as f64 + t * here.1 as f64,
-                    )
-                };
-                let corner = moved.corners[index];
-                let error = ((corner.x as f64 - crossing.0).powi(2)
-                    + (corner.y as f64 - crossing.1).powi(2))
-                .sqrt();
-                assert!(
-                    error <= bound,
-                    "corner {index} at {corner:?} against the crossing at {crossing:?}, by {units}"
-                );
-            }
+            assert_edge_positions(&outline, &etched.outline, units);
             accepted += 1;
         }
         eprintln!("accepted {accepted}, refused {refused}");
-        assert!(accepted > 200 && refused > 0);
+        assert!(accepted > 150 && refused > 0);
     }
 
     #[test]
@@ -1735,13 +1771,9 @@ mod tests {
                 let Ok(moved) = Offset::of(&drawn, i128::from(units), None) else {
                     continue;
                 };
-                for index in 0..drawn.len() {
+                for (index, &edge) in drawn.iter().enumerate() {
                     assert!(
-                        moved.on_line[index],
-                        "corner {index} of {ring:?} off its line by {units}"
-                    );
-                    assert!(
-                        moved.edge_on_line(index),
+                        moved.edge_on_line(index, edge),
                         "edge {index} of {ring:?} off its line by {units}"
                     );
                 }

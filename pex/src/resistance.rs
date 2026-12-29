@@ -254,13 +254,12 @@
 //! the etched conductor no longer enters is the usual
 //! [`Error::TerminalOutsideConductor`]. A terminal the rule leaves off the
 //! boundary, or of no length, is an [`Error::TerminalOffBoundary`] or an
-//! [`Error::DegenerateTerminal`], as a drawn one is. An edge of any slope
-//! takes its terminal the same way. The point of an edge terminal within a
-//! sloped edge is on the biased edge only when both corners of the edge
-//! are on the line the bias moves it to, which is so for every edge
-//! parallel to an axis or at 45 degrees; otherwise the terminal is an
-//! [`Error::EtchBias`] naming the edge, not a terminal off the boundary.
-//! Windows of refinement are not moved.
+//! [`Error::DegenerateTerminal`], as a drawn one is. For an endpoint inside
+//! an edge, both corners of that edge must lie on its line after the rounded
+//! normal translation. Axis-aligned edges and rings with only axis-aligned
+//! or 45 degree edges satisfy this condition. If it fails for a sloped edge
+//! in a mixed ring, [`Error::EtchBias`] identifies the edge. Windows of
+//! refinement are not moved.
 //!
 //! *What is checked.* The etched conductor alone: that it is one region
 //! with the holes drawn, as [`Error::EtchBias`] reports. Nothing is

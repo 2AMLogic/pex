@@ -437,16 +437,14 @@ etched either way reads `R_sq (L + 2b) / (W + 2b)` within 1e-9. Every
 refusal has a test: a corner sharper than 30 degrees, a bias that is not
 a whole number of database units, a hole closed or let through, a shape
 split or removed, and two conductors the bias brings together. A strip at
-45 degrees and one of slope 3 / 4, biased, extract as the same strips
+45 degrees and one of slope 4 / 3, biased, extract as the same strips
 written out at their etched size, and a 45 degree wire read from a GDSII
 stream on a biased layer gives the SPEF of the wire drawn at its etched
 size. A check that fails if the
 bias were ignored, and one that fails if its sign were reversed, run on
-each path. The unit tests of `pex::bias` hold every shape it accepts
-against its cells moved one by one, an independent reference, hold every
-moved edge of sloped shapes within the rounding of its exact place, and
-print how many of their random shapes they accepted, refused and found
-removed.
+each path. The unit tests of `pex::bias` compare axis-aligned shapes with
+an independent cell-by-cell reference and measure the returned edges of
+sloped shapes against their ideal etched lines.
 The definition of the quantity, with its sources, is in the documentation
 of [`pex::bias`](pex/src/bias.rs), and the rule for terminals in that of
 [`pex::resistance`](pex/src/resistance.rs).

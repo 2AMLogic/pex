@@ -680,10 +680,9 @@ fn a_sloped_strip_extracted_with_a_bias_is_the_strip_drawn_at_its_etched_size() 
     let grown = extract_biased(&drawn, 0.1, DBU_UM, &mesh, &solver).unwrap();
     assert!(r(&grown) < r(&ignored) && r(&ignored) < r(&shrunk));
 
-    // A strip of walls at slope 3 / 4, grown by 0.3 µm: its walls go
-    // (240, -180) and (-240, 180) exactly, and each corner is where the
-    // moved edges cross, a database point. The reference differs from the
-    // exact etched strip, whose ends would be 7000 long, by the rounding.
+    // A strip with walls of slope 4 / 3, grown by 0.3 µm: its walls go
+    // (240, -180) and (-240, 180) exactly, and each intersection with a
+    // vertical end falls on the grid.
     let drawn = conductor(
         sloped_strip(3, 4, 4000, 12000),
         Vec::new(),
@@ -708,6 +707,62 @@ fn a_sloped_strip_extracted_with_a_bias_is_the_strip_drawn_at_its_etched_size() 
     let (drawn_end, etched_end): (f64, f64) = (4000.0, 5000.0);
     let exact_end = drawn_end + 2.0 * 300.0 * 5.0 / 3.0;
     assert!((etched_end - exact_end).abs() <= 5.0f64.sqrt() * std::f64::consts::SQRT_2 / 2.0);
+}
+
+#[test]
+fn a_partial_terminal_is_checked_against_its_own_etched_edge() {
+    let mesh = SheetMesh::default();
+    let solver = Default::default();
+    let drawn = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(40, 0),
+            Point::new(70, 40),
+            Point::new(0, 40),
+        ],
+        Vec::new(),
+        vec![
+            edge("part", (10, 0), (20, 0)),
+            edge("top", (70, 40), (0, 40)),
+        ],
+    );
+    let etched = drawn.biased(0.002, DBU_UM).unwrap();
+    assert_eq!(
+        etched.outline[..2],
+        [Point::new(-2, -2), Point::new(41, -2)]
+    );
+    assert_eq!(etched.terminals[0], edge("part", (10, -2), (20, -2)));
+    check_resistance(&extract_biased(&drawn, 0.002, DBU_UM, &mesh, &solver).unwrap());
+
+    // The far corner is on the etched vertical edge that follows the
+    // contact's edge, while rounding takes it off the contact's own line.
+    let drawn = conductor(
+        vec![
+            Point::new(0, 0),
+            Point::new(30, 40),
+            Point::new(30, 100),
+            Point::new(0, 60),
+        ],
+        Vec::new(),
+        vec![
+            edge("part", (9, 12), (18, 24)),
+            edge("side", (30, 40), (30, 100)),
+        ],
+    );
+    let region = bias::apply(&drawn.outline, &[], 0.005, DBU_UM).unwrap();
+    assert_eq!(
+        region.outline[..2],
+        [Point::new(-5, -15), Point::new(35, 38)]
+    );
+    let error = Error::EtchBias(bias::Error::EdgeOffGrid {
+        hole: None,
+        edge: 0,
+    });
+    assert_eq!(drawn.biased(0.005, DBU_UM).unwrap_err(), error);
+    assert_eq!(
+        extract_biased(&drawn, 0.005, DBU_UM, &mesh, &solver).unwrap_err(),
+        error
+    );
 }
 
 #[test]
@@ -749,7 +804,7 @@ fn a_terminal_on_a_sloped_edge_follows_the_edge() {
         edge("whole", (29900, 49758), (100, 19958))
     );
     check_resistance(&extract(&etched, &sheet, &solver).unwrap());
-    // A wall of slope 3 / 4 grown by 0.3 µm goes (240, -180): a contact
+    // A wall of slope 4 / 3 grown by 0.3 µm goes (240, -180): a contact
     // on it follows, and the corners of the wall being on their database
     // points it extracts.
     let drawn = conductor(
@@ -1081,7 +1136,7 @@ fn the_resistance_path_refuses_what_the_bias_cannot_apply() {
     // An edge terminal within a sloped edge whose biased corners fall off
     // the line the bias moves the edge to: the edge is named, not a
     // terminal off the boundary. Grown by 0.007 µm, the walls of slope
-    // 3 / 4 go (6, -4), and their corners with the ends do not land on
+    // 4 / 3 go (6, -4), and their corners with the ends do not land on
     // the moved walls.
     let strip = conductor(
         vec![
