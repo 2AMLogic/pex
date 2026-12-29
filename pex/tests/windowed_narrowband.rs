@@ -274,6 +274,11 @@ fn elements(extraction: &Extraction) -> Vec<(Ends, f64)> {
     found
 }
 
+/// The wire of a node of [`bus`]: a pin `p0001_0` or a cell `n0001:…`.
+fn net_index(node: &str) -> usize {
+    node[1..5].parse().unwrap()
+}
+
 fn run(layout: &Layout, stack: &Stackup, options: &Options) -> Result<Extraction, Error> {
     let dielectric = Dielectric::Stratified(medium(stack, Backside::Ground));
     extract(layout, stack, &dielectric, options)
@@ -293,25 +298,96 @@ fn the_join_of_whole_windows_is_the_dense_network() {
             assert!(matches!(&found.summary.solve, Solve::Windowed(w) if w.complete));
             let (a, b) = (elements(&found), elements(&reference));
             assert_eq!(a.len(), b.len());
-            for conductance in [false, true] {
-                let scale = b
-                    .iter()
-                    .filter(|e| e.0 .0 == conductance)
-                    .fold(0.0_f64, |m, e| m.max(e.1));
-                assert!(scale > 0.0);
-                for (a, b) in a.iter().zip(&b).filter(|(a, _)| a.0 .0 == conductance) {
-                    assert_eq!(a.0, b.0);
-                    assert!(
-                        (a.1 - b.1).abs() <= 1e-9 * scale,
-                        "{:?} {} {}",
-                        a.0,
-                        a.1,
-                        b.1
-                    );
-                }
+            let capacitance = b
+                .iter()
+                .filter(|e| !e.0 .0)
+                .fold(0.0_f64, |m, e| m.max(e.1));
+            // The largest diagonal entry of the substrate `G`. Metal links
+            // are many decades above it, so they are no scale for it.
+            let substrate = reference
+                .summary
+                .nets
+                .iter()
+                .map(|net| {
+                    let totals = net.substrate_conductance.as_ref().unwrap();
+                    totals.ground_s + totals.coupling_s.values().sum::<f64>()
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(capacitance > 0.0 && substrate > 0.0);
+            let (mut branches, mut links) = (0, 0);
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.0, b.0);
+                let (conductance, from, to) = &a.0;
+                let metal = *conductance
+                    && to
+                        .as_ref()
+                        .is_some_and(|to| net_index(to) == net_index(from));
+                let scale = if !conductance {
+                    capacitance
+                } else if metal {
+                    links += 1;
+                    b.1
+                } else {
+                    branches += 1;
+                    substrate
+                };
+                assert!(
+                    (a.1 - b.1).abs() <= 1e-9 * scale,
+                    "{:?} {} {}",
+                    a.0,
+                    a.1,
+                    b.1
+                );
             }
+            assert!(branches > 0 && links > 0);
         }
     }
+}
+
+#[test]
+fn metal_beyond_every_window_does_not_size_the_kernel() {
+    let stack = stackup(SIGMA, 4.0, 0.0);
+    // Two wires, the second moved to `pitch_um` from the first: each
+    // window of a 3.5 um halo holds one wire at either pitch.
+    let apart = |pitch_um: i64| {
+        let mut layout = bus(2, 4);
+        let shift = 1000 * pitch_um - 2000;
+        for point in &mut layout.shapes[1].outline {
+            point.y += shift;
+        }
+        for pin in &mut layout.pins[2..] {
+            pin.min.y += shift;
+            pin.max.y += shift;
+        }
+        layout
+    };
+    let mut asked = options(Some(FREQUENCY));
+    asked.windowed = true;
+    asked.windows = window(3.5, f64::INFINITY, 2);
+    let near = run(&apart(8), &stack, &asked).unwrap();
+    let far = run(&apart(3002), &stack, &asked).unwrap();
+    let (near, far) = (elements(&near), elements(&far));
+    assert_eq!(near.len(), far.len());
+    for (near, far) in near.iter().zip(&far) {
+        assert_eq!(near.0, far.0);
+        assert!(
+            (near.1 - far.1).abs() <= 1e-9 * near.1,
+            "{:?} {} {}",
+            near.0,
+            near.1,
+            far.1
+        );
+    }
+    // The electrostatic windows over the same slabs share the kernel sizing.
+    let medium = medium(&stack, Backside::Ground);
+    let panels = panels(&apart(3002), &stack);
+    solve_windowed_stratified(
+        &panels,
+        &medium,
+        &window(3.5, f64::INFINITY, 1),
+        &SolveControl::default(),
+    )
+    .unwrap();
 }
 
 const HALOS: [f64; 3] = [1.5, 3.5, 7.5];

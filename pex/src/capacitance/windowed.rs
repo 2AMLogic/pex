@@ -927,6 +927,30 @@ fn distance(a: [f64; 4], b: [f64; 4]) -> f64 {
     apart(0).hypot(apart(1))
 }
 
+/// The largest diagonal of the bounding box of a window in the drawing, so
+/// that no two panels of one window are farther apart. The kernel of the
+/// slabs is sized by it: the extent of the layout beyond the windows costs
+/// no quadrature. It is that of all the windows, not of the one being
+/// solved, so every thread's kernel gives the same integrals.
+fn lateral_span(ordered: &[Facet], sections: &[Section]) -> f64 {
+    let footprints: Vec<[f64; 4]> = ordered.iter().map(footprint).collect();
+    sections.iter().fold(0.0, |span: f64, section| {
+        let [x0, y0, x1, y1] = section.window.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |[x0, y0, x1, y1], &p| {
+                let [a, b, c, d] = footprints[p];
+                [x0.min(a), y0.min(b), x1.max(c), y1.max(d)]
+            },
+        );
+        span.max((x1 - x0).hypot(y1 - y0))
+    })
+}
+
 /// One section of a conductor and the panels of its window, both as
 /// ascending positions in the canonical order.
 struct Section {
@@ -1053,6 +1077,8 @@ struct Setting<'a, T> {
     control: &'a SolveControl,
     ground: Option<f64>,
     layered: Layered<'a, T>,
+    /// The [`lateral_span`] of the windows, for the kernels of the slabs.
+    span: f64,
     /// The charge of a unit density on a unit area.
     scale: f64,
     rules: Rules,
@@ -1063,9 +1089,9 @@ impl<T: WindowScalar> Setting<'_, T> {
     /// Its entries are determined by their keys, so every thread's kernel
     /// gives the same integrals.
     fn kernel(&self) -> Option<stratified::Kernel<'_, T>> {
-        self.layered
-            .as_ref()
-            .map(|(medium, eps)| stratified::Kernel::new(medium, eps.clone(), self.ordered))
+        self.layered.as_ref().map(|(medium, eps)| {
+            stratified::Kernel::new(medium, eps.clone(), self.ordered).with_lateral_span(self.span)
+        })
     }
 
     /// `error` of the window of `section`: its panel indices turned into
@@ -1439,6 +1465,7 @@ fn windowed<T: WindowScalar>(
     })?;
 
     let count = input_conductors.len() - floating.len();
+    let span = lateral_span(&ordered, &sections);
     let setting = Setting {
         panels,
         conductors: input_conductors,
@@ -1451,6 +1478,7 @@ fn windowed<T: WindowScalar>(
         control,
         ground,
         layered,
+        span,
         scale: 4.0 * PI * EPSILON_0 * epsilon_scale,
         rules: Rules::new(),
     };
