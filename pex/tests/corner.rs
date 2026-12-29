@@ -835,3 +835,6 @@ fn the_command_refuses_a_wrong_corner_line() {
     assert_eq!(code, 2, "{error}");
     assert_eq!(directory.read("corners.toml"), CORNERS);
 }
+
+#[path = "corner/structure.rs"]
+mod structure;
