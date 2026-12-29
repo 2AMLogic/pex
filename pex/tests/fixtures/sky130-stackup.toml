@@ -1,0 +1,208 @@
+# SKY130 back end of line, sky130A, as a pex stackup: local interconnect to
+# met5 with the cuts between them, over the substrate surface at z = 0.
+#
+# Every number is transcribed from the public documentation of the SkyWater
+# SKY130 PDK (google/skywater-pdk at 7198cf647113f56041e02abf3eb623692820c5e1,
+# published at skywater-pdk.readthedocs.io), never from an extractor's tables:
+#
+# * Heights and thicknesses of li1 to met5, of mcon and via to via4, and the
+#   permittivity of every film: the process stack diagram of "Criteria &
+#   Assumptions" (docs/rules/assumptions.rst, docs/_static/metal_stack.svg),
+#   which labels each level with its bottom elevation in micrometres over the
+#   substrate surface and each dielectric with its K.
+# * GDS layer and datatype: docs/rules/gds_layers.csv.
+# * Sheet resistance and cut resistance: docs/rules/rcx/resistance-values.tsv,
+#   its "mohms/sq" column read as milliohms.
+# * Cut width: docs/rules/periphery-rules.rst, rules ct.1, via.1a, via2.1a,
+#   via3.1 and via4.1.
+#
+# Simplifications, so the stack is planar and finite:
+#
+# * Everything below the li1 level is one slab of permittivity 3.9: the field
+#   oxide (0.3262 µm), the PSG and the interlevel oxide, all K 3.9 in the
+#   diagram. Poly, diffusion and wells are left out, and so are two nitrides
+#   the diagram draws on sidewalls rather than as films: SPNIT (K 7.5, a
+#   0.121 µm spacer on poly) and the 0.006 and 0.0431 µm films under poly.
+# * The LINT nitride (K 7.3) is one slab from the bottom of li1 to the top of
+#   the 0.075 µm the diagram draws above li1: 0.9361 + 0.10 + 0.075 = 1.1111,
+#   which leaves mcon its 0.265 µm in NILD2 up to the bottom of met1.
+# * Each interlevel dielectric is one slab from the bottom of the metal below
+#   it to the bottom of the metal above, the cut embedded: NILD3 holds met1
+#   and via, NILD4 met2 and via2, and so on. The diagram labels each NILD at
+#   its metal level and draws no film of its own at a cut level. It draws
+#   NILD3 and NILD4 a second time, with K 3.5 and the suffix `_C`, at the
+#   met1 and met2 levels of a region beside the one it details; the values
+#   of the detailed region are taken and held over the whole level.
+# * Above met5: TOPNIT (K 7.5) for the 0.3777 µm the diagram draws from the
+#   bottom of met5, then TOPOX (K 3.9) to the top of met5 and on over the
+#   0.09 and 0.54 µm films of the diagram (6.6311 + 0.09 + 0.54 = 7.2611),
+#   then PI1 (K 2.94) to the top of the stack at 11.8834. The 0.070 and
+#   0.4223 µm films the diagram draws inside the met5 level, and the
+#   conformal shape of the nitride over met5, are not resolved. Air, 1.0, is
+#   above, and the stackup ends at 11.8834.
+# * The substrate is a ground plane at z = 0, not the conducting silicon of
+#   the process; nothing below z = 0 is modelled.
+# * No etch bias is published for any layer; every layer writes 0.0.
+#
+# The aluminium variant sky130A is transcribed. sky130B moves met2 and above
+# up by 0.295 µm for its ReRAM, and the metal layer met5 is the 1.26 µm one;
+# the diagram also lists a 2 µm met5 and 2 µm met4 for other variants.
+
+#            bottom    thickness  K     film
+# pmd        0.0000    0.9361     3.9   FOX, PSG and IOX
+# lint       0.9361    0.1750     7.3   LINT, with li1 (0.10) and its 0.075 cap
+# ild2       1.1111    0.2650     4.05  NILD2, with mcon
+# ild3       1.3761    0.6300     4.5   NILD3, with met1 (0.36) and via (0.27)
+# ild4       2.0061    0.7800     4.2   NILD4, with met2 (0.36) and via2 (0.42)
+# ild5       2.7861    1.2350     4.1   NILD5, with met3 (0.845) and via3 (0.39)
+# ild6       4.0211    1.3500     4.0   NILD6, with met4 (0.845) and via4 (0.505)
+# topnit     5.3711    0.3777     7.5   TOPNIT, the lower part of the met5 level
+# topox      5.7488    1.5123     3.9   TOPOX: the rest of met5 (to 6.6311), 0.09 and 0.54
+# pi1        7.2611    4.6223     2.94  PI1, to the top of the stack at 11.8834
+
+#          layer  bottom  thickness  GDS      sheet     cut
+# li1       67/20   0.9361  0.10       TiN       12.8
+# mcon      67/44   1.1111  0.265      W          152
+# met1      68/20   1.3761  0.36       Al        0.125
+# via       68/44   1.7361  0.27       W          4.5
+# met2      69/20   2.0061  0.36       Al        0.125
+# via2      69/44   2.3661  0.42       W          3.41
+# met3      70/20   2.7861  0.845      Al        0.047
+# via3      70/44   3.6311  0.39       W          3.41
+# met4      71/20   4.0211  0.845      Al        0.047
+# via4      71/44   4.8661  0.505      W          0.38
+# met5      72/20   5.3711  1.26       Al        0.029
+
+[[dielectrics]]
+z_bottom_um = 0.0
+thickness_um = 0.9361
+epsilon_r = 3.9
+
+[[dielectrics]]
+z_bottom_um = 0.9361
+thickness_um = 0.175
+epsilon_r = 7.3
+
+[[dielectrics]]
+z_bottom_um = 1.1111
+thickness_um = 0.265
+epsilon_r = 4.05
+
+[[dielectrics]]
+z_bottom_um = 1.3761
+thickness_um = 0.63
+epsilon_r = 4.5
+
+[[dielectrics]]
+z_bottom_um = 2.0061
+thickness_um = 0.78
+epsilon_r = 4.2
+
+[[dielectrics]]
+z_bottom_um = 2.7861
+thickness_um = 1.235
+epsilon_r = 4.1
+
+[[dielectrics]]
+z_bottom_um = 4.0211
+thickness_um = 1.35
+epsilon_r = 4.0
+
+[[dielectrics]]
+z_bottom_um = 5.3711
+thickness_um = 0.3777
+epsilon_r = 7.5
+
+[[dielectrics]]
+z_bottom_um = 5.7488
+thickness_um = 1.5123
+epsilon_r = 3.9
+
+[[dielectrics]]
+z_bottom_um = 7.2611
+thickness_um = 4.6223
+epsilon_r = 2.94
+
+[[conductors]]
+name = "li1"
+gds_layer = 67
+gds_datatype = 20
+z_bottom_um = 0.9361
+thickness_um = 0.1
+sheet_resistance_ohm_per_sq = 12.8
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "met1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 1.3761
+thickness_um = 0.36
+sheet_resistance_ohm_per_sq = 0.125
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "met2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 2.0061
+thickness_um = 0.36
+sheet_resistance_ohm_per_sq = 0.125
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "met3"
+gds_layer = 70
+gds_datatype = 20
+z_bottom_um = 2.7861
+thickness_um = 0.845
+sheet_resistance_ohm_per_sq = 0.047
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "met4"
+gds_layer = 71
+gds_datatype = 20
+z_bottom_um = 4.0211
+thickness_um = 0.845
+sheet_resistance_ohm_per_sq = 0.047
+etch_bias_um = 0.0
+
+[[conductors]]
+name = "met5"
+gds_layer = 72
+gds_datatype = 20
+z_bottom_um = 5.3711
+thickness_um = 1.26
+sheet_resistance_ohm_per_sq = 0.029
+etch_bias_um = 0.0
+
+[[vias]]
+lower = "li1"
+upper = "met1"
+resistance_per_cut_ohm = 152.0
+cut_width_um = 0.17
+
+[[vias]]
+lower = "met1"
+upper = "met2"
+resistance_per_cut_ohm = 4.5
+cut_width_um = 0.15
+
+[[vias]]
+lower = "met2"
+upper = "met3"
+resistance_per_cut_ohm = 3.41
+cut_width_um = 0.2
+
+[[vias]]
+lower = "met3"
+upper = "met4"
+resistance_per_cut_ohm = 3.41
+cut_width_um = 0.2
+
+[[vias]]
+lower = "met4"
+upper = "met5"
+resistance_per_cut_ohm = 0.38
+cut_width_um = 0.8
