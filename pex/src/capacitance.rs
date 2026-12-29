@@ -37,9 +37,10 @@
 //! with [`bias::apply`], which defines the quantity and its refusals, a
 //! database unit being `dbu_um`. The mesh is that of the same shapes
 //! drawn at their final size on layers of zero bias, panel for panel; the
-//! two give the same matrix, bit for bit. A layer of zero bias leaves its
-//! shapes as they are, oblique edges included, and a bias that cannot be
-//! applied is an [`Error::EtchBias`] naming the shape.
+//! two give the same matrix, bit for bit. Edges of any slope are biased,
+//! the corners of a 45 degree edge within the rounding of the database
+//! grid. A layer of zero bias leaves its shapes as they are, and a bias
+//! that cannot be applied is an [`Error::EtchBias`] naming the shape.
 //!
 //! # Surface convention
 //!
@@ -959,9 +960,9 @@ pub enum Error {
     /// surface would be counted twice.
     CoincidentConductor { first: usize, second: usize },
     /// The etch bias of the shape's layer could not be applied to the
-    /// shape, as [`bias::Error`] says: an edge of another slope, a bias
-    /// that is not a whole number of database units, or one that would
-    /// leave the shape another shape than the one drawn.
+    /// shape, as [`bias::Error`] says: a corner sharper than 30 degrees,
+    /// a bias that is not a whole number of database units, or one that
+    /// would leave the shape another shape than the one drawn.
     EtchBias { shape: usize, source: bias::Error },
     /// [`Geometry::floating`] names the conductor `conductor`, which no
     /// shape carries.

@@ -254,8 +254,12 @@
 //! the etched conductor no longer enters is the usual
 //! [`Error::TerminalOutsideConductor`]. A terminal the rule leaves off the
 //! boundary, or of no length, is an [`Error::TerminalOffBoundary`] or an
-//! [`Error::DegenerateTerminal`], as a drawn one is. Windows of refinement
-//! are not moved.
+//! [`Error::DegenerateTerminal`], as a drawn one is. For an endpoint inside
+//! an edge, both corners of that edge must lie on its line after the rounded
+//! normal translation. Axis-aligned edges and rings with only axis-aligned
+//! or 45 degree edges satisfy this condition. If it fails for a sloped edge
+//! in a mixed ring, [`Error::EtchBias`] identifies the edge. Windows of
+//! refinement are not moved.
 //!
 //! *What is checked.* The etched conductor alone: that it is one region
 //! with the holes drawn, as [`Error::EtchBias`] reports. Nothing is
@@ -270,7 +274,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::bias::EtchBias;
+use crate::bias::{EtchBias, Moved};
 
 pub(crate) const COORDINATE_LIMIT: i64 = 1 << 40;
 
@@ -349,30 +353,33 @@ impl Conductor {
     /// [`Error::InvalidCoordinateScale`] if `dbu_um` is not finite and
     /// positive; the faults of the drawn outline [`extract`] reports; and
     /// [`Error::EtchBias`] for a bias that cannot be applied: one that is
-    /// NaN or infinite, not a whole number of database units, or on an edge
-    /// of another slope, or one that would leave the conductor another
-    /// shape than the one drawn.
+    /// NaN or infinite, not a whole number of database units, on a corner
+    /// that turns by more than 150 degrees, or that would leave the
+    /// conductor another shape than the one drawn; and for an edge terminal
+    /// within a sloped edge whose biased corners fall off the line the bias
+    /// moves it to.
     pub fn biased(&self, etch_bias_um: f64, dbu_um: f64) -> Result<Self, Error> {
         let bias = EtchBias::new(etch_bias_um, dbu_um)?;
         if bias.is_zero() {
             return Ok(self.clone());
         }
         let (outline, holes) = validate_region(&self.outline, &self.holes)?;
-        let region = bias.apply(&self.outline, &self.holes)?;
+        let moved = Moved::of(&bias, &outline, &holes)?;
+        let region = moved.region(&outline, &holes, bias.units())?;
         let terminals = self
             .terminals
             .iter()
             .map(|terminal| match terminal.shape {
-                TerminalShape::Edge { start, end } => Terminal {
+                TerminalShape::Edge { start, end } => Ok(Terminal {
                     name: terminal.name.clone(),
                     shape: TerminalShape::Edge {
-                        start: bias.on_boundary(&outline, &holes, start).unwrap_or(start),
-                        end: bias.on_boundary(&outline, &holes, end).unwrap_or(end),
+                        start: moved.on_boundary(&outline, &holes, start)?.unwrap_or(start),
+                        end: moved.on_boundary(&outline, &holes, end)?.unwrap_or(end),
                     },
-                },
-                TerminalShape::Rect { .. } => terminal.clone(),
+                }),
+                TerminalShape::Rect { .. } => Ok(terminal.clone()),
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
             sheet_resistance: self.sheet_resistance,
             outline: region.outline,
@@ -532,9 +539,10 @@ pub enum Error {
     /// [`Error::OverlappingTerminals`] instead, reported before the solve.
     UncoupledTerminals,
     /// The etch bias could not be applied to the conductor, as
-    /// [`Conductor::biased`] reports it: an edge of another slope under a
-    /// nonzero bias, or a bias that would leave the conductor with another
-    /// shape than the one drawn.
+    /// [`Conductor::biased`] reports it: a corner that turns by more than
+    /// 150 degrees, an edge terminal within a sloped edge that cannot be
+    /// followed on the grid, or a bias that would leave the conductor with
+    /// another shape than the one drawn.
     EtchBias(crate::bias::Error),
     /// The raw Schur complement has `G[row][column] = value` positive,
     /// beyond the solver `tolerance`.
