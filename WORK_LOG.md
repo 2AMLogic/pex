@@ -6,10 +6,65 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #195**: feat(pex): stroke oblique and round-ended GDSII/OASIS PATH elements
+- **PR #198**: feat(pex): narrowband extraction over conductive slabs (--frequency)
+- **PR #193**: Compare the coupled pair and the crossing with a thick-wall reference
+- **PR #194**: Validate SKY130 capacitance with under 2% reference error on every self entry
+- **PR #189**: test(pex): converge the geode reference on the SKY130 stack and check pex against it
+- **PR #188**: fix(pex): take the SKY130 mcon cut resistance as 9.3 Ω (SkyWater SPICE models)
+- **PR #187**: feat: read shared dielectric structures in the pex CLI
+- **PR #181**: test(pex): compare a SKY130 test layout with Magic
+- **PR #183**: fix(pex): integrate long thick wires in a stratified medium
+- **PR #182**: feat(pex): extract at process corners from one stackup
+- **Issue #191** (closed): Stroke non-Manhattan GDSII and OASIS PATH elements into integer polygons for end-to-end oblique trace extraction
+- **Issue #190** (closed): Wire conductive-substrate narrowband admittance extraction (--frequency) through pex::rc, pex::pipeline, and the pex CLI
+- **Issue #179** (closed): Explain the coupled-pair and crossing capacitance differences from Magic
+- **Issue #155** (closed): Check capacitance on a SKY130 metal stack against geode-fem
+- **Issue #162** (closed): geode reference on the SKY130 stratified stack is erratic under mesh refinement
+- **Issue #180** (closed): Confirm the SKY130 mcon cut resistance: Magic's net resistance implies a far smaller value
+- **Issue #185** (closed): Accept the shared dielectric structure file v1 and a process table in the pex CLI and pipeline
+- **Issue #175** (closed): Compare an extracted SKY130 test layout with Magic
+- **Issue #178** (closed): Stratified thick-wall solve does not converge for a 10 um wire on the SKY130 stack
+- **Issue #174** (closed): Extract at process corners from one stackup
+
+### 2026-12-28
+
+- **PR #173**: feat(pex): extract capacitance for nets with one pin
+- **PR #172**: test(pex): check via arrays, tapers and oblique traces against field solutions
+- **PR #170**: perf(gds): decode XY records directly into coordinate pairs
+- **PR #168**: refactor(layout): rotate merged rings once before sorting
+- **PR #169**: test(pex): share helpers duplicated between the gds and pipeline acceptance tests
+- **PR #164**: feat(pex): solve capacitance windows on several threads
+- **PR #153**: feat(pex): read a SEMI P39 OASIS stream into the layout model
+- **PR #160**: test: hold the resistance solve to geode-fem conduction field solutions
+- **PR #161**: feat(pex): scale metal and via resistance with temperature
+- **PR #152**: refactor(pex): share merged-region validation between port placement and resolution
+- **PR #149**: feat(pex): let conductors float in the capacitance solve, so that metal fill is extracted correctly
+- **Issue #166** (closed): Extract capacitance for nets with one pin
+- **Issue #167** (closed): Check via arrays, tapers and oblique traces against field solutions
+- **Issue #159** (closed): Decode GDSII XY records directly into coordinate pairs
+- **Issue #163** (closed): Rotate merged layout rings once before sorting holes and regions
+- **Issue #154** (closed): Share the helpers duplicated between the gds and pipeline acceptance tests
+- **Issue #165** (closed): Fix the build of main: geode_conduction test lacks the via temperature fields
+- **Issue #158** (closed): Solve capacitance windows on several threads
+- **Issue #148** (closed): Read OASIS layouts into the layout model
+- **Issue #156** (closed): Check resistance against a field solution for bends, slots and vias
+- **Issue #157** (closed): Scale metal and via resistance with temperature
+- **Issue #150** (closed): Share merged-region validation between GDSII port placement and layout resolution
+- **Issue #147** (closed): Let conductors float in the capacitance solve, so that metal fill is extracted correctly
+
 ### 2026-12-27
 
+- **PR #140**: feat(gds): read a hierarchical GDSII stream with a layer map into the layout model
+- **PR #145**: feat(pipeline): take the windowed capacitance solve above the dense limit
+- **PR #143**: Read the shared structure file v1 into a Stackup with a process table
 - **PR #138**: Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI
 - **PR #137**: refactor: build layout via cuts directly in each resolved net
+- **Issue #118** (closed): Read hierarchical GDSII with a layer map and TEXT ports into the pex layout model
+- **Issue #141** (closed): Use the windowed capacitance solver in the extraction pipeline when a mesh is too large for one solve
+- **Issue #142** (closed): Read the shared layer-stack file (structure file v1) into a `Stackup`
 - **Issue #117** (closed): Add an end-to-end layout-model to SPEF/SPICE/JSON pipeline and CLI
 - **Issue #136** (closed): Build layout via cuts directly in each resolved net
 
