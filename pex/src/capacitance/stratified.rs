@@ -793,6 +793,16 @@ impl<'a, T: Scalar> Kernel<'a, T> {
         }
     }
 
+    /// Sizes the quadrature and the radial tables for lateral separations
+    /// up to `span` metres, rather than the span of the facets of
+    /// [`Self::new`]: for a solve that never pairs facets farther apart.
+    /// Call it before the first integral.
+    pub(super) fn with_lateral_span(mut self, span: f64) -> Self {
+        debug_assert!(self.spectra.is_empty() && self.tables.is_empty());
+        self.lateral_span = span;
+        self
+    }
+
     pub(super) fn integral(
         &mut self,
         a: &Facet,

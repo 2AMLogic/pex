@@ -147,7 +147,9 @@
 //! charges and must meet [`SolveControl::potential_tolerance`], with up
 //! to [`SolveControl::max_refinements`] steps of iterative refinement,
 //! exactly as in the real solve. The matrix holds two doubles per pair of
-//! panels, so a mesh above 5792 panels is a [`SolveError::TooManyPanels`].
+//! panels, so a mesh above 5792 panels is a [`SolveError::TooManyPanels`];
+//! [`solve_windowed_admittance`](crate::capacitance::solve_windowed_admittance) takes
+//! such a mesh window by window.
 //!
 //! # Verification
 //!
@@ -299,14 +301,14 @@
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
-    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, Maxwell,
+    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, Facet, Maxwell,
     PanelMesh, Rules, SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
 };
 use std::ops::{Add, Div, Mul, Sub};
 
 /// Largest mesh one complex dense solve takes. The matrix holds two
 /// doubles per pair of panels, 512 MiB at this limit.
-const MAX_COMPLEX_PANELS: usize = 5792;
+pub(crate) const MAX_COMPLEX_PANELS: usize = 5792;
 
 /// The conductance matrix may fall short of positive semidefinite by this
 /// fraction of `ω` times the largest diagonal entry of `C_eff`, the
@@ -315,9 +317,9 @@ const PASSIVITY_FLOOR: f64 = 1e-6;
 
 /// A complex number in Cartesian form.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Complex {
-    pub(super) re: f64,
-    pub(super) im: f64,
+pub(crate) struct Complex {
+    pub(crate) re: f64,
+    pub(crate) im: f64,
 }
 
 impl Add for Complex {
@@ -476,6 +478,62 @@ fn failing_pivot(matrix: &[Vec<f64>], shift: f64, floor: f64) -> Option<f64> {
     None
 }
 
+/// The complex symmetric Galerkin potential matrix of `facets` in the slabs
+/// of `kernel`, each pair integrated once, and factored as `L D Lᵀ`: the
+/// upper triangle with `L` below it, and `D`.
+pub(super) fn assembled_complex(
+    facets: &[Facet],
+    kernel: &mut Kernel<'_, Complex>,
+    rules: &Rules,
+    control: &SolveControl,
+) -> Result<(Vec<Complex>, Vec<Complex>), SolveError> {
+    let count = facets.len();
+    let mut matrix = vec![Complex::ZERO; count * count];
+    for first in 0..count {
+        for second in first..count {
+            let value = kernel
+                .integral(&facets[first], &facets[second], rules, control)
+                .ok()
+                .filter(|value| value.modulus().is_finite())
+                .ok_or(SolveError::IntegralNotConverged { first, second })?;
+            matrix[first * count + second] = value;
+        }
+    }
+    let diagonal =
+        factor_ldl(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    Ok((matrix, diagonal))
+}
+
+/// The complex permittivity of every region of `medium` at the positive
+/// angular frequency `omega`, relative to vacuum; `None` when one overflows.
+pub(super) fn permittivities(medium: &StratifiedMedium, omega: f64) -> Option<Vec<Complex>> {
+    let eps: Vec<Complex> = medium
+        .regions()
+        .map(|(epsilon_r, sigma)| Complex {
+            re: epsilon_r,
+            im: -sigma / (omega * EPSILON_0),
+        })
+        .collect();
+    eps.iter().all(|e| e.modulus().is_finite()).then_some(eps)
+}
+
+/// The passivity checks of the [module](self#reciprocity-and-passivity): the
+/// failing pivot of `C_eff` as `(false, pivot)`, or of `G` as `(true,
+/// pivot)`; `None` for matrices of a passive network.
+pub(super) fn not_passive(
+    capacitance: &[Vec<f64>],
+    conductance: &[Vec<f64>],
+    omega: f64,
+) -> Option<(bool, f64)> {
+    if let Some(value) = failing_pivot(capacitance, 0.0, PIVOT_FLOOR) {
+        return Some((false, value));
+    }
+    let largest = (0..capacitance.len())
+        .map(|i| capacitance[i][i])
+        .fold(0.0, f64::max);
+    failing_pivot(conductance, PASSIVITY_FLOOR * omega * largest, 0.0).map(|value| (true, value))
+}
+
 /// Solves the admittance matrix `Y = G + jω C_eff` of the conductors of
 /// `panels` in the layered `medium` at `frequency_hz` hertz, under the
 /// time dependence `exp(jωt)`.
@@ -560,16 +618,7 @@ pub fn solve_admittance_charges(
         });
     }
     let omega = 2.0 * PI * frequency_hz;
-    let eps: Vec<Complex> = medium
-        .regions()
-        .map(|(epsilon_r, sigma)| Complex {
-            re: epsilon_r,
-            im: -sigma / (omega * EPSILON_0),
-        })
-        .collect();
-    if eps.iter().any(|e| !e.modulus().is_finite()) {
-        return Err(SolveError::InvalidFrequency(frequency_hz));
-    }
+    let eps = permittivities(medium, omega).ok_or(SolveError::InvalidFrequency(frequency_hz))?;
     let (facets, _) = validated(
         panels,
         control,
@@ -580,22 +629,9 @@ pub fn solve_admittance_charges(
     let count = facets.len();
     let conductors = panels.conductors.len();
 
-    // The complex symmetric Galerkin integrals, each pair once.
     let rules = Rules::new();
     let mut kernel = Kernel::new(medium, eps, &facets);
-    let mut matrix = vec![Complex::ZERO; count * count];
-    for first in 0..count {
-        for second in first..count {
-            let value = kernel
-                .integral(&facets[first], &facets[second], &rules, control)
-                .ok()
-                .filter(|value| value.modulus().is_finite())
-                .ok_or(SolveError::IntegralNotConverged { first, second })?;
-            matrix[first * count + second] = value;
-        }
-    }
-    let diagonal =
-        factor_ldl(&mut matrix, count).map_err(|panel| SolveError::Singular { panel })?;
+    let (matrix, diagonal) = assembled_complex(&facets, &mut kernel, &rules, control)?;
 
     // The permittivities are relative, so charge is density times 4π ε₀.
     let scale = 4.0 * PI * EPSILON_0;
@@ -674,18 +710,8 @@ pub fn solve_admittance_charges(
         .map(|row| row.iter().map(|c| omega * c).collect())
         .collect();
 
-    if let Some(value) = failing_pivot(&capacitance, 0.0, PIVOT_FLOOR) {
-        return Err(SolveError::NotPassive {
-            conductance: false,
-            value,
-        });
-    }
-    let largest = (0..ports).map(|i| capacitance[i][i]).fold(0.0, f64::max);
-    if let Some(value) = failing_pivot(&conductance, PASSIVITY_FLOOR * omega * largest, 0.0) {
-        return Err(SolveError::NotPassive {
-            conductance: true,
-            value,
-        });
+    if let Some((conductance, value)) = not_passive(&capacitance, &conductance, omega) {
+        return Err(SolveError::NotPassive { conductance, value });
     }
     let conductors: Vec<String> = held.iter().map(|&c| panels.conductors[c].clone()).collect();
     let panel_charges = |matrix: &[Vec<f64>], part: &dyn Fn(Complex) -> f64| {

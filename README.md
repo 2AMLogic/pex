@@ -120,9 +120,14 @@ is written; extract without `--frequency` for a timing SPEF. A negative
 branch is refused: between two wires above a grounded lossy substrate the
 conductance branch is negative, and such a pair has no passive network
 unless the metal or a contact touches the conducting slab
-(`pex/tests/narrowband.rs`). This solve is dense, up to 5792 panels.
+(`pex/tests/narrowband.rs`). The complex solve is dense up to 5792 panels and
+window by window above that (`pex::capacitance::windowed`, *Conducting
+slabs*). Substrate coupling reaches farther than oxide coupling: the halo must
+grow with the depth to the substrate's ground, and over a substrate with none
+no short halo is accurate. A coupling the halo drops has no branch, so it is
+also not checked for a negative one.
 
-The pipeline solves capacitance in one dense solve up to 8192 panels.
+The pipeline solves electrostatic capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
 run the windowed solver below the limit too. The JSON summary records
@@ -240,8 +245,8 @@ geometry, dielectric stackup descriptions, and
 4. **2.5D and 3D capacitance extractor (partially implemented).** The panel
    solver handles planar stacks with an open or grounded backside: Maxwell
    capacitance between lossless slabs, and frequency-dependent admittance once
-   a slab conducts. A windowed solve takes a lossless Maxwell matrix past the
-   dense panel limit, dropping and reporting coupling beyond a halo; it holds
+   a slab conducts. A windowed solve takes either matrix past its dense panel
+   limit, dropping and reporting coupling beyond a halo; it holds
    every conductor at a potential unless it is marked floating: dummy fill
    carries no net charge instead, every solve eliminates it, in a window
    through the panels the window holds, and it has no row or column.

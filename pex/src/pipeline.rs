@@ -121,7 +121,7 @@
 //!
 //! # Dense and windowed
 //!
-//! One dense solve takes up to
+//! One dense electrostatic solve takes up to
 //! [`MAX_SOLVE_PANELS`](capacitance::MAX_SOLVE_PANELS) panels, 8192. A
 //! mesh above it is solved window by window, as
 //! [`capacitance::windowed`](crate::capacitance::windowed) describes:
@@ -182,9 +182,16 @@
 //! # Narrowband
 //!
 //! Under a positive [`Options::frequency_hz`], over a [`StratifiedMedium`]
-//! with a conducting slab, the capacitance solve is one complex dense
+//! with a conducting slab, the capacitance solve is complex: one dense
 //! solve, [`solve_admittance_charges`](capacitance::solve_admittance_charges),
-//! and the join is the [narrowband network](crate::rc#narrowband-network):
+//! up to 5792 panels, and the
+//! [windowed admittance](capacitance::windowed#conducting-slabs) above that
+//! or under [`Options::windowed`], with the halo, the section side and the
+//! threads of [`Options::windows`]. A window above 5792 panels is an
+//! [`Error::WindowTooLarge`]. The halo a layout needs depends on its
+//! substrate and is larger than over an insulator; the default is not a
+//! claim of accuracy. The join is the
+//! [narrowband network](crate::rc#narrowband-network):
 //! the metal resistances, `C_eff` and the substrate conductances to ground
 //! and between nets, at that frequency alone. The reduction treats the
 //! substrate conductances as any other. SPICE and JSON carry the network.
@@ -200,9 +207,7 @@
 //! ([zero frequency](capacitance::admittance#zero-frequency-and-lossless-stacks)).
 //! A positive frequency over slabs that all insulate is the electrostatic
 //! extraction too, windowed above the dense limit as that is. A frequency
-//! with a homogeneous dielectric is refused, as is, for a complex solve,
-//! [`Options::windowed`] or a mesh above its limit of 5792 panels
-//! ([`Error::NarrowbandTooLarge`]).
+//! with a homogeneous dielectric is refused.
 //!
 //! The JSON summary writes a frequency that was asked for under
 //! `narrowband`. After a complex solve each net has a
@@ -433,6 +438,7 @@ mod refinement;
 
 use crate::capacitance::{
     self, Maxwell, Medium, SolveError, StratifiedMedium, SurfaceConvention, WindowError, Windowed,
+    WindowedAdmittance,
 };
 use crate::layout::{self, Layout, Net, NetPin, Nets, PinKind};
 use crate::rc;
@@ -763,6 +769,12 @@ pub struct Windows {
     /// were combined, `None` when no two nets shared a window. It is not
     /// an error estimate: see [Summary](#summary).
     pub asymmetry: Option<Asymmetry>,
+    /// The same of the substrate conductance of a [complex](#narrowband)
+    /// windowed solve, its couplings in siemens and `relative` over `ω`
+    /// times the geometric mean of the two diagonal capacitances; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conductance_asymmetry: Option<Box<Asymmetry>>,
     /// The floating conductors a window held only in part, as
     /// [`Floating::cut`] lists them; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -811,9 +823,10 @@ impl Serialize for DroppedPairs {
 pub struct Asymmetry {
     /// The two nets, in byte order.
     pub nets: [String; 2],
-    /// The coupling in farads from the windows of the first net.
+    /// The coupling from the windows of the first net, in farads, or in
+    /// siemens for [`Windows::conductance_asymmetry`].
     pub from_first: f64,
-    /// The coupling in farads from the windows of the second.
+    /// The coupling from the windows of the second, in the same unit.
     pub from_second: f64,
     /// `|from_first − from_second|` over the geometric mean of the two
     /// diagonal entries.
@@ -823,15 +836,7 @@ pub struct Asymmetry {
 impl Windows {
     /// The report of `solve`, a windowed solve over nets.
     fn of(solve: Windowed) -> Self {
-        let asymmetry = solve.asymmetry.map(|worst| {
-            let [first, second] = [worst.row, worst.column].map(|k| solve.conductors[k].clone());
-            Asymmetry {
-                nets: [first, second],
-                from_first: worst.from_row,
-                from_second: worst.from_column,
-                relative: worst.relative,
-            }
-        });
+        let asymmetry = Asymmetry::of(solve.asymmetry, &solve.conductors);
         Self {
             halo_um: solve.control.halo_um,
             section_um: solve.control.section_um,
@@ -843,8 +848,41 @@ impl Windows {
                 pairs: solve.dropped,
             },
             asymmetry,
+            conductance_asymmetry: None,
             cut_floating: solve.cut_floating,
         }
+    }
+
+    /// The report of `solve`, a complex windowed solve over nets.
+    fn of_admittance(solve: WindowedAdmittance) -> Self {
+        let nets = solve.admittance.conductors;
+        let asymmetry = Asymmetry::of(solve.capacitance_asymmetry, &nets);
+        let conductance_asymmetry = Asymmetry::of(solve.conductance_asymmetry, &nets).map(Box::new);
+        Self {
+            halo_um: solve.control.halo_um,
+            section_um: solve.control.section_um,
+            windows: solve.windows,
+            largest_window: solve.largest_window,
+            complete: solve.complete,
+            dropped: DroppedPairs {
+                nets,
+                pairs: solve.dropped,
+            },
+            asymmetry,
+            conductance_asymmetry,
+            cut_floating: solve.cut_floating,
+        }
+    }
+}
+
+impl Asymmetry {
+    fn of(worst: Option<capacitance::windowed::Asymmetry>, conductors: &[String]) -> Option<Self> {
+        worst.map(|worst| Self {
+            nets: [worst.row, worst.column].map(|k| conductors[k].clone()),
+            from_first: worst.from_row,
+            from_second: worst.from_column,
+            relative: worst.relative,
+        })
     }
 }
 
@@ -1070,12 +1108,6 @@ pub enum Error {
     /// [`Options::frequency_hz`] with a homogeneous dielectric, which has
     /// no conductivity.
     HomogeneousFrequency,
-    /// [`Options::windowed`] with a positive frequency over a conducting
-    /// slab, which only the dense solve takes.
-    WindowedNarrowband,
-    /// The mesh holds more panels than the `limit` of one complex dense
-    /// solve.
-    NarrowbandTooLarge { panels: usize, limit: usize },
     /// The panel mesh could not be cut.
     Mesh(capacitance::Error),
     /// The dense solve failed.
@@ -1137,17 +1169,6 @@ impl fmt::Display for Error {
                 "a frequency needs the stratified dielectric of the stackup slabs: a \
                  homogeneous dielectric has no conductivity. Extract stratified, or give \
                  no frequency"
-            ),
-            Self::WindowedNarrowband => write!(
-                f,
-                "a positive frequency over a conducting slab is solved densely only: do not \
-                 ask for the windowed solve"
-            ),
-            Self::NarrowbandTooLarge { panels, limit } => write!(
-                f,
-                "the mesh holds {panels} panels, above the limit of {limit} of one complex \
-                 solve at a positive frequency over a conducting slab: coarsen the panels \
-                 or extract a smaller window"
             ),
             Self::Mesh(error) => write!(f, "{error}"),
             Self::Solve(error) => write!(f, "{error}"),
@@ -1261,9 +1282,6 @@ fn extract_within(
     // The frequency of a complex solve, when this extraction has one.
     let conducting = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
     let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && conducting);
-    if frequency.is_some() && options.windowed {
-        return Err(Error::WindowedNarrowband.into());
-    }
     // The stackup at the temperature, before anything reads a resistance.
     let scaled = options
         .temperature_c
@@ -1492,8 +1510,10 @@ fn join(
     Ok((joined, solved(Solve::Dense, Vec::new())))
 }
 
-/// [`join`] from one complex dense solve at `frequency_hz`, with the
-/// substrate conductances: see [Narrowband](#narrowband).
+/// [`join`] from a complex solve at `frequency_hz`, with the substrate
+/// conductances: one dense solve, or, when `options.windowed` is set or the
+/// mesh is above the limit of one, a windowed solve; see
+/// [Narrowband](#narrowband).
 fn join_narrowband(
     nets: &[rc::MultilayerNet<'_>],
     panels: &capacitance::PanelMesh,
@@ -1503,25 +1523,36 @@ fn join_narrowband(
     stackup: &Stackup,
     dbu_um: f64,
 ) -> Result<(rc::Extraction, Solved), Error> {
-    let solve = capacitance::solve_admittance_charges(panels, medium, frequency_hz, &options.solve)
-        .map_err(|error| match error {
-            SolveError::TooManyPanels { panels, limit } => {
-                Error::NarrowbandTooLarge { panels, limit }
-            }
-            error => Error::Solve(error),
-        })?;
-    let joined = rc::extract_multilayer_admittance(nets, panels, &solve, stackup, dbu_um)
-        .map_err(Error::Join)?;
-    let solved = Solved {
+    let solved = |solve, cut| Solved {
         panels: panels.panels.len(),
-        solve: Solve::Dense,
+        solve,
         floating: Floating {
             conductors: panels.floating.len(),
-            cut: Vec::new(),
+            cut,
         },
         conducting: true,
     };
-    Ok((joined, solved))
+    if options.windowed || panels.panels.len() > capacitance::admittance::MAX_COMPLEX_PANELS {
+        let found = rc::extract_windowed_multilayer_admittance(
+            nets,
+            panels,
+            medium,
+            frequency_hz,
+            &options.windows,
+            &options.solve,
+            stackup,
+            dbu_um,
+        )
+        .map_err(windowed_error)?;
+        let cut = found.solve.cut_floating.clone();
+        let solve = Solve::Windowed(Windows::of_admittance(found.solve));
+        return Ok((found.extraction, solved(solve, cut)));
+    }
+    let solve = capacitance::solve_admittance_charges(panels, medium, frequency_hz, &options.solve)
+        .map_err(Error::Solve)?;
+    let joined = rc::extract_multilayer_admittance(nets, panels, &solve, stackup, dbu_um)
+        .map_err(Error::Join)?;
+    Ok((joined, solved(Solve::Dense, Vec::new())))
 }
 
 /// The error of a windowed join: a window above the dense limit is

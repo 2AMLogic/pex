@@ -520,17 +520,6 @@ fn what_cannot_be_extracted_at_a_frequency_is_refused() {
         let error = extract(&layout(), &stack, &homogeneous, &options(Some(hertz))).unwrap_err();
         assert_eq!(error, Error::HomogeneousFrequency);
     }
-    let mut windowed = options(Some(FREQUENCY_HZ));
-    windowed.windowed = true;
-    let error = run(&layout(), &stack, &windowed).unwrap_err();
-    assert_eq!(error, Error::WindowedNarrowband);
-    let mut fine = options(Some(FREQUENCY_HZ));
-    fine.panels.max_edge_um = 0.1;
-    let error = run(&layout(), &stack, &fine).unwrap_err();
-    assert!(
-        matches!(error, Error::NarrowbandTooLarge { panels, limit: 5792 } if panels > 5792),
-        "{error}"
-    );
     // Raised off the silicon, the branch between the wires is negative.
     let raised = stackup(0.8, SIGMA_S_PER_M);
     let error = run(&layout(), &raised, &options(Some(FREQUENCY_HZ))).unwrap_err();
@@ -667,6 +656,18 @@ fn the_command_extracts_a_narrowband_network_from_either_stack_form() {
         assert!(!dir.join(name).exists(), "{name}");
     }
 
+    // Windowed below the limit, so that it can be compared with the dense.
+    let (ok, stderr) = pex("--stackup native.toml --frequency 1e10 --windowed --json w.json");
+    assert!(ok, "{stderr}");
+    for member in [
+        r#""windows""#,
+        r#""conductance_asymmetry""#,
+        r#""ground_s""#,
+    ] {
+        assert!(read("w.json").contains(member), "{member}");
+    }
+    assert!(!read("native.json").contains("conductance_asymmetry"));
+
     // Electrostatic: warned of, and zero is the same as none.
     let (ok, stderr) = pex("--stackup native.toml --spef none.spef --spice none.spice");
     assert!(ok, "{stderr}");
@@ -680,13 +681,17 @@ fn the_command_extracts_a_narrowband_network_from_either_stack_form() {
     for (arguments, part) in [
         ("--frequency -1", "finite and not negative"),
         ("--frequency nan", "finite and not negative"),
-        ("--frequency 1e9 --windowed", "solved densely only"),
+        (
+            "--frequency 1e10 --windowed --refine 1 --json bad.json",
+            "mesh refinement does not measure substrate conductances",
+        ),
     ] {
         let (ok, stderr) = pex(&format!(
             "--stackup native.toml {arguments} --spice bad.spice"
         ));
         assert!(!ok && stderr.contains(part), "{arguments}: {stderr}");
         assert!(!dir.join("bad.spice").exists());
+        assert!(!dir.join("bad.json").exists());
     }
     fs::remove_dir_all(&dir).unwrap();
 }
