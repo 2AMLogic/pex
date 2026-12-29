@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+//!     [--structure <structure.json> [--substrate-depth <um>]]
 //!     [--corners <corners.json|toml> --corner <name>]
 //!     [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
 //!     [--spef <file>] [--spice <file>] [--json <file>]
@@ -24,10 +25,12 @@
 //! to the window `--window` gives in micrometres. What the stream draws
 //! that the model takes neither is a warning on the standard error, by
 //! layer and datatype. The JSON layout form takes none of `--layer-map`, `--cell` and `--window`.
-//! The stackup is a JSON or TOML stackup document,
-//! by its extension. At least one output is named. The dielectric is one
-//! homogeneous permittivity, with the dielectric open or bounded below by
-//! a ground plane at `z` micrometres, or the slabs of the stackup, under a
+//! The stackup is a JSON or TOML stackup document, by its extension. With
+//! `--structure` it is the process table for a [v1 dielectric structure
+//! file](pex::stackup::structure). An open bottom layer requires a finite
+//! positive `--substrate-depth` in micrometres. At least one output is
+//! named. The dielectric is one homogeneous permittivity, open or bounded
+//! below by a ground plane at `z` micrometres, or the slabs of the stackup, under a
 //! half space of `--top-epsilon-r` (1.0, air) and over an open backside of
 //! `--open-epsilon-r` (1.0) or a grounded one.
 //!
@@ -109,13 +112,14 @@ use pex::pipeline::{self, Dielectric, Options};
 use pex::spef;
 use pex::spice;
 use pex::stackup::corner::{Corner, CornerError, Corners};
-use pex::stackup::{Stackup, StackupError};
+use pex::stackup::{Stackup, StackupError, StructureError};
 
 const USAGE: &str = "\
 pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON summary
 
 USAGE:
     pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+        [--structure <structure.json> [--substrate-depth <um>]]
         [--corners <corners.json|toml> --corner <name>]
         [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
         [--spef <file>] [--spice <file>] [--json <file>]
@@ -129,6 +133,11 @@ USAGE:
 OPTIONS:
     --layout <file>        OASIS (signature, any name), GDSII (.gds), or a JSON layout model
     --stackup <file>       A stackup document, JSON or TOML by its extension
+    --structure <file>     Read dielectric layers from a v1 structure JSON file. Give the
+                           conductors and vias in --stackup with dielectrics = [] (TOML)
+                           or \"dielectrics\": [] (JSON)
+    --substrate-depth <um> Finite positive depth in micrometres. Required when the structure's
+                           bottom layer omits thickness and ignored when it specifies one
     --corners <file>       A corner file, JSON or TOML by its extension; with --corner
     --corner <name>        Extract at this corner of the corner file (the stackup as
                            written by default)
@@ -165,9 +174,13 @@ OPTIONS:
     --subckt <name>        The subcircuit name (default extracted_rc)
     -h, --help             Print this help
 
+EXAMPLE:
+    pex --layout layout.json --structure structure.json --stackup process.toml \\
+        --substrate-depth 4 --stratified --spef out.spef
+
 EXIT STATUS:
     0  the files are written
-    1  the layout is refused, a window is above the dense panel limit, the solve fails or
+    1  an input is refused, a window is above the dense panel limit, the solve fails or
        a file cannot be written
     2  the command line is wrong";
 
@@ -189,6 +202,8 @@ fn main() -> ExitCode {
 struct Args {
     layout: Option<PathBuf>,
     stackup: Option<PathBuf>,
+    structure: Option<PathBuf>,
+    substrate_depth_um: Option<f64>,
     corners: Option<PathBuf>,
     corner: Option<String>,
     layer_map: Option<PathBuf>,
@@ -283,6 +298,8 @@ fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
             "-h" | "--help" => return Ok(None),
             "--layout" => parsed.layout = Some(reader.path(&flag)?),
             "--stackup" => parsed.stackup = Some(reader.path(&flag)?),
+            "--structure" => parsed.structure = Some(reader.path(&flag)?),
+            "--substrate-depth" => parsed.substrate_depth_um = Some(reader.number(&flag)?),
             "--corners" => parsed.corners = Some(reader.path(&flag)?),
             "--corner" => parsed.corner = Some(reader.value(&flag)?),
             "--layer-map" => parsed.layer_map = Some(reader.path(&flag)?),
@@ -332,6 +349,7 @@ enum Fault {
         source: io::Error,
     },
     Stackup(StackupError),
+    Structure(StructureError),
     Corner(CornerError),
     /// `--epsilon-r` with a corner that changes slabs it does not read.
     CornerDielectrics(String),
@@ -363,6 +381,7 @@ impl fmt::Display for Fault {
             Self::Usage(message) => write!(f, "{message}"),
             Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Stackup(error) => write!(f, "{error}"),
+            Self::Structure(error) => write!(f, "{error}"),
             Self::Corner(error) => write!(f, "{error}"),
             Self::CornerDielectrics(corner) => write!(
                 f,
@@ -655,6 +674,11 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     let missing = |flag: &str| Fault::Usage(format!("{flag} is needed"));
     let layout_path = args.layout.clone().ok_or_else(|| missing("--layout"))?;
     let stackup_path = args.stackup.clone().ok_or_else(|| missing("--stackup"))?;
+    if args.substrate_depth_um.is_some() && args.structure.is_none() {
+        return Err(Fault::Usage(
+            "--substrate-depth needs --structure".to_owned(),
+        ));
+    }
     let outputs = [
         ("--spef", &args.spef),
         ("--spice", &args.spice),
@@ -672,6 +696,9 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     if let Some(path) = &args.corners {
         named.push(("--corners", resolved_path(path)));
     }
+    if let Some(path) = &args.structure {
+        named.push(("--structure", resolved_path(path)));
+    }
     let map = args.layer_map.as_deref().map(|path| ("--layer-map", path));
     let outputs = outputs
         .into_iter()
@@ -686,7 +713,16 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         }
         named.push((flag, resolved));
     }
-    let mut stackup = stackup(&stackup_path)?;
+    let native = stackup(&stackup_path)?;
+    let (mut stackup, material_layers) = match &args.structure {
+        Some(path) => {
+            let structure =
+                Stackup::from_structure_file(&read(path)?, &native, args.substrate_depth_um)
+                    .map_err(Fault::Structure)?;
+            (structure.stackup, structure.non_conducting_material_layers)
+        }
+        None => (native, Vec::new()),
+    };
     if let Some(corner) = corner(&args)? {
         stackup = corner.apply(&stackup).map_err(Fault::Corner)?;
     }
@@ -698,8 +734,13 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         args.window.as_deref(),
     )?;
     let dielectric = dielectric(&args, &stackup)?;
-    let extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
+    let mut extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
         .map_err(Fault::Extract)?;
+    extraction.summary.warnings.extend(
+        material_layers
+            .into_iter()
+            .map(|layer| pipeline::Warning::NonConductingMaterial { layer }),
+    );
     for warning in &stream_warnings {
         eprintln!("pex: warning: {warning}");
     }
