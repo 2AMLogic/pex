@@ -19,6 +19,15 @@ The steps, each also a command of its own:
   `pex/tests/fixtures/sky130-stackup.toml`, whose header cites the public
   source of every value.
 * `table` prints the comparison of the committed numbers as Markdown.
+* `short` does `layout`, `magic` and `pex` for the two couplings Magic and
+  `pex` disagree on, cut down to two nets 1 um long (`magic-pair.gds`,
+  `magic-crossing.gds`), and solves them with `pex` on refinement series
+  of thick walls, from which `reference_value` takes the reference:
+
+      PDK_ROOT=$HOME/.ciel python3 scripts/magic-reference.py short --work /tmp/magic-short
+
+  The finest stratified level (176 panels) takes minutes on one core; four
+  solves run at a time. `short-table` prints the committed results.
 
 `magic` and `pex` record their numbers, settings and versions in
 `pex/tests/fixtures/magic-reference.json`, which `pex/tests/magic.rs` reads;
@@ -28,6 +37,7 @@ here. See `pex/tests/magic.rs` for the model differences.
 """
 
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -104,14 +114,43 @@ def box(layer, datatype, x0, y0, x1, y1):
     return gds.boundary(layer, datatype, (x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0))
 
 
-def stream():
-    elements = [box(l[0], l[1], *r) for l, r in SHAPES]
-    for (layer, datatype), x, y, w in CUTS:
+def short_cases(length=1000):
+    """The two disputed couplings alone, `length` nm long."""
+    mid = length // 2
+
+    def x_line(name, y0):
+        return [along_x(name + "_a", MET1, 0, y0, y0 + 200),
+                along_x(name + "_b", MET1, length, y0, y0 + 200)]
+
+    return {
+        "pair": {
+            "coupling": "cpa-cpb",
+            "shapes": [rect(MET1, 0, 0, length, 200), rect(MET1, 0, 400, length, 600)],
+            "pins": x_line("cpa", 0) + x_line("cpb", 400),
+        },
+        "crossing": {
+            "coupling": "xa-xb",
+            "shapes": [rect(MET1, 0, 0, length, 200),
+                       rect(MET2, mid - 100, 100 - mid, mid + 100, 100 + mid)],
+            "pins": x_line("xa", 0) + [
+                along_y("xb_a", MET2, 100 - mid, mid - 100, mid + 100),
+                along_y("xb_b", MET2, 100 + mid, mid - 100, mid + 100)],
+        },
+    }
+
+
+def short_files(name):
+    return FIXTURES / f"magic-{name}.gds", FIXTURES / f"magic-{name}-map.json"
+
+
+def stream(shapes=SHAPES, cuts=CUTS, pins=PINS):
+    elements = [box(l[0], l[1], *r) for l, r in shapes]
+    for (layer, datatype), x, y, w in cuts:
         elements.append(box(layer, datatype, x - w // 2, y - w // 2, x + w // 2, y + w // 2))
     # For Magic: each pin's patch on the layer's pin datatype (16) with its
     # name (datatype 5) at the centre, which it reads as a port. `pex` takes
     # the same patches from its layer map and leaves both datatypes out.
-    for name, layer, patch in PINS:
+    for name, layer, patch in pins:
         x0, y0, x1, y1 = patch
         elements.append(box(layer[0], 16, *patch))
         elements.append(gds.text(layer[0], 5, name, ((x0 + x1) // 2, (y0 + y1) // 2)))
@@ -125,7 +164,7 @@ def stream():
     )
 
 
-def layer_map():
+def layer_map(pins=PINS):
     return {
         "vias": [
             {"via": 0, "gds_layer": 67, "gds_datatype": 44},
@@ -134,7 +173,7 @@ def layer_map():
         "pins": [
             {"name": name, "kind": "port", "direction": "inout", "layer": layer[2],
              "min": list(patch[:2]), "max": list(patch[2:])}
-            for name, layer, patch in PINS
+            for name, layer, patch in pins
         ],
     }
 
@@ -179,6 +218,22 @@ RUNS = {
 }
 
 
+# The meshes of a short case, coarse to fine: the largest panel (um) and the
+# halvings at the conductor edges. All are solved in a uniform dielectric,
+# which is cheap; the first `THICK_LEVELS` also in the slabs of the stack.
+SERIES = [("0.5", "0"), ("0.25", "0"), ("0.25", "1"), ("0.25", "2"),
+          ("0.25", "3"), ("0.25", "4"), ("0.25", "5")]
+THICK_LEVELS = 3
+SHORT_RUNS = {
+    "primary": RUNS["primary"],
+    "thin": STRATIFIED + mesh_options("0.25", "4"),
+    **{f"thick_{i}": ["--stratified", "--thick"] + mesh_options(*level)
+       for i, level in enumerate(SERIES[:THICK_LEVELS])},
+    **{f"uniform_{i}": UNIFORM + ["--thick"] + mesh_options(*level)
+       for i, level in enumerate(SERIES)},
+}
+
+
 def write_layout():
     GDS.write_bytes(stream())
     MAP.write_text(json.dumps(layer_map(), indent=1) + "\n")
@@ -214,7 +269,7 @@ def open_pdks_commit(pdk):
     raise ValueError(f"missing open_pdks commit in {sources} or {nodeinfo}")
 
 
-def magic_numbers(ext, spice):
+def magic_numbers(ext, spice, pins=PINS):
     # Capacitances from the `.ext` file of `extract all`, in attofarads: a
     # `node` line holds a net's capacitance to the substrate, a `cap` line
     # one coupling. (With `extresist` on, the SPICE file's node capacitances
@@ -242,7 +297,7 @@ def magic_numbers(ext, spice):
         if net in resistance and resistance[net] != ohm:
             raise ValueError(f"conflicting resistances for {net}: {resistance[net]} and {ohm}")
         resistance[net] = ohm
-    expected = {net_of(name) for name, _, _ in PINS}
+    expected = {net_of(name) for name, _, _ in pins}
     for quantity, values in [("ground capacitance", ground), ("resistance", resistance)]:
         if values.keys() != expected:
             raise ValueError(f"unexpected net coverage for {quantity}: "
@@ -257,7 +312,7 @@ def magic_numbers(ext, spice):
     }
 
 
-def run_magic(work):
+def run_magic(work, layout=GDS, pins=PINS):
     pdk_root = pathlib.Path(os.environ.get("PDK_ROOT", pathlib.Path.home() / ".ciel")).resolve()
     pdk = pdk_root / "sky130A"
     rcfile = pdk / "libs.tech/magic/sky130A.magicrc"
@@ -265,7 +320,8 @@ def run_magic(work):
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         sys.exit(f"{work} is not empty")
-    (work / GDS.name).write_bytes(GDS.read_bytes())
+    # `TCL` reads the layout under the name of the whole one.
+    (work / GDS.name).write_bytes(layout.read_bytes())
     command = ["magic", "-dnull", "-noconsole", "-rcfile", str(rcfile)]
     env = dict(os.environ, PDK_ROOT=str(pdk_root), PDKPATH=str(pdk))
     log = output(command, input=TCL, cwd=work, env=env, timeout=600)
@@ -277,7 +333,7 @@ def run_magic(work):
         "open_pdks_commit": commit,
         "command": "magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc",
         "settings_tcl": TCL.splitlines(),
-        **magic_numbers((work / "COMPARE.ext").read_text(), (work / "r.spice").read_text()),
+        **magic_numbers((work / "COMPARE.ext").read_text(), (work / "r.spice").read_text(), pins),
     }
 
 
@@ -301,10 +357,10 @@ def measured_net(net):
     return this
 
 
-def pex_numbers(summary):
+def pex_numbers(summary, pins=PINS):
     nets = {net["name"]: net for net in summary["nets"]}
     names = {name: measured_net(net) for name, net in nets.items()}
-    expected = {net_of(name) for name, _, _ in PINS}
+    expected = {net_of(name) for name, _, _ in pins}
     if sorted(names.values()) != sorted(expected):
         raise ValueError(f"unexpected net coverage: {sorted(names.values())}")
     ground, coupling, resistance = {}, {}, {}
@@ -326,23 +382,103 @@ def pex_numbers(summary):
     }
 
 
+def solve(binary, work, name, options, layout=GDS, layer_map_file=MAP, pins=PINS):
+    summary = work / f"pex-{name}.json"
+    options = options + COMMON
+    output([str(binary), "--layout", str(layout), "--layer-map", str(layer_map_file),
+            "--stackup", str(STACKUP), "--json", str(summary)] + options)
+    return {"options": " ".join(options), **pex_numbers(json.loads(summary.read_text()), pins)}
+
+
+def pex_command(layout, layer_map_file):
+    return (f"pex --layout {relative(layout)} --layer-map {relative(layer_map_file)} "
+            f"--stackup {relative(STACKUP)} --json <summary> <options>")
+
+
 def run_pex(binary, work):
     work.mkdir(parents=True, exist_ok=True)
-    runs = {}
-    for name, options in RUNS.items():
-        summary = work / f"pex-{name}.json"
-        options = options + COMMON
-        output([str(binary), "--layout", str(GDS), "--layer-map", str(MAP),
-                "--stackup", str(STACKUP), "--json", str(summary)] + options)
-        runs[name] = {
-            "options": " ".join(options),
-            **pex_numbers(json.loads(summary.read_text())),
-        }
     return {
-        "command": f"pex --layout {relative(GDS)} --layer-map {relative(MAP)} "
-        f"--stackup {relative(STACKUP)} --json <summary> <options>",
-        "runs": runs,
+        "command": pex_command(GDS, MAP),
+        "runs": {name: solve(binary, work, name, options) for name, options in RUNS.items()},
     }
+
+
+def extrapolate(values):
+    """The limit of a series from its last two changes, taken as geometric."""
+    first, last = values[-2] - values[-3], values[-1] - values[-2]
+    ratio = last / first
+    if not 0 < ratio < 1:
+        raise ValueError(f"the series does not converge geometrically: {values}")
+    return values[-1] + last * ratio / (1 - ratio), ratio
+
+
+def reference_value(runs, coupling):
+    """Thick walls in the slabs, taken to zero panel size.
+
+    The stratified solve is too slow to refine until it converges. Its ratio
+    to the solve in the uniform dielectric on the same mesh barely depends on
+    the mesh, so the reference is that ratio, on the finest mesh solved both
+    ways, times the limit of the uniform series. The last mesh of the series
+    is left out of the extrapolation, as its control. The error is twice the
+    extrapolation beyond the last mesh used, plus the spread of the ratio.
+    """
+    def value(run):
+        return runs[run]["coupling_capacitance_af"][coupling]
+
+    uniform = [value(f"uniform_{i}") for i in range(len(SERIES) - 1)]
+    ratios = [value(f"thick_{i}") / value(f"uniform_{i}") for i in range(THICK_LEVELS)]
+    limit, change_ratio = extrapolate(uniform)
+    return {
+        "coupling": coupling,
+        "value_af": ratios[-1] * limit,
+        "error_af": 2 * ratios[-1] * abs(limit - uniform[-1]) + limit * (max(ratios) - min(ratios)),
+        "uniform_limit_af": limit,
+        "uniform_change_ratio": change_ratio,
+        "stratified_over_uniform": ratios,
+    }
+
+
+def run_short(binary, work):
+    cases = {}
+    for name, case in short_cases().items():
+        layout, layer_map_file = short_files(name)
+        pins = case["pins"]
+        layout.write_bytes(stream(case["shapes"], [], pins))
+        layer_map_file.write_text(json.dumps(layer_map(pins), indent=1) + "\n")
+        cases[name] = {"magic": run_magic(work / f"magic-{name}", layout, pins)}
+    # Each solve runs on one thread; four at a time.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for name, case in short_cases().items():
+            layout, layer_map_file = short_files(name)
+            directory = work / f"pex-{name}"
+            directory.mkdir(parents=True, exist_ok=True)
+            cases[name]["pex"] = {
+                "command": pex_command(layout, layer_map_file),
+                "runs": {run: pool.submit(solve, binary, directory, run, options,
+                                          layout, layer_map_file, case["pins"])
+                         for run, options in SHORT_RUNS.items()},
+            }
+        for name, case in short_cases().items():
+            runs = cases[name]["pex"]["runs"]
+            runs.update({run: future.result() for run, future in list(runs.items())})
+            cases[name]["reference"] = reference_value(runs, case["coupling"])
+    return cases
+
+
+def short_table():
+    cases = json.loads(REFERENCE.read_text())["short"]
+    print("| case | run | panels | coupling, aF | against the reference |")
+    print("|---|---|---|---|---|")
+    for name, case in cases.items():
+        ref = case["reference"]
+        key = ref["coupling"]
+        print(f"| {name} | reference | | {ref['value_af']:.4g} ± {ref['error_af']:.2g} | |")
+        rows = [("Magic", "", case["magic"])] + [
+            (run, values["panels"], values) for run, values in case["pex"]["runs"].items()]
+        for run, panels, values in rows:
+            value = values["coupling_capacitance_af"][key]
+            print(f"| {name} | {run} | {panels} | {value:.4g} | "
+                  f"{difference(value, ref['value_af'])} |")
 
 
 def total(values, net):
@@ -387,12 +523,14 @@ def table():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=["layout", "magic", "pex", "table", "all"])
+    parser.add_argument("step", choices=["layout", "magic", "pex", "table", "all", "short", "short-table"])
     parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the runs")
     parser.add_argument("--pex", type=pathlib.Path, default=ROOT / "target/release/pex")
     args = parser.parse_args()
     if args.step == "table":
         return table()
+    if args.step == "short-table":
+        return short_table()
     if args.step in ("layout", "all"):
         write_layout()
     if args.step == "layout":
@@ -400,6 +538,8 @@ def main():
     if args.work is None:
         parser.error("--work is needed")
     reference = json.loads(REFERENCE.read_text()) if REFERENCE.exists() else {}
+    if args.step == "short":
+        reference["short"] = run_short(args.pex.resolve(), args.work)
     if args.step in ("magic", "all"):
         reference["magic"] = run_magic(args.work / "magic")
     if args.step in ("pex", "all"):

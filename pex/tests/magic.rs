@@ -25,8 +25,8 @@
 //! dielectric slabs over a grounded backside, **thin sheets** (`--stratified
 //! --thin`), panels of at most 0.5 µm with one halving at the edges and
 //! sheet cells of at most 500 nm, 410 panels in one dense solve. Thick
-//! surfaces in the slabs are not used: on this stack the kernel integral of
-//! a 10 µm wall does not converge (#178).
+//! surfaces in the slabs are not used here: refining them on eight 10 µm
+//! nets until they converge takes far too long.
 //!
 //! One refinement, to panels of 0.25 µm with two halvings (1752 panels,
 //! `refined`), raises a net's total capacitance by 1.7 to 2.9 %, the three
@@ -44,12 +44,13 @@
 //! Magic. That run ignores the permittivities of the stack, so it sizes the
 //! effect and is not a second answer.
 //!
-//! *Coupled pair and crossing: not explained, filed as #179.* The pair's
-//! coupling is 23 % under Magic with thin sheets and 112 % over it with
-//! thick surfaces in the uniform dielectric, so the primary agreement is in
-//! part a cancellation, and the pair's total moves from -19 % to +57 %. The
-//! crossing is 92 % over Magic with thin sheets and 288 % over it with
-//! thick surfaces.
+//! *Coupled pair and crossing: the thin sheets and the permittivities
+//! explain `pex`, not Magic.* The pair's coupling is 23 % under Magic with
+//! thin sheets and 112 % over it with thick surfaces in the uniform
+//! dielectric, so the primary agreement is in part a cancellation, and the
+//! pair's total moves from -19 % to +57 %. The crossing is 92 % over Magic
+//! with thin sheets and 288 % over it with thick surfaces. Both couplings
+//! are compared with a thick-wall reference in the next section.
 //!
 //! *Couplings below 10 aF, many reported by `pex` alone, the rest many
 //! times Magic's: range.* The dense solve gives every pair of conductors a
@@ -87,6 +88,64 @@
 //! capacitances are taken from its `.ext` file; and 8.3.683 writes the
 //! resistor of each of these two-port nets twice, so identical cards are
 //! counted once.
+//!
+//! # The two disputed couplings against a reference
+//!
+//! **The geometry is cut down**: each case is its two nets alone, with the
+//! lines 1 µm long instead of 10 µm (`fixtures/magic-pair.gds`,
+//! `magic-crossing.gds`, same widths, gap, layers and pins). A 10 µm thick
+//! solve in the slabs is too slow to refine. Magic and `pex` are both run on
+//! these files.
+//!
+//! **Reference**: `pex` with thick walls in the slabs of the stack, over the
+//! grounded substrate, default integral tolerance. The meshes, as largest
+//! panel (µm) / halvings at the edges, are 0.5/0, then 0.25/0 to 0.25/5.
+//! The first three (20, 56, 176 panels) are solved both in the slabs and in
+//! a uniform dielectric of 3.9; the ratio of the two couplings differs by at
+//! most 0.05 % between them. All seven are solved in the uniform dielectric.
+//! The reference is that ratio on the 176-panel mesh times the limit of the
+//! uniform series, extrapolated from its levels up to 0.25/4 (1184 panels).
+//! The error is twice the extrapolated step plus the spread of the ratio,
+//! times the limit. The 0.25/5 level (1712 panels) is left out of the
+//! extrapolation and falls between its last level and its limit.
+//!
+//! | coupling, aF | pair `cpa-cpb` | crossing `xa-xb` |
+//! |---|---|---|
+//! | reference | 128.4 ± 0.4 | 73.2 ± 0.2 |
+//! | Magic | 48.9 (-62 %) | 29.4 (-60 %) |
+//! | `pex`, thick, uniform 3.9, finest | 112.5 (-12 %) | 64.1 (-12 %) |
+//! | `pex`, thin sheets in the slabs, refined | 35.9 (-72 %) | 20.3 (-72 %) |
+//! | `pex`, thin sheets in the slabs, primary | 32.0 (-75 %) | 18.5 (-75 %) |
+//!
+//! | difference of `pex` from the reference, aF | pair | crossing |
+//! |---|---|---|
+//! | no side walls (refined thin sheets - reference) | -92.5 | -53.0 |
+//! | coarse thin mesh (primary - refined thin) | -3.9 | -1.8 |
+//! | permittivities replaced by 3.9 (uniform, finest - reference) | -15.9 | -9.1 |
+//!
+//! For `pex`, then, the metal thickness is most of the answer and the
+//! permittivities of the stack a further 12 %. The reference is not a
+//! measurement: it has the stack's simplifications (flat films, square
+//! metal corners, no conformal dielectric), which its error does not cover.
+//!
+//! **Magic's difference, -79.5 aF on the pair and -43.8 aF on the crossing,
+//! is unexplained.** It is far beyond the reference error. The one known
+//! difference in model is that Magic applies fitted rules instead of solving
+//! the field, and how much of the gap comes from the form of the rules, their
+//! fitted values or the stack behind them was not determined. A hand estimate points the same way
+//! for the pair: its two facing side walls alone, as a plane capacitor of
+//! 1 by 0.36 µm, 0.2 µm apart, in εᵣ 4.5, hold 71.7 aF, above Magic's 48.9.
+//! Magic's technology file was not read, so what its rules assume there is
+//! not known. Its pair coupling is 48.89 aF per µm at 1, 2, 5 and 10 µm; its
+//! crossing coupling is 29.4, 39.9, 46.9 and 49.2 aF at those lengths.
+//!
+//! Reproduce with
+//! `PDK_ROOT=$HOME/.ciel python3 scripts/magic-reference.py short --work <empty dir>`
+//! after `cargo build --release -p pex`, and print every level with
+//! `python3 scripts/magic-reference.py short-table`. The test recomputes the
+//! reference from the recorded series, and repeats the primary run, the
+//! coarsest thick one and one uniform one of each case. The length series of
+//! Magic is not recorded in the fixture.
 //!
 //! # What holds the numbers, and the negative control
 //!
@@ -323,13 +382,24 @@ fn extract(stackup: &Path, label: &str) -> Numbers {
     let options = reference["pex"]["runs"]["primary"]["options"]
         .as_str()
         .unwrap();
+    run_pex(
+        "magic-layout.gds",
+        "magic-map.json",
+        stackup,
+        options,
+        label,
+    )
+}
+
+/// Runs the `pex` command on a committed layout.
+fn run_pex(layout: &str, map: &str, stackup: &Path, options: &str, label: &str) -> Numbers {
     let summary =
         std::env::temp_dir().join(format!("pex-magic-{}-{label}.json", std::process::id()));
     let output = Command::new(env!("CARGO_BIN_EXE_pex"))
         .arg("--layout")
-        .arg(fixture("magic-layout.gds"))
+        .arg(fixture(layout))
         .arg("--layer-map")
-        .arg(fixture("magic-map.json"))
+        .arg(fixture(map))
         .arg("--stackup")
         .arg(stackup)
         .arg("--json")
@@ -385,4 +455,132 @@ fn raising_met1_is_caught_by_the_recorded_values() {
     // The bounds against Magic alone do not see it.
     let magic = Numbers::recorded(&reference["magic"]);
     assert_eq!(numbers.outside(&magic), Vec::<String>::new());
+}
+
+/// Meshes solved in a uniform dielectric (`uniform_0` …), and how many of
+/// them, from the coarsest, also in the slabs of the stack (`thick_0` …).
+const UNIFORM_LEVELS: usize = 7;
+const THICK_LEVELS: usize = 3;
+
+/// Bounds on `(x - reference) / reference`.
+type Bounds = (f64, f64);
+
+/// The cut-down cases: the name, the disputed pair, and the bounds of its
+/// coupling for Magic, the primary run (thin sheets), the refined thin
+/// sheets and the finest thick solve in the uniform dielectric.
+const SHORT: [(&str, &str, [Bounds; 4]); 2] = [
+    (
+        "pair",
+        "cpa-cpb",
+        [
+            (-0.63, -0.61),
+            (-0.76, -0.74),
+            (-0.73, -0.71),
+            (-0.13, -0.12),
+        ],
+    ),
+    (
+        "crossing",
+        "xa-xb",
+        [
+            (-0.61, -0.59),
+            (-0.76, -0.74),
+            (-0.73, -0.71),
+            (-0.13, -0.12),
+        ],
+    ),
+];
+
+fn coupling(run: &Value, pair: &str) -> f64 {
+    run["coupling_capacitance_af"][pair].as_f64().unwrap()
+}
+
+/// The limit of a series from its last two changes, taken as geometric.
+fn extrapolate(values: &[f64]) -> f64 {
+    let n = values.len();
+    let (first, last) = (values[n - 2] - values[n - 3], values[n - 1] - values[n - 2]);
+    let ratio = last / first;
+    assert!(ratio > 0.0 && ratio < 0.75, "no convergence: {values:?}");
+    values[n - 1] + last * ratio / (1.0 - ratio)
+}
+
+#[test]
+fn the_recorded_reference_follows_from_its_refinement_series() {
+    let reference = reference();
+    for (name, pair, bounds) in SHORT {
+        let case = &reference["short"][name];
+        let runs = &case["pex"]["runs"];
+        let at = |run: String| coupling(&runs[run], pair);
+        let uniform: Vec<f64> = (0..UNIFORM_LEVELS)
+            .map(|i| at(format!("uniform_{i}")))
+            .collect();
+        let ratios: Vec<f64> = (0..THICK_LEVELS)
+            .map(|i| at(format!("thick_{i}")) / uniform[i])
+            .collect();
+        let spread = ratios.iter().copied().fold(f64::MIN, f64::max)
+            - ratios.iter().copied().fold(f64::MAX, f64::min);
+        assert!(spread < 1e-3, "{name}: {ratios:?}");
+
+        let used = &uniform[..UNIFORM_LEVELS - 1];
+        let limit = extrapolate(used);
+        let left = (limit - used[used.len() - 1]).abs();
+        let value = ratios[THICK_LEVELS - 1] * limit;
+        let error = 2.0 * ratios[THICK_LEVELS - 1] * left + limit * spread;
+        for (key, expected) in [("value_af", value), ("error_af", error)] {
+            let recorded = case["reference"][key].as_f64().unwrap();
+            assert!((recorded - expected).abs() < 1e-9 * value, "{name} {key}");
+        }
+        assert!(error < 0.01 * value, "{name}: {error} of {value}");
+
+        // Controls of the extrapolation: the finer level left out of it lies
+        // within its last step, and one level fewer gives the same limit.
+        assert!((uniform[UNIFORM_LEVELS - 1] - limit).abs() < left);
+        assert!((extrapolate(&used[..used.len() - 1]) - limit).abs() < left);
+
+        let finest_uniform = &runs[format!("uniform_{}", UNIFORM_LEVELS - 1)];
+        for (run, (low, high)) in [
+            &case["magic"],
+            &runs["primary"],
+            &runs["thin"],
+            finest_uniform,
+        ]
+        .into_iter()
+        .zip(bounds)
+        {
+            let difference = coupling(run, pair) / value - 1.0;
+            println!("{name}: {difference:+.3}");
+            assert!((low..=high).contains(&difference), "{name}: {difference}");
+            // Each difference is well beyond the reference error.
+            assert!((coupling(run, pair) - value).abs() > 5.0 * error);
+        }
+    }
+
+    // The hand estimate of the pair: the facing side walls alone, as a plane
+    // capacitor of 1 by 0.36 um, 0.2 um apart, in the permittivity of 4.5.
+    let walls_af = 8.854_187_8e-12 * 4.5 * 1e-6 * 0.36e-6 / 0.2e-6 * 1e18;
+    let pair = &reference["short"]["pair"];
+    assert!(coupling(&pair["magic"], "cpa-cpb") < walls_af);
+    assert!(walls_af < pair["reference"]["value_af"].as_f64().unwrap());
+}
+
+#[test]
+fn pex_holds_to_the_cut_down_cases() {
+    let reference = reference();
+    for (name, _, _) in SHORT {
+        for run in ["primary", "thick_0", "uniform_2"] {
+            let recorded = &reference["short"][name]["pex"]["runs"][run];
+            let numbers = run_pex(
+                &format!("magic-{name}.gds"),
+                &format!("magic-{name}-map.json"),
+                &fixture("sky130-stackup.toml"),
+                recorded["options"].as_str().unwrap(),
+                &format!("{name}-{run}"),
+            );
+            assert_eq!(
+                numbers.departures(&Numbers::recorded(recorded)),
+                Vec::<String>::new(),
+                "{name} {run}"
+            );
+        }
+    }
 }

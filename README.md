@@ -282,9 +282,13 @@ their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
 calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
 1.7 % lower except on the net with vias, 4.1 % lower, and total capacitances 5 to 36 % lower, mostly because thin sheets
 have no side walls. The coupling of two parallel lines is 23 % lower and
-that of a crossing 92 % higher, which no stated model difference accounts
-for (#179); couplings below 10 aF, several of which Magic does not report,
-differ by up to two orders of magnitude. Magic uses fitted rules, so this
+that of a crossing 92 % higher. Couplings below 10 aF, several of which
+Magic does not report, differ by up to two orders of magnitude. On the two
+larger cases cut down to 1 µm lines, `pex` with thick walls in the slabs
+gives 2.5 to 2.6 times Magic's coupling; the missing side walls and the
+uniform permittivity account for what the other `pex` runs differ from
+that, and Magic's 60 to 62 % shortfall is unexplained. Magic uses fitted
+rules, so this
 is a plausibility check and not an accuracy figure. A second test raises
 met1 by 0.1 µm, which the recorded values catch and the wide bounds
 against Magic do not.

@@ -50,8 +50,9 @@ Not yet on `main`, although the README names them:
   programs the tests call today are ngspice, for the written subcircuits,
   and OpenSTA, for the written SPEF file. One layout on a SKY130 stackup is
   held to a committed run beside Magic (#175, `pex/tests/magic.rs`), with
-  thin sheets in the slabs; thick walls there do not converge (#178) and two
-  couplings' differences are unexplained (#179). The field solutions of
+  thin sheets in the slabs; on two couplings cut down to 1 µm, Magic is
+  60 to 62 % under a thick-wall `pex` reference, unexplained. The field
+  solutions of
   `geode-fem` for thick wires, a pair over a ground plane in one and in
   two dielectrics and a pair crossing on two layers, are a committed
   reference the capacitance solve is held to (#91,
