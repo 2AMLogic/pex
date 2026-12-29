@@ -225,7 +225,7 @@ impl StratifiedMedium {
     }
 
     /// Whether no region conducts.
-    pub(super) fn is_lossless(&self) -> bool {
+    pub(crate) fn is_lossless(&self) -> bool {
         self.sigma.iter().all(|&sigma| sigma == 0.0)
     }
 

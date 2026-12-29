@@ -3824,6 +3824,17 @@ fn lossy_guarded_plate_meets_the_series_admittance_under_refinement() {
         assert!(against_drawn < 0.01, "{what}: {against_drawn:e}");
         let excess = against_drawn / (2.0 * GUARDED_GAP / GUARDED_WIDTH);
         assert!((0.5..1.5).contains(&excess), "{what}: {excess}");
+        // `G` on its own, which the complex error hides where `ωC` is far
+        // larger. It rises as ω² from zero and levels off at a nonzero
+        // plateau above relaxation.
+        let conductance = series_admittance(effective, omega, &slabs)[0];
+        let error = relative_error(current[0], conductance);
+        eprintln!(
+            "lossy guarded plate at {what}: G = {:.6e} S against {conductance:.6e} S, relative \
+             error {error:.3e}",
+            current[0]
+        );
+        assert!(error < 2e-3, "{what}: {error:e}");
         finest.push((omega, current));
     }
 
