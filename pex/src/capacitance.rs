@@ -714,7 +714,8 @@ pub mod windowed;
 pub use admittance::{solve_admittance, solve_admittance_charges, Admittance, AdmittanceCharges};
 pub use stratified::{solve_stratified, Backside, StratifiedMedium};
 pub use windowed::{
-    solve_windowed, solve_windowed_stratified, Asymmetry, WindowControl, WindowError, Windowed,
+    solve_windowed, solve_windowed_admittance, solve_windowed_stratified, Asymmetry, WindowControl,
+    WindowError, Windowed, WindowedAdmittance,
 };
 
 use std::cmp::Ordering;

@@ -3,8 +3,12 @@
 //! [`solve_windowed`] (one dielectric, as [`solve`](super::solve)) and
 //! [`solve_windowed_stratified`] (dielectric slabs, as
 //! [`solve_stratified`](super::solve_stratified)) assemble the Maxwell
-//! matrix of a [`PanelMesh`] from many small dense solves. There is no
-//! windowed form of [`solve_admittance`](super::solve_admittance).
+//! matrix of a [`PanelMesh`] from many small dense solves.
+//! [`solve_windowed_admittance`] does the same for the complex admittance
+//! of [`solve_admittance`](super::solve_admittance) over
+//! [conducting slabs](#conducting-slabs); what follows up to there is said
+//! of the electrostatic solve and holds for both unless that section says
+//! otherwise.
 //!
 //! # Method
 //!
@@ -218,6 +222,90 @@
 //! result is a dense matrix over conductors. The only runtime claimed is
 //! the measured one of [Threads](#threads).
 //!
+//! # Conducting slabs
+//!
+//! [`solve_windowed_admittance`] solves `Y = G + jω C_eff` at one frequency.
+//! The sections, the windows, the halo, the floating metal and the threads
+//! are those above. Each window is one complex `L D Lᵀ` solve, at most 5792
+//! panels, and `P̃` is complex symmetric, so reciprocity gives the row of a
+//! section from the section's excitation as before. `G` and `C_eff` are each
+//! the mean of their two estimates, and the pairs listed in
+//! [`WindowedAdmittance::dropped`] read zero in both. With no conductivity,
+//! or at zero frequency, the solve is [`solve_windowed_stratified`] and `G`
+//! is zero.
+//!
+//! *Invariants.* The entries carry no sign rule, as in the dense solve. The
+//! assembled `C_eff` must be positive definite and `G` positive
+//! semidefinite under the checks of the
+//! [dense solve](super::admittance#reciprocity-and-passivity), or the solve
+//! is a [`WindowError::NotPassive`]. Each window is passive; a matrix
+//! assembled from windows that drop couplings need not be. Nothing is
+//! clamped. It happens to `G` where the metal is *raised* off a conducting
+//! substrate: every wire then couples to every other through it with one
+//! sign, and a short halo cuts that dense matrix to a band that is not
+//! semidefinite. Widen the halo.
+//!
+//! *Memory.* Two doubles for each pair of panels of a window, 512 MiB at
+//! the limit, on each thread.
+//!
+//! *Error against the halo.* `cargo test --release -p pex --test
+//! windowed_narrowband -- --nocapture` prints the figures. Nine wires 4 µm
+//! long and 1 µm wide at a pitch of 2 µm, 0.4 µm thick, resting on 10 S/m
+//! silicon (ε_r 11.9) under 3 µm of oxide (ε_r 3.9) and air (162 panels of
+//! at most 1 µm, thick surfaces, default [`SolveControl`]), each wire whole.
+//! The error is the largest `|Y_w[i][j] − Y_d[i][j]| / √(|Y_d[i][i]|
+//! |Y_d[j][j]|)` against the dense solve of the same mesh, dropped pairs
+//! included. `x = σ / (ω ε_si)` is 15 at 1 GHz and 0.15 at 100 GHz. The
+//! wires span 17 µm across the bus.
+//!
+//! | Substrate | `x` | `halo_um` 1.5 | 3.5 | 7.5 |
+//! |-----------|-----|---------------|-----|-----|
+//! | 4 µm, grounded backside | 15 | 2.60e-2 | 6.81e-3 | 6.29e-4 |
+//! | 4 µm, grounded backside | 0.15 | 3.59e-2 | 1.11e-2 | 1.79e-3 |
+//! | 40 µm, grounded backside | 15 | 6.16e-2 | 3.22e-2 | 1.45e-2 |
+//! | 40 µm, grounded backside | 0.15 | 6.72e-2 | 3.35e-2 | 1.45e-2 |
+//! | 4 µm, open backside | 15 | 1.22e-1 | 7.59e-2 | 4.73e-2 |
+//! | 4 µm, open backside | 0.15 | 9.94e-2 | 5.61e-2 | 2.78e-2 |
+//!
+//! *How the halo must grow.* The quasi-static field depends on conductivity
+//! and frequency through `x` alone: ten times both leaves `C_eff` unchanged
+//! and makes `G` ten times larger (tested). What sets the halo is first the
+//! reference under the substrate. Over a grounded backside 4 µm down, a halo
+//! of 7.5 µm, about twice that depth, brings the error under 2e-3; with the
+//! backside 10 times deeper the same halo leaves 1.5e-2, and with no
+//! backside contact 3e-2 to 5e-2. So the halo must grow with the depth to
+//! the nearest ground, and over a substrate with none there is no short
+//! halo to rely on. `x` matters less in these figures: over the shallow
+//! grounded substrate the error at 7.5 µm is three times smaller at `x` = 15
+//! than at 0.15, the substrate tending to a ground plane as `x` grows; over
+//! the open one it is 1.7 times *larger* at `x` = 15. Nothing outside these
+//! geometries, depths and `x` is claimed: to choose a halo, widen it until
+//! the result stops moving.
+//!
+//! *The network* is refused where the join finds a branch below zero. The
+//! join sees only the branches that are kept: a pair the halo drops has
+//! none, so a windowed extraction can succeed where the dense one is refused
+//! for that pair. Of the nine wires above with a port at each end, over the
+//! shallow grounded substrate at 10 GHz, the dense network is refused for
+//! the conductance between the two end wires, 16 µm apart. And on
+//! the open substrate a truncated solve can produce one at a halo that a
+//! narrower or full one does not: see the errors of
+//! [`rc`](crate::rc#errors).
+//!
+//! *Above the dense limit.* `cargo test --release -p pex --test
+//! windowed_narrowband -- --ignored --nocapture` extracts 340 of these wires
+//! over the grounded substrate: 6120 panels, above the 5792 of one complex
+//! solve, in 340 windows of at most 82, with a halo of 3.5 µm, each wire
+//! whole and four threads, giving 340 nets and 25404 elements. The self
+//! `G` and `C_eff` of the middle net are within 6.0e-5 and 2.6e-4 of those
+//! of the middle of nine such wires solved densely. Measured on 2026-12-29
+//! with rustc 1.100.0 on a host of 16 vCPUs (8 cores, Intel Xeon Platinum
+//! 8488C, Linux 7.0.0) under other work, load average 40 to 60, under
+//! `/usr/bin/time -v`: 240.8 s wall time and a peak resident set of
+//! 26,496 kB; an earlier run of the same extraction took 275.6 s at 26,740
+//! kB. Both runs used little more than one core of CPU (133% and 115%), so
+//! these are times of a loaded host, not a benchmark.
+//!
 //! # Error against the halo
 //!
 //! `cargo test --release -p pex --test windowed -- --nocapture` prints the
@@ -269,10 +357,14 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use std::cell::Cell;
 
+use super::admittance::{
+    assembled_complex, not_passive, permittivities, Complex, MAX_COMPLEX_PANELS,
+};
+use super::stratified::Scalar;
 use super::{
-    assembled, refined, stratified, substitute, validated, Boundary, Eliminated, Facet, Medium,
-    PanelMesh, Rules, SolveControl, SolveError, StratifiedMedium, BRANCH_FLOOR, EPSILON_0,
-    MAX_SOLVE_PANELS, MICROMETRE,
+    assembled, refined, stratified, substitute, substitute_ldl, validated, Admittance, Boundary,
+    Eliminated, Facet, Medium, PanelMesh, Rules, SolveControl, SolveError, StratifiedMedium,
+    BRANCH_FLOOR, EPSILON_0, MAX_SOLVE_PANELS, MICROMETRE,
 };
 
 /// How a mesh is divided into windows, and the threads that solve them.
@@ -378,6 +470,12 @@ pub enum WindowError {
         column: usize,
         value: f64,
     },
+    /// The assembled admittance of [`solve_windowed_admittance`] is not
+    /// passive, by the checks of the dense solve: with `conductance`, `G` is
+    /// not positive semidefinite and `value` is its failing pivot in
+    /// siemens, otherwise `C_eff` is not positive definite and `value` is in
+    /// farads.
+    NotPassive { conductance: bool, value: f64 },
 }
 
 impl fmt::Display for WindowError {
@@ -406,6 +504,22 @@ impl fmt::Display for WindowError {
                 f,
                 "windowed matrix has a positive entry {value:e} F between conductors {row} \
                  and {column}; refine the mesh or widen the halo"
+            ),
+            Self::NotPassive {
+                conductance: true,
+                value,
+            } => write!(
+                f,
+                "windowed conductance matrix is not positive semidefinite (pivot {value:e} S); \
+                 refine the mesh or widen the halo"
+            ),
+            Self::NotPassive {
+                conductance: false,
+                value,
+            } => write!(
+                f,
+                "windowed capacitance matrix is not positive definite (pivot {value:e} F); \
+                 refine the mesh or widen the halo"
             ),
         }
     }
@@ -476,6 +590,165 @@ pub fn solve_windowed_stratified(
         control,
         |_, _, _| {},
     )
+}
+
+/// Result of [`solve_windowed_admittance`]: `Y = G + jω C_eff` of a mesh
+/// solved window by window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowedAdmittance {
+    /// The conductors, the frequency and the two matrices, both symmetric,
+    /// as [`solve_admittance`](super::solve_admittance) holds them; the
+    /// conductors are in byte order, as [`Windowed::conductors`].
+    pub admittance: Admittance,
+    /// The control used.
+    pub control: WindowControl,
+    /// Number of windows solved, one for each section.
+    pub windows: usize,
+    /// Panels of the largest window.
+    pub largest_window: usize,
+    /// Whether every window held every panel, so nothing was dropped.
+    pub complete: bool,
+    /// The pairs whose coupling was dropped, as [`Windowed::dropped`]: both
+    /// `G` and `C_eff` read zero.
+    pub dropped: Vec<[usize; 2]>,
+    /// The largest disagreement of two estimates of one entry of `C_eff`, as
+    /// [`Windowed::asymmetry`], in farads.
+    pub capacitance_asymmetry: Option<Asymmetry>,
+    /// The same of `G`, in siemens, its `relative` the difference over `ω`
+    /// times the geometric mean of the two diagonal entries of `C_eff`.
+    /// `None` when `G` is zero for want of conduction or frequency.
+    pub conductance_asymmetry: Option<Asymmetry>,
+    /// As [`Windowed::cut_floating`].
+    pub cut_floating: Vec<String>,
+}
+
+impl WindowedAdmittance {
+    /// The pairs whose coupling was dropped, by ID, as
+    /// [`Windowed::dropped_pairs`].
+    pub fn dropped_pairs(&self) -> impl Iterator<Item = [&str; 2]> + '_ {
+        let conductors = &self.admittance.conductors;
+        self.dropped
+            .iter()
+            .map(move |&[a, b]| [conductors[a].as_str(), conductors[b].as_str()])
+    }
+}
+
+/// [`solve_admittance`](super::solve_admittance) window by window, as the
+/// [module documentation](self#conducting-slabs) describes: for a mesh above
+/// the limit of one complex dense solve. With no conductivity, or at zero
+/// frequency, this is [`solve_windowed_stratified`] with `G` exactly zero.
+///
+/// # Errors
+///
+/// As [`solve_windowed_stratified`]; a
+/// [`SolveError::InvalidFrequency`] as
+/// [`solve_admittance`](super::solve_admittance) raises it; a window above
+/// 5792 panels; and an assembled admittance that is not passive, a
+/// [`WindowError::NotPassive`].
+pub fn solve_windowed_admittance(
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    window: &WindowControl,
+    control: &SolveControl,
+) -> Result<WindowedAdmittance, WindowError> {
+    admittance_retaining(
+        &OrderedMesh::new(panels)?,
+        medium,
+        frequency_hz,
+        window,
+        control,
+        |_, _, _| {},
+    )
+}
+
+/// [`solve_windowed_admittance`] with `retain` given the complex charge of
+/// every panel of every window, `C̃ = C_eff − j G / ω`, as
+/// [`solve_retaining`] gives the real one.
+pub(crate) fn admittance_retaining(
+    mesh: &OrderedMesh<'_>,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    window: &WindowControl,
+    control: &SolveControl,
+    mut retain: impl FnMut(usize, usize, Complex),
+) -> Result<WindowedAdmittance, WindowError> {
+    let invalid = || WindowError::Solve {
+        conductor: None,
+        error: SolveError::InvalidFrequency(frequency_hz),
+    };
+    if !(frequency_hz.is_finite() && frequency_hz >= 0.0) {
+        return Err(invalid());
+    }
+    if frequency_hz == 0.0 || medium.is_lossless() {
+        let found = solve_retaining(
+            mesh,
+            &Dielectric::Stratified(medium),
+            window,
+            control,
+            |excited, panel, re| retain(excited, panel, Complex { re, im: 0.0 }),
+        )?;
+        let ports = found.conductors.len();
+        return Ok(WindowedAdmittance {
+            admittance: Admittance {
+                conductors: found.conductors,
+                frequency_hz,
+                conductance: vec![vec![0.0; ports]; ports],
+                capacitance: found.matrix,
+            },
+            control: found.control,
+            windows: found.windows,
+            largest_window: found.largest_window,
+            complete: found.complete,
+            dropped: found.dropped,
+            capacitance_asymmetry: found.asymmetry,
+            conductance_asymmetry: None,
+            cut_floating: found.cut_floating,
+        });
+    }
+    let omega = 2.0 * PI * frequency_hz;
+    let eps = permittivities(medium, omega).ok_or_else(invalid)?;
+    let found = windowed(
+        mesh,
+        window,
+        control,
+        medium.ground(),
+        1.0,
+        Some((medium, eps)),
+        retain,
+    )?;
+    let part = |of: &dyn Fn(Complex) -> f64| -> Vec<Vec<f64>> {
+        found
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|&c| of(c)).collect())
+            .collect()
+    };
+    let in_phase = part(&|c| c.re);
+    let (capacitance, capacitance_asymmetry) = combined(&in_phase, &found.shared);
+    let (conductance, conductance_asymmetry) =
+        combined_over(&part(&|c| -omega * c.im), &found.shared, |row, column| {
+            omega * in_phase[row][row].sqrt() * in_phase[column][column].sqrt()
+        });
+    if let Some((conductance, value)) = not_passive(&capacitance, &conductance, omega) {
+        return Err(WindowError::NotPassive { conductance, value });
+    }
+    Ok(WindowedAdmittance {
+        admittance: Admittance {
+            conductors: found.conductors,
+            frequency_hz,
+            conductance,
+            capacitance,
+        },
+        control: *window,
+        windows: found.windows,
+        largest_window: found.largest_window,
+        complete: found.complete,
+        dropped: found.dropped,
+        capacitance_asymmetry,
+        conductance_asymmetry,
+        cut_floating: found.cut_floating,
+    })
 }
 
 /// The canonical order shared by the window solves and the RC join.
@@ -588,7 +861,7 @@ pub(crate) fn solve_retaining(
                     return Err(whole(SolveError::InvalidGroundPlane(z_um)));
                 }
             };
-            windowed(
+            lossless(
                 mesh,
                 window,
                 control,
@@ -607,7 +880,7 @@ pub(crate) fn solve_retaining(
                 &insulating
             };
             if medium.bounds.is_empty() {
-                return windowed(
+                return lossless(
                     mesh,
                     window,
                     control,
@@ -617,13 +890,14 @@ pub(crate) fn solve_retaining(
                     retain,
                 );
             }
-            windowed(
+            let eps = medium.regions().map(|(epsilon_r, _)| epsilon_r).collect();
+            lossless(
                 mesh,
                 window,
                 control,
                 medium.ground,
                 1.0,
-                Some(medium),
+                Some((medium, eps)),
                 retain,
             )
         }
@@ -668,19 +942,97 @@ struct Oversized {
     panels: usize,
 }
 
+/// What the two solves differ in: the `f64` of an electrostatic window and
+/// the [`Complex`] of one over conducting slabs.
+trait WindowScalar: Scalar + Send + Sync {
+    /// The panels of the largest window.
+    const LIMIT: usize;
+
+    /// The potential matrix of a window, factored.
+    fn assemble(
+        setting: &Setting<'_, Self>,
+        held: &[Facet],
+        below: &[Facet],
+        kernel: &mut Option<stratified::Kernel<'_, Self>>,
+    ) -> Result<(Vec<Self>, Vec<Self>), SolveError>;
+
+    /// The triangular substitution of the factor of [`Self::assemble`].
+    fn back(matrix: &[Self], diagonal: &[Self], rhs: &[Self]) -> Vec<Self>;
+
+    /// The charge of the density `self` on a panel of `area`, `scale` being
+    /// that of a unit density on a unit area.
+    fn charge_on(self, scale: f64, area: f64) -> Self;
+}
+
+impl WindowScalar for f64 {
+    const LIMIT: usize = MAX_SOLVE_PANELS;
+
+    fn assemble(
+        setting: &Setting<'_, Self>,
+        held: &[Facet],
+        below: &[Facet],
+        kernel: &mut Option<stratified::Kernel<'_, Self>>,
+    ) -> Result<(Vec<Self>, Vec<Self>), SolveError> {
+        assembled(
+            held,
+            below,
+            setting.ground,
+            kernel,
+            &setting.rules,
+            setting.control,
+        )
+    }
+
+    fn back(matrix: &[Self], diagonal: &[Self], rhs: &[Self]) -> Vec<Self> {
+        substitute(matrix, diagonal, rhs.len(), rhs)
+    }
+
+    fn charge_on(self, scale: f64, area: f64) -> Self {
+        scale * self * area
+    }
+}
+
+impl WindowScalar for Complex {
+    const LIMIT: usize = MAX_COMPLEX_PANELS;
+
+    fn assemble(
+        setting: &Setting<'_, Self>,
+        held: &[Facet],
+        _below: &[Facet],
+        kernel: &mut Option<stratified::Kernel<'_, Self>>,
+    ) -> Result<(Vec<Self>, Vec<Self>), SolveError> {
+        // A complex solve is always over slabs, whose kernel holds the
+        // ground plane: there are no mirror images to subtract.
+        let kernel = kernel.as_mut().expect("a complex solve has slabs");
+        assembled_complex(held, kernel, &setting.rules, setting.control)
+    }
+
+    fn back(matrix: &[Self], diagonal: &[Self], rhs: &[Self]) -> Vec<Self> {
+        substitute_ldl(matrix, diagonal, rhs.len(), rhs)
+    }
+
+    fn charge_on(self, scale: f64, area: f64) -> Self {
+        self * (scale * area)
+    }
+}
+
+/// The dielectric slabs of a windowed solve and the permittivity of each of
+/// their regions, relative to vacuum.
+type Layered<'a, T> = Option<(&'a StratifiedMedium, Vec<T>)>;
+
 /// A factored window: its panels, their facets, the potential
 /// matrix with the diagonal of its factor, and its floating conductors,
 /// eliminated against that factor. Shared read-only by the sections of
 /// its run while each is solved.
-struct Factored {
+struct Factored<T> {
     held: Vec<Facet>,
-    matrix: Vec<f64>,
-    diagonal: Vec<f64>,
-    eliminated: Option<Eliminated<f64>>,
+    matrix: Vec<T>,
+    diagonal: Vec<T>,
+    eliminated: Option<Eliminated<T>>,
 }
 
 /// What every window of one solve is factored and solved with.
-struct Setting<'a> {
+struct Setting<'a, T> {
     /// The mesh, for the names of its conductors.
     panels: &'a PanelMesh,
     /// Input conductor indices in ID order.
@@ -700,19 +1052,20 @@ struct Setting<'a> {
     floating: &'a [(usize, Vec<usize>)],
     control: &'a SolveControl,
     ground: Option<f64>,
-    layered: Option<&'a StratifiedMedium>,
+    layered: Layered<'a, T>,
     /// The charge of a unit density on a unit area.
     scale: f64,
     rules: Rules,
 }
 
-impl Setting<'_> {
+impl<T: WindowScalar> Setting<'_, T> {
     /// A kernel of the dielectric slabs, with the caches of one thread.
     /// Its entries are determined by their keys, so every thread's kernel
     /// gives the same integrals.
-    fn kernel(&self) -> Option<stratified::Kernel<'_, f64>> {
+    fn kernel(&self) -> Option<stratified::Kernel<'_, T>> {
         self.layered
-            .map(|medium| stratified::Kernel::lossless(medium, self.ordered))
+            .as_ref()
+            .map(|(medium, eps)| stratified::Kernel::new(medium, eps.clone(), self.ordered))
     }
 
     /// `error` of the window of `section`: its panel indices turned into
@@ -730,8 +1083,8 @@ impl Setting<'_> {
     fn factor(
         &self,
         section: &Section,
-        kernel: &mut Option<stratified::Kernel<'_, f64>>,
-    ) -> Result<Factored, WindowError> {
+        kernel: &mut Option<stratified::Kernel<'_, T>>,
+    ) -> Result<Factored<T>, WindowError> {
         let held: Vec<Facet> = section
             .window
             .iter()
@@ -746,15 +1099,8 @@ impl Setting<'_> {
                 .map(|&p| self.mirrored[p].clone())
                 .collect()
         };
-        let (matrix, diagonal) = assembled(
-            &held,
-            &below,
-            self.ground,
-            kernel,
-            &self.rules,
-            self.control,
-        )
-        .map_err(|error| self.failed(section, error))?;
+        let (matrix, diagonal) = T::assemble(self, &held, &below, kernel)
+            .map_err(|error| self.failed(section, error))?;
         let areas: Vec<f64> = held.iter().map(|facet| facet.area).collect();
         // The floating conductors of the window through the panels it
         // holds of each.
@@ -775,9 +1121,9 @@ impl Setting<'_> {
         let eliminated = if groups.is_empty() {
             None
         } else {
-            let mut solve = |rhs: Vec<f64>, excited: usize| {
+            let mut solve = |rhs: Vec<T>, excited: usize| {
                 refined(&matrix, &held, &rhs, self.control, excited, None, |rhs| {
-                    substitute(&matrix, &diagonal, held.len(), rhs)
+                    T::back(&matrix, &diagonal, rhs)
                 })
             };
             Some(
@@ -796,17 +1142,17 @@ impl Setting<'_> {
     /// The charge of every panel of the window of `section`, in its
     /// canonical order, with the section alone at one volt and the floating
     /// metal of the window left to float.
-    fn charges(&self, factored: &Factored, section: &Section) -> Result<Vec<f64>, WindowError> {
+    fn charges(&self, factored: &Factored<T>, section: &Section) -> Result<Vec<T>, WindowError> {
         let Factored {
             held,
             matrix,
             diagonal,
             eliminated,
         } = factored;
-        let mut rhs = vec![0.0; held.len()];
+        let mut rhs = vec![T::ZERO; held.len()];
         for panel in &section.panels {
             if let Ok(local) = section.window.binary_search(panel) {
-                rhs[local] = held[local].area;
+                rhs[local] = T::ONE * held[local].area;
             }
         }
         let density = refined(
@@ -816,21 +1162,21 @@ impl Setting<'_> {
             self.control,
             self.conductors[section.conductor],
             eliminated.as_ref(),
-            |rhs| substitute(matrix, diagonal, held.len(), rhs),
+            |rhs| T::back(matrix, diagonal, rhs),
         )
         .map_err(|error| self.failed(section, error))?;
         Ok(density
             .iter()
             .zip(held.iter())
-            .map(|(x, facet)| self.scale * x * facet.area)
+            .map(|(&x, facet)| x.charge_on(self.scale, facet.area))
             .collect())
     }
 }
 
 /// Where the charge of every window goes, in the order of the sections.
-struct Shares<'a, R: FnMut(usize, usize, f64)> {
+struct Shares<'a, T, R: FnMut(usize, usize, T)> {
     /// The row of each conductor, summed over its sections.
-    rows: Vec<Vec<f64>>,
+    rows: Vec<Vec<T>>,
     /// The pairs of conductors that shared a window.
     shared: BTreeSet<[usize; 2]>,
     /// The floating conductors a window held only in part.
@@ -838,9 +1184,9 @@ struct Shares<'a, R: FnMut(usize, usize, f64)> {
     retain: &'a mut R,
 }
 
-impl<R: FnMut(usize, usize, f64)> Shares<'_, R> {
+impl<T: WindowScalar, R: FnMut(usize, usize, T)> Shares<'_, T, R> {
     /// Names the floating conductors a window holds only in part.
-    fn cut(&mut self, setting: &Setting<'_>, window: &[usize]) {
+    fn cut(&mut self, setting: &Setting<'_, T>, window: &[usize]) {
         for rank in cut_in(window, setting.floating) {
             let conductor = setting.conductors[rank];
             self.cut
@@ -850,7 +1196,7 @@ impl<R: FnMut(usize, usize, f64)> Shares<'_, R> {
 
     /// Files the charges of the panels of a solved window: the row of its
     /// section, the pairs that shared the window, and the join.
-    fn file(&mut self, setting: &Setting<'_>, section: &Section, charges: &[f64]) {
+    fn file(&mut self, setting: &Setting<'_, T>, section: &Section, charges: &[T]) {
         let conductor = setting.conductors[section.conductor];
         let row = setting.rows_of[section.conductor].expect("a section is of a held conductor");
         for (&panel, &charge) in section.window.iter().zip(charges) {
@@ -858,7 +1204,7 @@ impl<R: FnMut(usize, usize, f64)> Shares<'_, R> {
             // A floating conductor takes the charge it takes, which no
             // row holds; its panels still give it to the join.
             if let Some(column) = setting.rows_of[other] {
-                self.rows[row][column] += charge;
+                self.rows[row][column] = self.rows[row][column] + charge;
                 if column != row {
                     self.shared.insert([row.min(column), row.max(column)]);
                 }
@@ -898,11 +1244,11 @@ fn runs(sections: &[Section]) -> Vec<(usize, usize)> {
 
 /// Solves the windows in the order of the sections on the calling thread,
 /// each run factored once and its sections filed as each is solved.
-fn in_order(
-    setting: &Setting<'_>,
+fn in_order<T: WindowScalar>(
+    setting: &Setting<'_, T>,
     sections: &[Section],
     runs: &[(usize, usize)],
-    shares: &mut Shares<'_, impl FnMut(usize, usize, f64)>,
+    shares: &mut Shares<'_, T, impl FnMut(usize, usize, T)>,
 ) -> Result<(), WindowError> {
     let mut kernel = setting.kernel();
     for &(start, end) in runs {
@@ -929,15 +1275,15 @@ thread_local! {
 /// that fails keeps its error in its place, so the error returned is that
 /// of the first failing section in that order. A thread that cannot be
 /// started leaves its windows to the others.
-fn on_threads(
-    setting: &Setting<'_>,
+fn on_threads<T: WindowScalar>(
+    setting: &Setting<'_, T>,
     sections: &[Section],
     runs: &[(usize, usize)],
     threads: usize,
-    shares: &mut Shares<'_, impl FnMut(usize, usize, f64)>,
+    shares: &mut Shares<'_, T, impl FnMut(usize, usize, T)>,
 ) -> Result<(), WindowError> {
     let next = AtomicUsize::new(0);
-    let mut results: Vec<OnceLock<Result<Vec<f64>, WindowError>>> =
+    let mut results: Vec<OnceLock<Result<Vec<T>, WindowError>>> =
         sections.iter().map(|_| OnceLock::new()).collect();
     let work = || {
         let mut kernel = setting.kernel();
@@ -1019,15 +1365,28 @@ fn of_input(error: SolveError, input_panel: impl Fn(usize) -> usize) -> SolveErr
     }
 }
 
-fn windowed(
+/// The rows of a windowed solve before they are combined, and what every
+/// result reports.
+struct Assembled<T> {
+    conductors: Vec<String>,
+    rows: Vec<Vec<T>>,
+    shared: BTreeSet<[usize; 2]>,
+    dropped: Vec<[usize; 2]>,
+    complete: bool,
+    windows: usize,
+    largest_window: usize,
+    cut_floating: Vec<String>,
+}
+
+fn windowed<T: WindowScalar>(
     mesh: &OrderedMesh<'_>,
     window: &WindowControl,
     control: &SolveControl,
     ground: Option<f64>,
     epsilon_scale: f64,
-    layered: Option<&StratifiedMedium>,
-    mut retain: impl FnMut(usize, usize, f64),
-) -> Result<Windowed, WindowError> {
+    layered: Layered<'_, T>,
+    mut retain: impl FnMut(usize, usize, T),
+) -> Result<Assembled<T>, WindowError> {
     if window.halo_um.is_nan() || window.halo_um < 0.0 {
         return Err(WindowError::InvalidHalo(window.halo_um));
     }
@@ -1041,13 +1400,17 @@ fn windowed(
         held: rows_of,
         panel_order: input,
     } = mesh;
-    let (facets, images) =
-        validated(panels, control, ground, layered, usize::MAX).map_err(|error| {
-            WindowError::Solve {
-                conductor: None,
-                error,
-            }
-        })?;
+    let (facets, images) = validated(
+        panels,
+        control,
+        ground,
+        layered.as_ref().map(|&(medium, _)| medium),
+        usize::MAX,
+    )
+    .map_err(|error| WindowError::Solve {
+        conductor: None,
+        error,
+    })?;
 
     let owner: Vec<usize> = input
         .iter()
@@ -1065,16 +1428,15 @@ fn windowed(
         .map(|r| (r, (0..ordered.len()).filter(|&p| owner[p] == r).collect()))
         .collect();
 
-    let sections =
-        sections(&ordered, &owner, rows_of, window, MAX_SOLVE_PANELS).map_err(|over| {
-            WindowError::Solve {
-                conductor: Some(panels.conductors[input_conductors[over.conductor]].clone()),
-                error: SolveError::TooManyPanels {
-                    panels: over.panels,
-                    limit: MAX_SOLVE_PANELS,
-                },
-            }
-        })?;
+    let sections = sections(&ordered, &owner, rows_of, window, T::LIMIT).map_err(|over| {
+        WindowError::Solve {
+            conductor: Some(panels.conductors[input_conductors[over.conductor]].clone()),
+            error: SolveError::TooManyPanels {
+                panels: over.panels,
+                limit: T::LIMIT,
+            },
+        }
+    })?;
 
     let count = input_conductors.len() - floating.len();
     let setting = Setting {
@@ -1096,7 +1458,7 @@ fn windowed(
     // Zero is one, and no more threads than runs of sections to solve.
     let threads = window.threads.max(1).min(runs.len().max(1));
     let mut shares = Shares {
-        rows: vec![vec![0.0; count]; count],
+        rows: vec![vec![T::ZERO; count]; count],
         shared: BTreeSet::new(),
         cut: BTreeSet::new(),
         retain: &mut retain,
@@ -1110,15 +1472,13 @@ fn windowed(
         rows, shared, cut, ..
     } = shares;
 
-    let (matrix, asymmetry) = combined(&rows, &shared);
-    check(&matrix)?;
     let conductors: Vec<String> = input_conductors
         .iter()
         .zip(rows_of.iter())
         .filter(|(_, row)| row.is_some())
         .map(|(&i, _)| panels.conductors[i].clone())
         .collect();
-    Ok(Windowed {
+    Ok(Assembled {
         dropped: (0..count)
             .flat_map(|i| (i + 1..count).map(move |j| [i, j]))
             .filter(|pair| !shared.contains(pair))
@@ -1126,11 +1486,44 @@ fn windowed(
         complete: sections.iter().all(|s| s.window.len() == ordered.len()),
         windows: sections.len(),
         largest_window: sections.iter().map(|s| s.window.len()).max().unwrap_or(0),
-        control: *window,
         conductors,
-        matrix,
-        asymmetry,
+        rows,
+        shared,
         cut_floating: cut.into_iter().collect(),
+    })
+}
+
+/// [`windowed`] of real permittivities, its rows combined and checked.
+fn lossless(
+    mesh: &OrderedMesh<'_>,
+    window: &WindowControl,
+    control: &SolveControl,
+    ground: Option<f64>,
+    epsilon_scale: f64,
+    layered: Layered<'_, f64>,
+    retain: impl FnMut(usize, usize, f64),
+) -> Result<Windowed, WindowError> {
+    let found = windowed(
+        mesh,
+        window,
+        control,
+        ground,
+        epsilon_scale,
+        layered,
+        retain,
+    )?;
+    let (matrix, asymmetry) = combined(&found.rows, &found.shared);
+    check(&matrix)?;
+    Ok(Windowed {
+        conductors: found.conductors,
+        matrix,
+        control: *window,
+        windows: found.windows,
+        largest_window: found.largest_window,
+        complete: found.complete,
+        dropped: found.dropped,
+        asymmetry,
+        cut_floating: found.cut_floating,
     })
 }
 
@@ -1204,6 +1597,18 @@ fn combined(
     rows: &[Vec<f64>],
     shared: &BTreeSet<[usize; 2]>,
 ) -> (Vec<Vec<f64>>, Option<Asymmetry>) {
+    // Root each diagonal first: their product can leave the range of f64.
+    combined_over(rows, shared, |row, column| {
+        rows[row][row].sqrt() * rows[column][column].sqrt()
+    })
+}
+
+/// [`combined`] with the disagreement of each pair taken over `scale` of it.
+fn combined_over(
+    rows: &[Vec<f64>],
+    shared: &BTreeSet<[usize; 2]>,
+    scale: impl Fn(usize, usize) -> f64,
+) -> (Vec<Vec<f64>>, Option<Asymmetry>) {
     let mut matrix = rows.to_vec();
     let mut worst: Option<Asymmetry> = None;
     for &[row, column] in shared {
@@ -1211,9 +1616,7 @@ fn combined(
         let mean = 0.5 * (from_row + from_column);
         matrix[row][column] = mean;
         matrix[column][row] = mean;
-        // Root each diagonal first: their product can leave the range of f64.
-        let relative =
-            (from_row - from_column).abs() / (rows[row][row].sqrt() * rows[column][column].sqrt());
+        let relative = (from_row - from_column).abs() / scale(row, column);
         if worst.is_none_or(|w| relative > w.relative) {
             worst = Some(Asymmetry {
                 row,

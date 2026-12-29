@@ -46,8 +46,8 @@
 //! no more than `--max-edge` micrometres, graded towards the edges
 //! `--edge-grading` times, and the sheets to cells no wider than
 //! `--max-cell` coordinate units; both are left unrefined by default. The
-//! capacitance is solved in one dense solve up to 8192 panels and, above
-//! them, window by window: every section of a net, a tile of `--section`
+//! capacitance is solved in one dense solve up to 8192 panels (5792 for the
+//! complex solve of `--frequency`) and, above them, window by window: every section of a net, a tile of `--section`
 //! micrometres, in a window of every panel within `--halo` micrometres of
 //! it. `--windowed` takes the windowed path below the limit too, so that
 //! the two can be compared; `--halo` and `--section` set its controls
@@ -169,11 +169,11 @@ OPTIONS:
     --temperature <C>      Scale every sheet and cut resistance of a layer with a temperature
                            coefficient to C degrees Celsius (as written by default)
     --frequency <Hz>       With --stratified: include the conductivity of the slabs at this
-                           frequency, one complex dense solve of at most 5792 panels; the
+                           frequency, a complex solve, windowed above 5792 panels; the
                            SPICE and JSON outputs carry the substrate conductances, which
                            --spef refuses. 0 is electrostatic, as without it
-    --windowed             Solve the capacitance window by window below 8192 panels too;
-                           above them it is windowed whatever is given
+    --windowed             Solve the capacitance window by window below 8192 panels too
+                           (5792 with --frequency); above them it is windowed anyway
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
     --section <um>         Side of the tiles that divide a net into sections (default 10;
                            inf leaves each net whole)
