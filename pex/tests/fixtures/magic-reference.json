@@ -345,5 +345,489 @@
     }
    }
   }
+ },
+ "short": {
+  "pair": {
+   "magic": {
+    "magic_version": "8.3.683",
+    "technology": "sky130A.tech of open_pdks, version 1.0.588-52-gf6eeac7",
+    "open_pdks_commit": "f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7",
+    "command": "magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc",
+    "settings_tcl": [
+     "gds read magic-layout.gds",
+     "load COMPARE",
+     "select top cell",
+     "port makeall",
+     "extract do resistance",
+     "extract all",
+     "extresist threshold 0",
+     "extresist minresist 0",
+     "extresist mindelay 0",
+     "extresist simplify off",
+     "extresist extout on",
+     "extresist all",
+     "ext2spice cthresh 0",
+     "ext2spice rthresh 0",
+     "ext2spice extresist on",
+     "ext2spice -o r.spice",
+     "quit -noprompt"
+    ],
+    "resistor_cards": [
+     "cpa_a cpa_b 0.563",
+     "cpa_a cpa_b 0.563",
+     "cpb_a cpb_b 0.563",
+     "cpb_a cpb_b 0.563"
+    ],
+    "ground_capacitance_af": {
+     "cpa": 64.6079,
+     "cpb": 64.6079
+    },
+    "coupling_capacitance_af": {
+     "cpa-cpb": 48.8889
+    },
+    "resistance_ohm": {
+     "cpa": 0.563,
+     "cpb": 0.563
+    }
+   },
+   "pex": {
+    "command": "pex --layout pex/tests/fixtures/magic-pair.gds --layer-map pex/tests/fixtures/magic-pair-map.json --stackup pex/tests/fixtures/sky130-stackup.toml --json <summary> <options>",
+    "runs": {
+     "primary": {
+      "options": "--stratified --thin --max-edge 0.5 --edge-grading 1 --max-cell 500",
+      "panels": 16,
+      "ground_capacitance_af": {
+       "cpa": 71.0495723755142,
+       "cpb": 71.04957237551423
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 32.03667519971235
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "thin": {
+      "options": "--stratified --thin --max-edge 0.25 --edge-grading 4 --max-cell 500",
+      "panels": 192,
+      "ground_capacitance_af": {
+       "cpa": 74.26826912444473,
+       "cpb": 74.26826938807345
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 35.92452744511464
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "thick_0": {
+      "options": "--stratified --thick --max-edge 0.5 --edge-grading 0 --max-cell 500",
+      "panels": 20,
+      "ground_capacitance_af": {
+       "cpa": 114.0684960163611,
+       "cpb": 114.06849601636111
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 124.94275131520965
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "thick_1": {
+      "options": "--stratified --thick --max-edge 0.25 --edge-grading 0 --max-cell 500",
+      "panels": 56,
+      "ground_capacitance_af": {
+       "cpa": 114.53981933817037,
+       "cpb": 114.53981933817042
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 125.08972614042264
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "thick_2": {
+      "options": "--stratified --thick --max-edge 0.25 --edge-grading 1 --max-cell 500",
+      "panels": 176,
+      "ground_capacitance_af": {
+       "cpa": 115.21281477815687,
+       "cpb": 115.2128147781777
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 126.22361974314812
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_0": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.5 --edge-grading 0 --max-cell 500",
+      "panels": 20,
+      "ground_capacitance_af": {
+       "cpa": 101.24507867321127,
+       "cpb": 101.24507867321132
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 109.46141680883615
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_1": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 0 --max-cell 500",
+      "panels": 56,
+      "ground_capacitance_af": {
+       "cpa": 101.68371720288127,
+       "cpb": 101.68371720288137
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 109.59102664545395
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_2": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 1 --max-cell 500",
+      "panels": 176,
+      "ground_capacitance_af": {
+       "cpa": 102.30162393468741,
+       "cpb": 102.30162393468738
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 110.62783060563599
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_3": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 2 --max-cell 500",
+      "panels": 416,
+      "ground_capacitance_af": {
+       "cpa": 102.71087228209971,
+       "cpb": 102.7108722820997
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 111.7047383701124
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_4": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 3 --max-cell 500",
+      "panels": 752,
+      "ground_capacitance_af": {
+       "cpa": 102.87897445569749,
+       "cpb": 102.87897321136475
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 112.18454843575782
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_5": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 4 --max-cell 500",
+      "panels": 1184,
+      "ground_capacitance_af": {
+       "cpa": 102.94880807152471,
+       "cpb": 102.94880726752385
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 112.39092665504674
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     },
+     "uniform_6": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 5 --max-cell 500",
+      "panels": 1712,
+      "ground_capacitance_af": {
+       "cpa": 102.97733312133333,
+       "cpb": 102.97733140144744
+      },
+      "coupling_capacitance_af": {
+       "cpa-cpb": 112.47614538392516
+      },
+      "resistance_ohm": {
+       "cpa": 0.49999999999999994,
+       "cpb": 0.49999999999999994
+      }
+     }
+    }
+   },
+   "reference": {
+    "coupling": "cpa-cpb",
+    "value_af": 128.41299634143652,
+    "error_af": 0.40684482558290536,
+    "uniform_limit_af": 112.54669479238848,
+    "uniform_change_ratio": 0.43012482243637234,
+    "stratified_over_uniform": [
+     1.1414318849299216,
+     1.1414230705686303,
+     1.1409752776686701
+    ]
+   }
+  },
+  "crossing": {
+   "magic": {
+    "magic_version": "8.3.683",
+    "technology": "sky130A.tech of open_pdks, version 1.0.588-52-gf6eeac7",
+    "open_pdks_commit": "f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7",
+    "command": "magic -dnull -noconsole -rcfile $PDK_ROOT/sky130A/libs.tech/magic/sky130A.magicrc",
+    "settings_tcl": [
+     "gds read magic-layout.gds",
+     "load COMPARE",
+     "select top cell",
+     "port makeall",
+     "extract do resistance",
+     "extract all",
+     "extresist threshold 0",
+     "extresist minresist 0",
+     "extresist mindelay 0",
+     "extresist simplify off",
+     "extresist extout on",
+     "extresist all",
+     "ext2spice cthresh 0",
+     "ext2spice rthresh 0",
+     "ext2spice extresist on",
+     "ext2spice -o r.spice",
+     "quit -noprompt"
+    ],
+    "resistor_cards": [
+     "xb_a xb_b 0.563",
+     "xb_a xb_b 0.563",
+     "xa_a xa_b 0.563",
+     "xa_a xa_b 0.563"
+    ],
+    "ground_capacitance_af": {
+     "xa": 102.524,
+     "xb": 92.0866
+    },
+    "coupling_capacitance_af": {
+     "xa-xb": 29.4057
+    },
+    "resistance_ohm": {
+     "xa": 0.563,
+     "xb": 0.563
+    }
+   },
+   "pex": {
+    "command": "pex --layout pex/tests/fixtures/magic-crossing.gds --layer-map pex/tests/fixtures/magic-crossing-map.json --stackup pex/tests/fixtures/sky130-stackup.toml --json <summary> <options>",
+    "runs": {
+     "primary": {
+      "options": "--stratified --thin --max-edge 0.5 --edge-grading 1 --max-cell 500",
+      "panels": 16,
+      "ground_capacitance_af": {
+       "xa": 77.98345248971209,
+       "xb": 71.78331517993865
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 18.494601173493827
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "thin": {
+      "options": "--stratified --thin --max-edge 0.25 --edge-grading 4 --max-cell 500",
+      "panels": 192,
+      "ground_capacitance_af": {
+       "xa": 81.83001628035264,
+       "xb": 75.23265979313153
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 20.26295021191208
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "thick_0": {
+      "options": "--stratified --thick --max-edge 0.5 --edge-grading 0 --max-cell 500",
+      "panels": 20,
+      "ground_capacitance_af": {
+       "xa": 126.60002705511134,
+       "xb": 115.58768860326713
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 71.29920536181088
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "thick_1": {
+      "options": "--stratified --thick --max-edge 0.25 --edge-grading 0 --max-cell 500",
+      "panels": 56,
+      "ground_capacitance_af": {
+       "xa": 127.50052100682471,
+       "xb": 116.49708358516034
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 71.29691115955055
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "thick_2": {
+      "options": "--stratified --thick --max-edge 0.25 --edge-grading 1 --max-cell 500",
+      "panels": 176,
+      "ground_capacitance_af": {
+       "xa": 128.15215202824197,
+       "xb": 117.10220371116516
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 72.03944776085561
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_0": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.5 --edge-grading 0 --max-cell 500",
+      "panels": 20,
+      "ground_capacitance_af": {
+       "xa": 111.76110609586672,
+       "xb": 106.89403273132258
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 62.47735923952956
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_1": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 0 --max-cell 500",
+      "panels": 56,
+      "ground_capacitance_af": {
+       "xa": 112.58664471698945,
+       "xb": 107.70361464037782
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 62.4676654914039
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_2": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 1 --max-cell 500",
+      "panels": 176,
+      "ground_capacitance_af": {
+       "xa": 113.18548897829045,
+       "xb": 108.2490700676365
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 63.1141500961614
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_3": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 2 --max-cell 500",
+      "panels": 416,
+      "ground_capacitance_af": {
+       "xa": 113.64973011630032,
+       "xb": 108.66699693452321
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 63.7196824093328
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_4": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 3 --max-cell 500",
+      "panels": 752,
+      "ground_capacitance_af": {
+       "xa": 113.84190025398934,
+       "xb": 108.83960411642263
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 63.97533033835527
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_5": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 4 --max-cell 500",
+      "panels": 1184,
+      "ground_capacitance_af": {
+       "xa": 113.92233981472364,
+       "xb": 108.91179067442297
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 64.08267631627714
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     },
+     "uniform_6": {
+      "options": "--epsilon-r 3.9 --ground-plane 0 --thick --max-edge 0.25 --edge-grading 5 --max-cell 500",
+      "panels": 1712,
+      "ground_capacitance_af": {
+       "xa": 113.95531306689516,
+       "xb": 108.9413733756912
+      },
+      "coupling_capacitance_af": {
+       "xa-xb": 64.12660376241573
+      },
+      "resistance_ohm": {
+       "xa": 0.49999999999999994,
+       "xb": 0.49999999999999994
+      }
+     }
+    }
+   },
+   "reference": {
+    "coupling": "xa-xb",
+    "value_af": 73.23362697924863,
+    "error_af": 0.19113803671767923,
+    "uniform_limit_af": 64.16037697288002,
+    "uniform_change_ratio": 0.41989770201673493,
+    "stratified_over_uniform": [
+     1.1412006882118622,
+     1.1413410537866446,
+     1.141415160484543
+    ]
+   }
+  }
  }
 }
