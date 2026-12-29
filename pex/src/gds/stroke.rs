@@ -19,19 +19,16 @@
 //!
 //! # Joints
 //!
-//! Two edges meet in a mitre where their lines cross. When the crossing
-//! is not a database point, it is rounded along the line of an
-//! axis-aligned or 45 degree segment, which keeps that edge at its
-//! exact angle, and per component relative to the centreline vertex
-//! when neither segment is one; two 45 degree or axis-aligned edges of
-//! one path always cross on the grid. A turn of more than 120 degrees,
-//! where the mitre would reach beyond twice the half width, is bevelled
-//! on its outer side. Nearly parallel rounded lines can cross far from
-//! the joint. For a forward turn with tangent at most 1/16 in magnitude
-//! (about 3.6 degrees), use the offset at the vertex if half the width
-//! times that tangent is at most 4 database units. An axis-aligned or
-//! 45 degree rail supplies the offset if present, otherwise take the
-//! rounded mean of the two offsets.
+//! Two edges meet in a mitre where their lines cross. Two axis-aligned
+//! or 45 degree rails cross at their rounded offsets; a crossing off the
+//! grid is rounded along one of them, which keeps that edge at its exact
+//! angle. At other slopes, intersecting rounded offset lines magnifies
+//! their rounding at a shallow turn, so the crossing of the unrounded
+//! offset lines is rounded instead: along an axis-aligned or 45 degree
+//! rail if one of the two is, otherwise per component relative to the
+//! centreline vertex. A turn of more than 120 degrees, where the mitre
+//! would reach beyond twice the half width, is bevelled on its outer
+//! side.
 //!
 //! # Ends
 //!
@@ -133,43 +130,53 @@ fn gcd(a: i128, b: i128) -> i128 {
     a as i128
 }
 
-/// Where the edges of two segments of directions `a` and `b`, offset by
-/// `m` and `n` from their common vertex, meet, relative to that vertex.
-/// `None` when that is farther than any database point.
-fn mitre(a: Vector, m: Vector, b: Vector, n: Vector, half: i128) -> Option<Vector> {
-    let turn = cross(a, b).abs();
-    let forward = dot(a, b);
-    // |tan(angle)| = |cross| / dot on a forward turn. Limit both the
-    // angle and its effect across the half width, even on narrow paths.
-    if 16 * turn <= forward && half * turn <= 4 * forward {
-        return Some(if octilinear(a) {
-            m
-        } else if octilinear(b) {
-            n
-        } else {
-            (nearest(m.0 + n.0, 2), nearest(m.1 + n.1, 2))
-        });
-    }
-    // The first line is the one to round along.
-    let (a, m, b, n) = if !octilinear(a) && octilinear(b) {
-        (b, n, a, m)
-    } else {
-        (a, m, b, n)
+/// Where the lines offset by `half` from two segments of directions `a`
+/// and `b` cross, before any rounding, relative to their common vertex.
+/// `side` is 1 left of the segments and -1 right of them. The result is
+/// the same with `a` and `b` exchanged.
+fn crossing(a: Vector, b: Vector, side: i128, half: i128) -> (f64, f64) {
+    let normal = |d: Vector| {
+        let (x, y) = (d.0 as f64, d.1 as f64);
+        let scale = side as f64 / (x * x + y * y).sqrt();
+        (-y * scale, x * scale)
     };
-    // The crossing is `m + a * num / den`.
-    let (num, den) = (cross(sub(n, m), b), cross(a, b));
+    let (m, n) = (normal(a), normal(b));
+    // The bisector of the unit normals, of length `2 cos(turn / 2)`.
+    let (x, y) = (m.0 + n.0, m.1 + n.1);
+    let scale = 2.0 * half as f64 / (x * x + y * y);
+    (x * scale, y * scale)
+}
+
+/// Where the edges `side` of two segments of directions `a` and `b`, each
+/// `half` from the centreline, meet, relative to their common vertex.
+/// `None` when that is farther than any database point.
+fn mitre(a: Vector, b: Vector, side: i128, half: i128) -> Option<Vector> {
+    // The first segment is the one to round along.
+    let (a, b) = if !octilinear(a) && octilinear(b) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let (m, n) = (across(side * half, a), across(side * half, b));
     let point = if octilinear(a) {
         let steps = gcd(a.0, a.1);
-        let count = nearest(num * steps, den);
+        let unit = (a.0 / steps, a.1 / steps);
+        // The number of `unit`s from `m` to the crossing.
+        let count = if octilinear(b) {
+            nearest(cross(sub(n, m), b) * steps, cross(a, b))
+        } else {
+            let (x, y) = crossing(a, b, side, half);
+            let (x, y) = (x - m.0 as f64, y - m.1 as f64);
+            let along = x * unit.0 as f64 + y * unit.1 as f64;
+            (along / dot(unit, unit) as f64).round() as i128
+        };
         (
-            m.0.checked_add(count.checked_mul(a.0 / steps)?)?,
-            m.1.checked_add(count.checked_mul(a.1 / steps)?)?,
+            m.0.checked_add(count.checked_mul(unit.0)?)?,
+            m.1.checked_add(count.checked_mul(unit.1)?)?,
         )
     } else {
-        (
-            nearest(m.0 * den + num * a.0, den),
-            nearest(m.1 * den + num * a.1, den),
-        )
+        let (x, y) = crossing(a, b, side, half);
+        (x.round() as i128, y.round() as i128)
     };
     let limit = 4 * u128::from(COORDINATE_LIMIT.unsigned_abs());
     (point.0.unsigned_abs() <= limit && point.1.unsigned_abs() <= limit).then_some(point)
@@ -283,7 +290,11 @@ pub(super) fn path(
     if directions.is_empty() {
         directions.push((1, 0));
     }
-    let oblique = directions.iter().any(|&(x, y)| x != 0 && y != 0);
+    // Whether segment `i` or one that it joins is oblique.
+    let by_oblique = |i: usize| {
+        let joined = i.saturating_sub(1)..directions.len().min(i + 2);
+        directions[joined].iter().any(|&(x, y)| x != 0 && y != 0)
+    };
     let (first, last) = (vertices[0], vertices[vertices.len() - 1]);
     let (head, tail) = (directions[0], directions[directions.len() - 1]);
     let collapsed = || Error::CollapsedPath { place: place() };
@@ -293,9 +304,10 @@ pub(super) fn path(
         let offset = |d| across(side * half, d);
         let mut rail = vec![add(add(first, along(-begin, head)), offset(head))];
         let mut from = rail[0];
-        // Along an oblique outline no edge of a segment may run back.
-        let forward = |from, to, d| {
-            if oblique && dot(sub(to, from), d) < 0 {
+        // At an oblique joint no edge of a segment may run back. Manhattan
+        // joints leave that to the ring, wherever else the path turns.
+        let forward = |from, to, i: usize| {
+            if by_oblique(i) && dot(sub(to, from), directions[i]) < 0 {
                 Err(collapsed())
             } else {
                 Ok(())
@@ -312,10 +324,10 @@ pub(super) fn path(
             let (ends, starts) = if acute && outer {
                 (add(at, m), add(at, n))
             } else {
-                let corner = add(at, mitre(a, m, b, n, half).ok_or_else(collapsed)?);
+                let corner = add(at, mitre(a, b, side, half).ok_or_else(collapsed)?);
                 (corner, corner)
             };
-            forward(from, ends, a)?;
+            forward(from, ends, i)?;
             rail.push(ends);
             if starts != ends {
                 rail.push(starts);
@@ -323,7 +335,7 @@ pub(super) fn path(
             from = starts;
         }
         let finish = add(add(last, along(end, tail)), offset(tail));
-        forward(from, finish, tail)?;
+        forward(from, finish, directions.len() - 1)?;
         rail.push(finish);
         Ok(rail)
     };

@@ -418,6 +418,48 @@ fn a_narrow_bend_connects_to_a_pad_on_the_outgoing_leg() {
 }
 
 #[test]
+fn a_shallow_bend_onto_a_45_degree_rail_takes_its_geometric_mitre() {
+    // A turn of 3.8 degrees. The offset lines cross (-1.37, 1.46) and
+    // (1.37, -1.46) from the bend; the rounded ones 9 units beyond it.
+    let bend = Path {
+        width: 4,
+        ..path(0, &[(0, 0), (16, 14), (22, 20)])
+    };
+    let outline = vec![(-1, 2), (1, -2), (17, 13), (23, 19), (21, 21), (15, 15)];
+    assert_eq!(stroked(&bend), outline);
+    let read = oasis::Library::from_bytes(&oasis_stream(&oasis_path(&bend)))
+        .unwrap()
+        .read(&stackup(), &LayerMap::default())
+        .unwrap();
+    assert_eq!(outlines(&read.layout), [outline]);
+    assert_eq!(read.layout.resolve(&stackup()).unwrap().nets().len(), 1);
+}
+
+#[test]
+fn a_short_flush_leg_is_unaffected_by_a_distant_oblique_segment() {
+    let mixed = path(0, &[(0, 0), (50, 0), (50, 1000), (1050, 2000)]);
+    let outline = vec![
+        (-50, 100),
+        (0, 100),
+        (0, -100),
+        (150, -100),
+        (150, 958),
+        (1121, 1929),
+        (979, 2071),
+        (-50, 1042),
+    ];
+    assert_eq!(stroked(&mixed), outline);
+    let mut reversed = mixed.clone();
+    reversed.points.reverse();
+    assert_eq!(stroked(&reversed), outline);
+    let read = oasis::Library::from_bytes(&oasis_stream(&oasis_path(&mixed)))
+        .unwrap()
+        .read(&stackup(), &LayerMap::default())
+        .unwrap();
+    assert_eq!(outlines(&read.layout), [outline]);
+}
+
+#[test]
 fn a_turn_beyond_120_degrees_is_bevelled() {
     assert_eq!(
         stroked(&path(0, &[(0, 0), (1000, 0), (0, 600)])),

@@ -82,9 +82,10 @@
 //! and 45 degree edges keep their slopes through joints. At other slopes,
 //! rounding each joint can change the direction of an edge.
 //!
-//! The reader rejects a path that doubles back. If a path has an oblique
-//! segment, every leg must be long enough for its joints. After dropping
-//! vertices that bound no area, the outline must form a simple ring.
+//! The reader rejects a path that doubles back. A segment that is oblique,
+//! or joins an oblique one, must be long enough for the joints at its
+//! ends. After dropping vertices that bound no area, the outline must form
+//! a simple ring.
 //! An oblique outline merges where its edges cross other shapes on the
 //! grid and takes no etch bias. A `BOX` is a closed walk around the
 //! four corners of a rectangle. A `BOUNDARY` is read without its
@@ -461,8 +462,8 @@ pub enum Error {
         /// The side of the cut of its via layer, in micrometres.
         cut_width_um: f64,
     },
-    /// A path with a segment, along an outline with an oblique segment,
-    /// too short for the joints at its ends: the offset edge would run
+    /// A path with a segment, oblique or joined to an oblique one, too
+    /// short for the joints at its ends: the offset edge would run
     /// backwards.
     CollapsedPath {
         /// Where it was drawn.
