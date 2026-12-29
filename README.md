@@ -238,8 +238,26 @@ controls, one uniform dielectric for the stratified pair and the layers'
 heights exchanged for the crossing wires, are refused. The table and how
 each error is derived are in the documentation of
 [`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates, the stackups of a real process, and Magic
-reference runs.
+solver: the stackups of a real process, and Magic reference runs.
+
+`cargo test --test geode_admittance -- --nocapture` compares the conductance
+and effective capacitance of `solve_admittance` with `geode eqs` solutions
+for thick wires over conductive silicon, at 0.01, 1 and 100 times the pole of
+the substrate under the wires: one 10 by 1 by 0.5 µm trace (100 S/m,
+grounded backside), and a pair 1 µm apart (10 S/m, backside grounded and
+open). The committed fixture is `pex/tests/fixtures/geode-admittance.json`,
+from `scripts/geode-admittance-reference.py`. Every self and mutual entry of
+both matrices is within the sum of `pex`'s panel error and the reference's
+mesh and box error:
+
+| Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+|------|-------------------------------|---------|-----------------|-------------------------------|
+| One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+| Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+| Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
+
+The per-entry table is in the documentation of
+[`pex::capacitance::admittance`](pex/src/capacitance/admittance.rs).
 
 `cargo test --test geode_conduction -- --nocapture` compares the
 two-terminal resistance of `pex::resistance`, on one sheet and through via

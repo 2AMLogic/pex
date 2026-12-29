@@ -563,9 +563,21 @@
 //! the stratified pair solved as if the oxide filled all space moves a
 //! self entry 4.8 times and a coupling entry 8.0 times its bound, and the
 //! crossing wires with the heights of their layers exchanged 8.5 and 2.0
-//! times. Not compared with a field solver: conductive substrates, the
-//! stackups of a real process, and thin sheets, which the closed forms and
-//! the published strip values cover.
+//! times. Not compared with a field solver: the stackups of a real process,
+//! and thin sheets, which the closed forms and the published strip values
+//! cover.
+//!
+//! *Conductive substrates.* `cargo test --test geode_admittance --
+//! --nocapture` holds `G` and `C_eff` of [`solve_admittance`] to `geode eqs`
+//! solutions for thick wires over conductive silicon, at 0.01, 1 and 100
+//! times the substrate's pole; each entry is within its panel, mesh and box
+//! error. The full table and the derivation are in [`admittance`].
+//!
+//! | Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+//! |------|-------------------------------|---------|-----------------|-------------------------------|
+//! | One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+//! | Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+//! | Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
 //!
 //! # Example
 //!
