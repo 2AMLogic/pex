@@ -57,7 +57,11 @@ Not yet on `main`, although the README names them:
   reference the capacitance solve is held to (#91,
   `pex/tests/fixtures/geode-fem.json`); they were solved outside the test
   suite and are agreed with to 1.3 to 2.4 % on the self entries, as far
-  as the reference's mesh error of about 4 % allows. Thin sheets are
+  as the reference's mesh error of about 4 % allows. The same fixture
+  holds a met1 pair, a met1/met2 crossing and a met1 wire between neighbours
+  on the planar sky130A stack (#155, #162). The stratified solve agrees
+  on every entry within the sum of its panel, mesh and box errors
+  (`cargo test --test geode_fem sky130 -- --nocapture`). Thin sheets are
   covered by closed forms and published strip values. The direct-current
   solutions of `geode-fem` for an L bend, a slotted plate, a taper, an
   oblique jog, one via and a 2 by 3 via array (with its cut currents) are a
@@ -69,8 +73,7 @@ Not yet on `main`, although the README names them:
   `cargo test --test geode_admittance`,
   `pex/tests/fixtures/geode-admittance.json`): every entry of `G` and `C_eff`
   is within the panel, mesh and box errors, `G` from -4.4 to +8.2 % and
-  `C_eff` from -2.4 to +4.4 % of the reference. Not yet compared with a field
-  solver: the stackups of real processes other than SKY130.
+  `C_eff` from -2.4 to +4.4 % of the reference.
 - [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
   `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
   not exist. Nothing has needed the spec route so far.
@@ -113,10 +116,9 @@ from a file.
 - **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
   fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
-  electrostatic solves (the stackups of real processes other than SKY130, and
-  finer reference meshes than those of #91 and #186), further Magic / ngspice
-  reference runs, plus passivity, conservation, reciprocity and
-  mesh-refinement convergence for every kernel
+  electrostatic solves (finer reference meshes than those of #91 and #186),
+  further Magic / ngspice reference runs, plus passivity, conservation,
+  reciprocity and mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
 - **Remaining resistance work.** Plan item 3 is still marked partially
   implemented; the README's kernel list includes via arrays, and no open

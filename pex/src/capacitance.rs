@@ -495,26 +495,27 @@
 //!
 //! # Field-solver reference
 //!
-//! `cargo test --test geode_fem -- --nocapture` compares the solve with
-//! the field solutions of `geode-fem` for conductors of finite thickness,
-//! the shapes the closed forms and the published strip values above do
-//! not cover. The reference is `pex/tests/fixtures/geode-fem.json`: three
-//! cases solved with `geode` 0.10.0 (`2241f4cb7492`) and Gmsh 5.0.0
-//! outside the test suite, each on three tetrahedral meshes of 0.4, 0.2
-//! and 0.1 µm on the conductors, in two boxes whose side and top walls
-//! are 5 and 20 µm from the wires, the walls grounded and then natural.
-//! `scripts/geode-fem-reference.py` regenerates it; the test calls
-//! neither program, and derives the reference and its error from the
-//! committed series. Lengths are micrometres, capacitances femtofarads;
-//! the ground plane is at zero and `ε_r` 3.9 below.
+//! `cargo test --test geode_fem -- --nocapture` prints the Maxwell matrices
+//! for six thick-wire geometries over a ground plane at `z = 0`. The test
+//! derives the reference and its error from the committed tetrahedral mesh
+//! series in `pex/tests/fixtures/geode-fem.json`. To regenerate all six with
+//! `geode` 0.10.0 (`2241f4cb7492`) and Gmsh 5.0.0 on the path, run
 //!
-//! The fixture also holds three cases on the SKY130 stack of
-//! `pex/tests/fixtures/sky130-stackup.toml`, which the same test holds the
-//! stratified solve to; the table and the meshes described here are those
-//! of the other three. Theirs are 0.2, 0.1 and 0.05 µm, meshed with the
-//! Delaunay 2D algorithm of Gmsh and graded only from 0.5 to 10 µm off the
-//! conductors: with the Frontal-Delaunay algorithm and the grading of the
-//! other cases the matrices on this stack are erratic under refinement.
+//! ```sh
+//! scripts/geode-fem-reference.py --oracle-check --threads 2 \
+//!   --work target/geode-meshes --output pex/tests/fixtures/geode-fem.json
+//! ```
+//!
+//! Both tables give capacitances in fF and lengths in µm. The signed
+//! difference is `(pex − reference) / |reference|`. For each entry the test
+//! bounds its magnitude by the sum of the panel, mesh and box errors.
+//!
+//! ## Synthetic stacks
+//!
+//! The three synthetic cases use conductor mesh sizes of 0.4, 0.2 and
+//! 0.1 µm. The near and far boxes have side margins of 5 and 20 µm and
+//! top walls at those heights. The dielectric at the ground plane has
+//! `ε_r = 3.9`.
 //!
 //! | Case | Wires | Panels | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
 //! |------|-------|--------|-------|-------|-------------|------------|-------------|------------|-----------|
@@ -525,10 +526,6 @@
 //! | Crossing | a 10 by 1 by 0.5 over a 0.6 by 10 by 0.4 at right angles, 0.5 and 1.4 over ground | 560, 1056, 1648 | self, along `x` | 2.1256 | 2.1537 | −1.31 % | 0.42 % | 3.9 % | 0.02 % |
 //! | Crossing | the same | the same | coupling | −0.3134 | −0.3144 | +0.30 % | 0.58 % | 6.5 % | 0.29 % |
 //! | Crossing | the same | the same | self, along `y` | 1.1742 | 1.1986 | −2.04 % | 0.31 % | 4.0 % | 0.13 % |
-//!
-//! Every entry is held to the sum of its panel error and its reference
-//! error, the mesh and the box error together, a self and a coupling
-//! entry each to its own. Neither error is read off the difference.
 //!
 //! *The box.* `pex` has an unbounded ground plane and is open above;
 //! `geode` closes the dielectric in a box. Grounded walls add
@@ -571,11 +568,56 @@
 //! the stratified pair solved as if the oxide filled all space moves a
 //! self entry 4.8 times and a coupling entry 8.0 times its bound, and the
 //! crossing wires with the heights of their layers exchanged 8.5 and 2.0
-//! times. Not compared with a field solver: the stackups of real processes
-//! other than SKY130, and thin sheets, which the closed forms and the
-//! published strip values cover.
+//! times.
 //!
-//! *Conductive substrates.* `cargo test --test geode_admittance --
+//! ## SKY130 metal stack
+//!
+//! Both solvers use the ten planar dielectric slabs of
+//! `pex/tests/fixtures/sky130-stackup.toml`, with air above the polyimide.
+//! The file includes li1 through met5 and documents the SkyWater sources
+//! and the films merged or omitted. Every test wire is 3 µm long, 1 µm
+//! wide and 0.36 µm thick. The bottom of met1 is at 1.3761 µm and met2
+//! at 2.0061 µm. Parallel wires have a 1 µm edge-to-edge gap. In the
+//! crossing, met1 runs along x and met2 along y.
+//!
+//! `pex` grades 0.5 µm panels one and two levels towards the edges, using
+//! an integral tolerance of `1e-3`. The two-wire cases have 224 and 496
+//! panels, and the three-wire case has 336 and 744. Gmsh uses the Delaunay
+//! 2D algorithm (5), holding the conductor mesh size to a distance of 0.5 µm
+//! and grading it to 4 µm at 10 µm. The near box has a 5 µm side margin and
+//! a top at 13 µm. The far box has a 20 µm side margin and top at 20 µm.
+//! The met1 pair uses conductor mesh sizes of 0.2, 0.1 and 0.05 µm. The
+//! crossing and three-wire cases use 0.15, 0.075 and 0.0375 µm.
+//!
+//! The reference is the mean of the grounded and natural far-box Richardson
+//! extrapolations. Its error adds the larger last mesh change to half the
+//! difference between wall conditions at the finest mesh. The panel error
+//! is twice the last panel change. Both errors are percentages of the
+//! reference magnitude. The table shows one triangle of each matrix. The
+//! test checks both triangles and requires reference error below 2 % on
+//! each of the seven self entries.
+//!
+//! | Case | Row, column | `pex` (fF) | `geode` (fF) | Difference (%) | Panel error (%) | Reference error (%) |
+//! |------|-------------|-----------:|-------------:|---------------:|----------------:|--------------------:|
+//! | Pair | left, left | 0.573271 | 0.578541 | -0.911 | 0.969 | 1.933 |
+//! | Pair | left, right | -0.127284 | -0.127312 | +0.022 | 1.860 | 3.733 |
+//! | Pair | right, right | 0.573272 | 0.578065 | -0.829 | 0.970 | 1.938 |
+//! | Crossing | met1, met1 | 0.796885 | 0.808374 | -1.421 | 1.270 | 1.641 |
+//! | Crossing | met1, met2 | -0.384821 | -0.390360 | +1.419 | 1.787 | 2.275 |
+//! | Crossing | met2, met2 | 0.715471 | 0.727167 | -1.608 | 1.290 | 1.659 |
+//! | Neighbours | left, left | 0.573550 | 0.581227 | -1.321 | 0.966 | 1.285 |
+//! | Neighbours | left, middle | -0.124454 | -0.125703 | +0.994 | 1.838 | 2.314 |
+//! | Neighbours | left, right | -0.012195 | -0.012416 | +1.784 | 1.087 | 2.429 |
+//! | Neighbours | middle, middle | 0.606650 | 0.613805 | -1.166 | 1.077 | 1.333 |
+//! | Neighbours | middle, right | -0.124454 | -0.125913 | +1.159 | 1.835 | 2.248 |
+//! | Neighbours | right, right | 0.573550 | 0.581934 | -1.441 | 0.964 | 1.188 |
+//!
+//! Thin sheets have not been compared with a field solver. Their checks use
+//! the closed forms and published strip values above.
+//!
+//! ## Conductive substrates
+//!
+//! `cargo test --test geode_admittance --
 //! --nocapture` holds `G` and `C_eff` of [`solve_admittance`] to `geode eqs`
 //! solutions for thick wires over conductive silicon, at 0.01, 1 and 100
 //! times the substrate's pole; each entry is within its panel, mesh and box
