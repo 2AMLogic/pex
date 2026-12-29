@@ -1180,6 +1180,7 @@ impl Library {
                     layer,
                     datatype,
                     outline,
+                    round,
                 } => {
                     let pair = (layer, datatype);
                     if let Some(name) = conductors.get(&pair) {
@@ -1206,7 +1207,13 @@ impl Library {
                             });
                         }
                         let width_um = stackup.vias[via].cut_width_um;
-                        if !is_square(&outline, width_um, self.dbu_um) {
+                        // The extent of a circle is its diameter both ways.
+                        let fits = if round {
+                            is_width(i128::from(x1) - i128::from(x0), width_um, self.dbu_um)
+                        } else {
+                            is_square(&outline, width_um, self.dbu_um)
+                        };
+                        if !fits {
                             return Err(Error::CutFootprint {
                                 place: placed.place,
                                 cut_width_um: width_um,
@@ -1388,9 +1395,12 @@ fn is_square(outline: &[Point], width_um: f64, dbu_um: f64) -> bool {
                 - i128::from(b.x - x0) * i128::from(a.y - y0)
         })
         .sum();
-    width == height
-        && doubled.abs() == 2 * width * height
-        && (width as f64 * dbu_um - width_um).abs() <= width_um * 1e-9
+    width == height && doubled.abs() == 2 * width * height && is_width(width, width_um, dbu_um)
+}
+
+/// Whether `units` database units of `dbu_um` micrometres are `width_um`.
+fn is_width(units: i128, width_um: f64, dbu_um: f64) -> bool {
+    (units as f64 * dbu_um - width_um).abs() <= width_um * 1e-9
 }
 
 /// Whether `p` lies in the simple ring `outline`, its boundary included.

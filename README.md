@@ -82,8 +82,14 @@ the etch bias of its layer as any outline does. [`pex::gds`](pex/src/gds.rs)
 has the rules.
 
 The OASIS reader accepts rectangles, polygons, paths, trapezoids, texts,
-placements and all repetition types. A circle or extension record gives a
-named error. A file and its cumulative inflated data are each limited to
+circles, placements and all repetition types. A circle is read as a convex
+octagon with axis-aligned and 45 degree sides on the database grid. Its area
+is that of the disk and its extent is the diameter, both before rounding the
+side length, and its boundary lies from 4.9% of the radius inside the circle
+to 5.8% outside. A radius of one database unit gives a diamond. A circle on a
+via layer is one cut at its center when its diameter is the `cut_width_um` of
+the via. [`pex::oasis`](pex/src/oasis.rs) has the rules. An extension record
+gives a named error. A file and its cumulative inflated data are each limited to
 1 GiB. One compressed block may expand to at most 256 MiB and 1024 times
 its compressed size. Compressed blocks cannot nest. The parser limits the
 decoded library to 2^20 elements after repetitions, 2^24 points and 1 GiB

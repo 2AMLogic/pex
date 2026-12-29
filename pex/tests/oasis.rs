@@ -567,13 +567,13 @@ fn missing_duplicate_and_mixed_table_ids_are_rejected_at_the_record() {
             Err(Error::Invalid { .. })
         ));
     }
-    let c = block(&[27]);
+    let c = block(&[32]);
     assert_eq!(
         Library::from_bytes(&stream(&c)).unwrap_err(),
         Error::Unsupported {
             offset,
-            record: 27,
-            name: "CIRCLE"
+            record: 32,
+            name: "XELEMENT"
         }
     );
 }
@@ -590,7 +590,7 @@ fn malformed_and_truncated_records_report_file_offsets() {
     }
     let offset = start(false).len() + 5;
     for (id, name) in [
-        (27, "CIRCLE"),
+        (32, "XELEMENT"),
         (32, "XELEMENT"),
         (33, "XGEOMETRY"),
         (127, "unknown"),
