@@ -71,6 +71,26 @@ property names and strings. The layer map's `expansion_limit` separately bounds
 placed elements and instances in the selected cell (default 2^20). The
 shared hierarchy walk uses an explicit stack and detects cycles.
 
+To read the dielectric layers from a shared v1 structure JSON file, pass
+it with `--structure`. The accompanying `--stackup` is a native process
+table with its usual `conductors` and `vias` arrays and an empty top-level
+`dielectrics` array (`dielectrics = []` in TOML or `"dielectrics": []` in
+JSON). For example, to place a grounded backside 4 µm below the top of
+an open substrate and write a SPEF file, run
+
+```sh
+pex --layout layout.json --structure structure.json --stackup process.toml \
+    --substrate-depth 4 --stratified --backside ground --spef out.spef
+```
+
+When the bottom layer omits `thickness`, supply a finite positive depth
+`d` in micrometres with `--substrate-depth`. The layer spans `z = −d` to
+`z = 0`. When the bottom layer specifies a thickness, it
+starts at zero and the reader ignores the depth option. The solve options
+`--backside`, `--open-epsilon-r` and `--top-epsilon-r` select the exterior
+media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
+is treated as nonconducting and named on stderr and in the JSON warnings.
+
 The pipeline solves capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
@@ -251,8 +271,7 @@ every value, and `pex` takes its dielectric slabs with thin sheets.
 their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
 `python3 scripts/magic-reference.py table` prints every entry. The test
 calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
-1.7 % lower except on the net with vias, 71 % higher (the mcon value,
-#180), and total capacitances 5 to 36 % lower, mostly because thin sheets
+1.7 % lower except on the net with vias, 4.1 % lower, and total capacitances 5 to 36 % lower, mostly because thin sheets
 have no side walls. The coupling of two parallel lines is 23 % lower and
 that of a crossing 92 % higher, which no stated model difference accounts
 for (#179); couplings below 10 aF, several of which Magic does not report,
