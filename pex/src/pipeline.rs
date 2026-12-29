@@ -108,6 +108,17 @@
 //! as a comment after its header. An extraction without a temperature has
 //! neither, as before.
 //!
+//! # Corners
+//!
+//! A [process corner](crate::stackup::corner) is applied by the caller,
+//! before [`extract`]: it is given the stackup of
+//! [`Corner::apply`](crate::stackup::corner::Corner::apply), with the
+//! dielectric built from that stackup, and [`Options::corner`] names it.
+//! [`Options::temperature_c`] then scales the resistances of the corner. The
+//! JSON summary writes the name under `corner` and the SPEF file carries it
+//! as a comment after its header, before that of a temperature. Without a
+//! name neither is written.
+//!
 //! # Dense and windowed
 //!
 //! One dense solve takes up to
@@ -362,6 +373,10 @@ pub struct Options {
     /// coefficient is scaled to it before anything is meshed. `None`
     /// leaves every resistance as written.
     pub temperature_c: Option<f64>,
+    /// The [process corner](#corners) the stackup and the dielectric are
+    /// at, which the JSON summary and the SPEF file name. It is a label
+    /// alone and changes nothing that is extracted.
+    pub corner: Option<String>,
 }
 
 impl Default for Options {
@@ -382,6 +397,7 @@ impl Default for Options {
             threshold_s: 0.0,
             float_unnamed: false,
             temperature_c: None,
+            corner: None,
         }
     }
 }
@@ -457,6 +473,7 @@ impl Extraction {
                 elements_before: summary.reduction.elements_before,
                 elements_after: summary.reduction.elements_after,
             },
+            corner: summary.corner.as_deref(),
             temperature: summary.temperature.as_ref(),
             floating: (summary.floating.conductors > 0).then_some(&summary.floating),
             warnings: summary.warnings.iter().map(WarningJson::of).collect(),
@@ -492,6 +509,8 @@ pub struct Summary {
     /// [`Options::temperature_c`]: `None` without one, when every
     /// resistance is as written.
     pub temperature: Option<Temperature>,
+    /// The name of the process corner, [`Options::corner`].
+    pub corner: Option<String>,
     /// One per net of the layout left out of the files, by name, and one
     /// per layer of the stackup that a temperature leaves as written.
     pub warnings: Vec<Warning>,
@@ -782,6 +801,8 @@ struct Report<'a> {
     nets: &'a [NetSummary],
     reduction: Reduction,
     #[serde(skip_serializing_if = "Option::is_none")]
+    corner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<&'a Temperature>,
     #[serde(skip_serializing_if = "Option::is_none")]
     floating: Option<&'a Floating>,
@@ -974,10 +995,16 @@ pub fn extract(
         &extracted,
         &joined,
         &reduction.network,
-        temperature.as_ref(),
+        options
+            .corner
+            .iter()
+            .map(|corner| format!("corner {corner}"))
+            .chain(temperature.as_ref().map(Temperature::comment))
+            .collect(),
     );
     let summary = Summary {
         temperature,
+        corner: options.corner.clone(),
         ..summary(
             &nets,
             &extracted,
@@ -1146,7 +1173,7 @@ fn design(
     extracted: &[usize],
     joined: &rc::Extraction,
     reduced: &Network,
-    temperature: Option<&Temperature>,
+    comments: Vec<String>,
 ) -> spef::Design {
     let kept: HashSet<&str> = reduced
         .nodes()
@@ -1174,7 +1201,7 @@ fn design(
     }
     spef::Design {
         name: name.to_owned(),
-        comments: temperature.map(Temperature::comment).into_iter().collect(),
+        comments,
         nets: design,
     }
 }
@@ -1281,6 +1308,7 @@ fn summary(
         reduction: reduction.report.clone(),
         floating,
         temperature: None,
+        corner: None,
         warnings,
     }
 }

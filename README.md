@@ -50,7 +50,8 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
-`pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
+`--corners <file> --corner <name>` extracts at a process corner: see
+[Process corners](#process-corners). `pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
 the JSON layout format. [`pex::oasis`](pex/src/oasis.rs) recognizes an OASIS
 1.0 file by its 13-byte signature, including when its filename ends in
 `.gds`. Other `.gds` files use [`pex::gds`](pex/src/gds.rs). Other inputs
@@ -100,6 +101,50 @@ keeps its resistance and is named in a warning, and a coefficient with no
 reference temperature is refused. The JSON summary records the
 temperature under `temperature` and the SPEF file carries it as a
 comment. Without `--temperature` the files are byte for byte as before.
+
+### Process corners
+
+A corner file, TOML or JSON, names corners and, per layer, replaces or
+scales thickness, sheet resistance, resistance per cut and permittivity of
+one stackup. Conductors are referred to by name, vias by `lower` and
+`upper`, and dielectrics, which have no name, by their position in
+`dielectrics`, from 0:
+
+```toml
+[[corners]]
+name = "cworst"
+
+[[corners.dielectrics]]
+index = 0
+thickness_scale = 0.9
+epsilon_r_scale = 1.05
+
+[[corners.conductors]]
+layer = "M1"
+thickness_scale = 1.1
+sheet_resistance_scale = 0.9
+
+[[corners.vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 4.0
+```
+
+```sh
+pex --layout layout.json --stackup stackup.toml \
+    --corners corners.toml --corner cworst \
+    --stratified --spef cworst.spef --json cworst.json --max-edge 1 --max-cell 1000
+```
+
+A dielectric whose thickness changes moves every height at or above its top
+face by the difference, keeps heights below its bottom face and keeps the
+fraction of a height inside it. A conductor whose thickness changes keeps
+its bottom face and moves nothing. `--temperature` scales the resistances
+the corner gives. Under `--epsilon-r`, which reads no slab, a corner with a
+`dielectrics` entry is refused. The JSON summary and the SPEF file name the
+corner; without `--corner` the files are byte for byte as before. The rules
+are in [`pex::stackup::corner`](pex/src/stackup/corner.rs), and
+`cargo test --test corner` checks them.
 
 ## Why build this
 

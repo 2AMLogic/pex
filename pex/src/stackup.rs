@@ -153,6 +153,13 @@
 //! assert_eq!(stackup.conductors[0].sheet_resistance_ohm_per_sq, 0.1);
 //! ```
 //!
+//! # Process corners
+//!
+//! One stackup holds one value of each quantity. A corner file names the
+//! values that change at each process corner, and
+//! [`Corner::apply`](corner::Corner::apply) hands back the stackup at one:
+//! the [`corner`] module states the file and its rules.
+//!
 //! # The shared structure file
 //!
 //! A dielectric stack written once for several tools, none of which owns it,
@@ -231,6 +238,8 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
 
+/// Process corners, from a file of their own.
+pub mod corner;
 /// The reader of the shared dielectric structure file.
 pub mod structure;
 
