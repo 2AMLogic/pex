@@ -256,10 +256,19 @@ entry agrees within the sum of the panel error and the reference's mesh and
 box error: `pex` is 1.3 to 2.4 % under the reference on the self entries,
 where the mesh error of the reference is 3.6 to 4.0 %, and two negative
 controls, one uniform dielectric for the stratified pair and the layers'
-heights exchanged for the crossing wires, are refused. The table and how
-each error is derived are in the documentation of
-[`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates and the stackups of a real process.
+heights exchanged for the crossing wires, are refused.
+
+The same test checks three geometries on the planar sky130A stack. Two
+met1 wires run side by side, met2 crosses met1, and a met1 wire runs
+between two met1 neighbours. Both solvers take wire heights and film
+permittivities from the [SKY130 stackup](pex/tests/fixtures/sky130-stackup.toml),
+which includes li1 through met5. The reference's mesh and box errors sum to
+1.19–1.94 % on the seven self entries and 2.25–3.73 % on the couplings.
+Every entry agrees within its reference error plus its panel error. The
+largest difference is 1.78 % on the coupling between the two outer wires.
+The tables, solver settings and per-entry error estimates are in
+[`pex::capacitance`](pex/src/capacitance.rs). Field-solver validation of
+conductive substrates remains open.
 
 `cargo test --test magic -- --nocapture` holds one whole extraction, from a
 GDSII file of eight nets on li1, met1 and met2 to the capacitance between

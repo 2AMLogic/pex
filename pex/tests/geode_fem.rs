@@ -1,7 +1,8 @@
 //! `pex::capacitance` against the field solutions of `geode-fem` for
 //! conductors of finite thickness: two thick wires side by side over a
 //! ground plane, the same pair under a second dielectric, and two thick
-//! wires that cross on two layers.
+//! wires that cross on two layers. Three further cases use the SKY130 stack
+//! for a met1 pair, a met1/met2 crossing, and a met1 wire between neighbours.
 //!
 //! The reference is `pex/tests/fixtures/geode-fem.json`, which
 //! `scripts/geode-fem-reference.py` writes from solves of `geode`, the
@@ -49,7 +50,7 @@
 //!   factor of two covers every order above 0.585. The diagonal of the
 //!   matrix converges from below, which the series is held to.
 //!
-//! The stratified case solves with an integral tolerance of
+//! The synthetic two-dielectric case solves with an integral tolerance of
 //! [`STRATIFIED_TOLERANCE`] instead of the default 1e-9: its wall panels
 //! are integrated pair by pair against the spectral remainder, which at
 //! the default tolerance takes three minutes for 84 panels. The
@@ -58,15 +59,18 @@
 //! by default for that time). Its panel series is the coarsest of the
 //! three and barely moves, 44 to 84 panels, too coarse to show what the
 //! graded series shows: its panel error is a floor, and the bound of
-//! that case is the mesh error of the reference.
+//! that case is the mesh error of the reference. The SKY130 cases use
+//! [`SKY130_TOLERANCE`] and the graded panel series from [`series`].
 //!
 //! # Negative controls
 //!
-//! A comparison is worth what it refuses. Solving the stratified pair as
+//! In the synthetic cases, solving the stratified pair as
 //! if one dielectric filled all space, and solving the crossing wires
 //! with the heights of their two layers exchanged, each move a self and
 //! a coupling entry by more than their bounds, and the tests hold the
-//! comparison to refuse both.
+//! comparison to refuse both. On SKY130, a uniform dielectric changes both
+//! a self entry and a coupling beyond their bounds in the pair and the
+//! crossing. Exchanging the layer heights in the crossing fails a self entry.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -476,6 +480,12 @@ struct Entry {
     order: f64,
 }
 
+impl Entry {
+    fn reference_error(&self) -> f64 {
+        self.mesh_error + self.box_error
+    }
+}
+
 /// The reference of a case.
 struct Reference {
     terminals: Vec<String>,
@@ -564,10 +574,17 @@ fn check_series(case: &Case, reference: &Reference) {
     let fine = |box_: &str, walls: Walls| case.run(box_, walls, "fine").c_farad.clone();
     let far = [fine("far", Walls::Grounded), fine("far", Walls::Natural)];
     let near = [fine("near", Walls::Grounded), fine("near", Walls::Natural)];
-    let n = reference.terminals.len();
-    for i in 0..n {
-        for j in 0..n {
-            let entry = &reference.entries[i][j];
+    for (i, row) in reference.entries.iter().enumerate() {
+        if case.stackup.as_deref() == Some(SKY130_STACKUP) {
+            let diagonal = &row[i];
+            let percent = 100.0 * diagonal.reference_error() / diagonal.value.abs();
+            assert!(
+                percent < 2.0,
+                "{} C[{i}][{i}]: expected SKY130 self-entry reference error below 2%, got {percent:.3}%",
+                case.name
+            );
+        }
+        for (j, entry) in row.iter().enumerate() {
             assert!(
                 entry.order >= 1.0,
                 "{} C[{i}][{j}]: the mesh series converges at order {}",
@@ -644,7 +661,7 @@ fn compare(pex: &[Vec<f64>], panel_error: &[Vec<f64>], reference: &Reference) ->
                 reference: entry.value,
                 difference: pex[i][j] - entry.value,
                 panel_error: panel_error[i][j],
-                reference_error: entry.mesh_error + entry.box_error,
+                reference_error: entry.reference_error(),
             });
         }
     }
@@ -687,14 +704,23 @@ fn measure(case: &str) -> Measured {
         reference.degrees_of_freedom
     );
     eprintln!(
-        "{:>9} {:>9} {:>12} {:>12} {:>8} {:>8} {:>8} {:>8} {:>5}",
-        "row", "column", "pex fF", "geode fF", "diff %", "panel %", "mesh %", "box %", "order"
+        "{:>9} {:>9} {:>12} {:>12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>5}",
+        "row",
+        "column",
+        "pex fF",
+        "geode fF",
+        "diff %",
+        "panel %",
+        "mesh %",
+        "box %",
+        "ref %",
+        "order"
     );
     for row in &rows {
         let percent = |x: f64| 100.0 * x / row.reference.abs();
         let entry = &reference.entries[row.row][row.column];
         eprintln!(
-            "{:>9} {:>9} {:>12.6} {:>12.6} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>5.2}",
+            "{:>9} {:>9} {:>12.6} {:>12.6} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>5.2}",
             reference.terminals[row.row],
             reference.terminals[row.column],
             row.pex * 1e15,
@@ -703,6 +729,7 @@ fn measure(case: &str) -> Measured {
             percent(row.panel_error),
             percent(entry.mesh_error),
             percent(entry.box_error),
+            percent(row.reference_error),
             entry.order
         );
     }
@@ -771,8 +798,11 @@ fn the_fixture_draws_the_cases_of_this_file() {
     assert_eq!(fixture.oracle.program, "geode");
     assert_eq!(fixture.oracle.version, "0.10.0");
     assert_eq!(fixture.oracle.mesher_version, "5.0.0");
-    assert_eq!(fixture.oracle.git_sha.len(), 12);
-    assert_eq!(fixture.oracle.commit.len(), 40);
+    assert_eq!(
+        fixture.oracle.commit,
+        "2241f4cb74928870b27a9a9a250b68a7da042fc1"
+    );
+    assert_eq!(fixture.oracle.git_sha, fixture.oracle.commit[..12]);
     assert_eq!(fixture.cases.len(), 6);
     for case in &fixture.cases {
         assert_eq!(
@@ -790,29 +820,16 @@ fn the_fixture_draws_the_cases_of_this_file() {
             assert_eq!(case.wires[*name], *wire, "{}: wire {name}", case.name);
         }
         let slabs = dielectrics(&case.name);
-        assert_eq!(case.dielectrics.len(), slabs.len() + 1, "{}", case.name);
-        for ((bottom, top, epsilon_r), (want_bottom, want_top, want_epsilon)) in
-            case.dielectrics.iter().zip(slabs)
-        {
-            assert_eq!(
-                (*bottom, *epsilon_r),
-                (want_bottom, want_epsilon),
-                "{}",
-                case.name
-            );
-            assert_eq!(*top, Some(want_top), "{}", case.name);
-        }
-        let last = case.dielectrics.last().unwrap();
-        assert_eq!(last.1, None, "{}: the last slab is open", case.name);
-        assert_eq!(
-            last.2,
-            match model(&case.name) {
-                Model::Homogeneous => OXIDE,
-                Model::Stratified => AIR,
-            },
-            "{}",
-            case.name
-        );
+        let exterior = match slabs.last() {
+            Some((_, top, _)) => (*top, None, AIR),
+            None => (0.0, None, OXIDE),
+        };
+        let expected: Vec<_> = slabs
+            .into_iter()
+            .map(|(bottom, top, epsilon_r)| (bottom, Some(top), epsilon_r))
+            .chain([exterior])
+            .collect();
+        assert_eq!(case.dielectrics, expected, "{}", case.name);
         for run in &case.runs {
             assert_eq!(run.terminals, reference(case).terminals, "{}", case.name);
             for row in &run.c_farad {

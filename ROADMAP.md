@@ -57,14 +57,17 @@ Not yet on `main`, although the README names them:
   reference the capacitance solve is held to (#91,
   `pex/tests/fixtures/geode-fem.json`); they were solved outside the test
   suite and are agreed with to 1.3 to 2.4 % on the self entries, as far
-  as the reference's mesh error of about 4 % allows. Thin sheets are
+  as the reference's mesh error of about 4 % allows. The same fixture
+  holds a met1 pair, a met1/met2 crossing and a met1 wire between neighbours
+  on the planar sky130A stack (#155, #162). The stratified solve agrees
+  on every entry within the sum of its panel, mesh and box errors
+  (`cargo test --test geode_fem sky130 -- --nocapture`). Thin sheets are
   covered by closed forms and published strip values. The direct-current
   solutions of `geode-fem` for an L bend, a slotted plate, a taper, an
   oblique jog, one via and a 2 by 3 via array (with its cut currents) are a
   committed reference the resistance solve is held to (#156, #167, `pex/tests/fixtures/geode-conduction.json`): -0.53 to
-  +0.76 % from the reference, within the sum of the two refinement errors. Not
-  yet compared with a field solver: conductive substrates and the stackups
-  of a real process.
+  +0.76 % from the reference, within the sum of the two refinement errors.
+  Conductive substrates still need a field-solver comparison.
 - [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
   `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
   not exist. Nothing has needed the spec route so far.
@@ -107,8 +110,8 @@ from a file.
 - **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
   fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
-  electrostatic solves (conductive substrates, the stackups of a real
-  process, and a finer reference mesh than the about 4 % of #91), further
+  electrostatic solves (conductive substrates and a finer reference mesh
+  for the three synthetic cases of #91), further
   Magic / ngspice reference runs, plus passivity, conservation, reciprocity and
   mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
