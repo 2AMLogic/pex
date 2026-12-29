@@ -589,12 +589,7 @@ fn malformed_and_truncated_records_report_file_offsets() {
         );
     }
     let offset = start(false).len() + 5;
-    for (id, name) in [
-        (32, "XELEMENT"),
-        (32, "XELEMENT"),
-        (33, "XGEOMETRY"),
-        (127, "unknown"),
-    ] {
+    for (id, name) in [(32, "XELEMENT"), (33, "XGEOMETRY"), (127, "unknown")] {
         assert_eq!(
             Library::from_bytes(&stream(&cell(&[id as u8]))).unwrap_err(),
             Error::Unsupported {

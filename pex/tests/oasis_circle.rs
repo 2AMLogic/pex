@@ -29,7 +29,13 @@ fn sint(n: i64) -> Vec<u8> {
 
 /// START, the records and END, with the name table offsets in START.
 fn stream(records: &[u8]) -> Vec<u8> {
-    let mut bytes = b"%SEMI-OASIS\r\n\x01\x031.0\x00\xe8\x07\x00".to_vec();
+    stream_with_units(records, 1000)
+}
+
+fn stream_with_units(records: &[u8], units_per_um: u64) -> Vec<u8> {
+    let mut bytes = b"%SEMI-OASIS\r\n\x01\x031.0\x00".to_vec();
+    bytes.extend(uint(units_per_um));
+    bytes.push(0);
     bytes.extend([0; 12]);
     bytes.extend(records);
     let mut end = vec![2];
@@ -175,7 +181,7 @@ fn outlines_are_simple_symmetric_and_of_positive_area() {
         let outline = &read.layout.shapes[0].outline;
         assert!(doubled_area(outline) > 0, "radius {r}");
         let set = points(outline);
-        for turn in [|x, y| (-y, x), |x: i64, y: i64| (x, -y)] {
+        for turn in [|x: i64, y: i64| (-y, x), |x: i64, y: i64| (x, -y)] {
             let mut image: Vec<(i64, i64)> = set.iter().map(|&(x, y)| turn(x, y)).collect();
             image.sort_unstable();
             assert_eq!(image, set, "radius {r}");
@@ -191,6 +197,16 @@ fn outlines_are_simple_symmetric_and_of_positive_area() {
     assert_eq!(
         points(&one.layout.shapes[0].outline),
         [(6, 9), (7, 8), (7, 10), (8, 9)]
+    );
+}
+
+#[test]
+fn octagon_uses_the_documented_equal_area_construction() {
+    // The specified half-side ratio rounds to 74 DBU at this radius.
+    let read = read(&cell("TOP", &circle(68, 20, 216, 0, 0)));
+    assert_eq!(
+        points(&read.layout.shapes[0].outline),
+        octagon(0, 0, 216, 74)
     );
 }
 
@@ -371,7 +387,7 @@ fn a_circle_of_the_cut_width_is_one_via_cut() {
         let mut records = cell("V", &cut);
         records.extend(cell("TOP", &pads));
         records.extend([17, 0xb2, 1, b'V']); // turned by 90 degrees
-        records.extend(sint(700));
+        records.extend(sint(800));
         records.extend(sint(100));
         records
     };
@@ -383,7 +399,7 @@ fn a_circle_of_the_cut_width_is_one_via_cut() {
         layout.cuts,
         [Cut {
             via: 0,
-            centre: Point::new(300, 400)
+            centre: Point::new(400, 400)
         }]
     );
     let stack = stackup();
@@ -430,6 +446,38 @@ fn a_circle_of_the_cut_width_is_one_via_cut() {
             read_with(&design(cut), &map),
             Err(gds::Error::CutFootprint { .. })
         ));
+    }
+}
+
+#[test]
+fn fine_grid_via_width_must_match_the_circle_diameter() {
+    let units_per_um = 1u64 << 32;
+    let diameter = 1u64 << 30;
+    let records = cell("TOP", &circle(70, 44, diameter / 2, 0, 0));
+    let library = Library::from_bytes(&stream_with_units(&records, units_per_um)).unwrap();
+    let dbu_um = 1.0 / units_per_um as f64;
+    assert_eq!(library.dbu_um(), dbu_um);
+    let map =
+        LayerMap::from_json(r#"{"vias":[{"via":0,"gds_layer":70,"gds_datatype":44}]}"#).unwrap();
+    let mut stack = stackup();
+    stack.vias[0].cut_width_um = diameter as f64 * dbu_um;
+    assert_eq!(
+        library.read(&stack, &map).unwrap().layout.cuts,
+        [Cut {
+            via: 0,
+            centre: Point::new(0, 0),
+        }]
+    );
+    // The adjacent widths are exactly representable and differ by one DBU.
+    for width in [diameter - 1, diameter + 1] {
+        stack.vias[0].cut_width_um = width as f64 * dbu_um;
+        assert!(
+            matches!(
+                library.read(&stack, &map),
+                Err(gds::Error::CutFootprint { .. })
+            ),
+            "accepted via width {width} DBU"
+        );
     }
 }
 

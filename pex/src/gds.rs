@@ -1400,7 +1400,10 @@ fn is_square(outline: &[Point], width_um: f64, dbu_um: f64) -> bool {
 
 /// Whether `units` database units of `dbu_um` micrometres are `width_um`.
 fn is_width(units: i128, width_um: f64, dbu_um: f64) -> bool {
-    (units as f64 * dbu_um - width_um).abs() <= width_um * 1e-9
+    // Keep the conversion tolerance below half a database unit so that
+    // distinct integer widths cannot both match on a fine grid.
+    let tolerance = (width_um * 1e-9).min(dbu_um * 0.25);
+    (units as f64 * dbu_um - width_um).abs() <= tolerance
 }
 
 /// Whether `p` lies in the simple ring `outline`, its boundary included.

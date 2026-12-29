@@ -150,7 +150,7 @@ pub(super) fn repetition(c: &mut Cursor, kind: u64) -> Result<Vec<Point>> {
 
 /// `1 - √((4 - π) / 2)`: the half length of an axis-aligned side, over
 /// the radius, of the octagon with the area of the disk.
-const CIRCLE_SIDE: f64 = 0.344_909_391_965_504_5;
+const CIRCLE_SIDE: f64 = 0.344_863_622_437_966_4;
 
 /// The closed counter-clockwise octagon of a circle of positive radius
 /// about the origin, as the [`pex::oasis`](super) module docs define it.
