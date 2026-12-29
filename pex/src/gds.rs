@@ -61,9 +61,9 @@
 //! the placements along the tree compose into one, in integer
 //! arithmetic. A magnification other than one, an angle that is not a
 //! multiple of 90 degrees, and an absolute magnification or angle are
-//! refused where they are drawn: the outline would leave the database
-//! grid, and nothing is snapped. A coordinate beyond the limit of the
-//! engines is refused as well.
+//! refused where they are drawn, so placed vertices stay on the database
+//! grid. Rounding applies when constructing a `PATH` outline as described
+//! below. A coordinate beyond the limit of the engines is refused as well.
 //!
 //! With a window, in micrometres rounded to the database unit, a cell
 //! whose extent misses it is not entered, an element is kept whole when
@@ -71,11 +71,23 @@
 //! nothing. Nothing is cut at the edge of the window, so a net that
 //! crosses it stays one.
 //!
-//! A `PATH` becomes one outline from its offset edges, mitred joints and
-//! end extensions. Its segments must be axis-aligned, its width even in
-//! database units, and its outline, once the vertices that bound no area
-//! are dropped, a simple ring. Paths that double back
-//! or have round ends are refused. A `BOX` is a closed walk around the
+//! A `PATH` becomes one outline from its offset edges, joints and end
+//! extensions, for centrelines of any slope. Its width must be even in
+//! database units. A turn of more than 120 degrees is bevelled, a
+//! sharper mitre being longer than twice the half width. A round end
+//! (`PATHTYPE` 1) approximates a semicircle with half an octagon. Grid
+//! rounding can move a chord inside the semicircle. A label over only
+//! that excluded area gives [`Warning::LabelOffMetal`]. Oblique offsets
+//! are rounded per component to the nearest database unit. Axis-aligned
+//! and 45 degree edges keep their slopes through joints. At other slopes,
+//! rounding each joint can change the direction of an edge.
+//!
+//! The reader rejects a path that doubles back. A segment that is oblique,
+//! or joins an oblique one, must be long enough for the joints at its
+//! ends. After dropping vertices that bound no area, the outline must form
+//! a simple ring.
+//! An oblique outline merges where its edges cross other shapes on the
+//! grid and takes no etch bias. A `BOX` is a closed walk around the
 //! four corners of a rectangle. A `BOUNDARY` is read without its
 //! closing point and without a vertex repeated next to itself, and is
 //! to be a simple ring.
@@ -143,6 +155,7 @@ pub(crate) mod elements;
 mod flatten;
 mod map;
 pub(crate) mod records;
+mod stroke;
 
 pub use map::{FillMap, LabelMap, ViaMap};
 
@@ -449,18 +462,15 @@ pub enum Error {
         /// The side of the cut of its via layer, in micrometres.
         cut_width_um: f64,
     },
-    /// A path with a segment that is parallel to no axis.
-    ObliquePath {
+    /// A path with a segment, oblique or joined to an oblique one, too
+    /// short for the joints at its ends: the offset edge would run
+    /// backwards.
+    CollapsedPath {
         /// Where it was drawn.
         place: Place,
     },
     /// A path drawn with a negative extension.
     NegativePathExtension {
-        /// Where it was drawn.
-        place: Place,
-    },
-    /// A path with round ends, which no polygon of the grid holds.
-    RoundEndPath {
         /// Where it was drawn.
         place: Place,
     },
@@ -745,10 +755,9 @@ impl fmt::Display for Error {
                  the grid"
             ),
             Self::DegeneratePath { place } => write!(f, "{place} is a path of one point"),
-            Self::ObliquePath { place } => write!(
+            Self::CollapsedPath { place } => write!(
                 f,
-                "{place} is a path with a segment parallel to no axis: its outline leaves the \
-                 grid"
+                "{place} is a path with a segment too short for the joints at its ends"
             ),
             Self::ReversedPath { place } => {
                 write!(f, "{place} is a path that doubles back on itself")
@@ -764,10 +773,6 @@ impl fmt::Display for Error {
             Self::NegativePathExtension { place } => {
                 write!(f, "{place} is a path drawn with a negative extension")
             }
-            Self::RoundEndPath { place } => write!(
-                f,
-                "{place} is a path with round ends, which no polygon of the grid holds"
-            ),
             Self::UnknownPathType { place, pathtype } => {
                 write!(
                     f,

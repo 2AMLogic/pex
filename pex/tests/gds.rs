@@ -2054,19 +2054,9 @@ fn geometry_the_grid_cannot_hold_is_refused_by_name() {
             "element 0 of cell `TOP` is a path of one point",
         ),
         (
-            one(&[path(68, Some(0), Some(10), None, &[(0, 0), (100, 100)])]),
-            Error::ObliquePath { place: place(0) },
-            "element 0 of cell `TOP` is a path with a segment parallel to no axis: its outline leaves the grid",
-        ),
-        (
             one(&[path(68, Some(4), Some(10), Some((-5, 0)), &[(0, 0), (100, 0)])]),
             Error::NegativePathExtension { place: place(0) },
             "element 0 of cell `TOP` is a path drawn with a negative extension",
-        ),
-        (
-            one(&[path(68, Some(1), Some(10), None, &[(0, 0), (100, 0)])]),
-            Error::RoundEndPath { place: place(0) },
-            "element 0 of cell `TOP` is a path with round ends, which no polygon of the grid holds",
         ),
         (
             one(&[path(68, Some(7), Some(10), None, &[(0, 0), (100, 0)])]),
@@ -3163,6 +3153,41 @@ fn a_short_flush_leg_does_not_add_metal_beyond_its_end() {
             .sum();
         assert_eq!(doubled_area, 420_000);
     }
+}
+
+#[test]
+fn labels_at_a_round_end_follow_its_grid_polygon() {
+    use gds::*;
+    // Both texts lie inside the radius-20 semicircle about (60, 80).
+    // At x = 54 the rounded chord from (49, 98) to (66, 101) passes
+    // between y = 98 and y = 99.
+    let stream = one(&[
+        path(68, Some(1), Some(40), None, &[(0, 0), (60, 80)]),
+        text(68, 5, "A", (54, 98)),
+        text(68, 5, "B", (54, 99)),
+    ]);
+    let stackup = stackup();
+    let read = Library::from_bytes(&stream)
+        .unwrap()
+        .read(&stackup, &labels_only())
+        .unwrap();
+    assert_eq!(
+        read.warnings,
+        [Warning::LabelOffMetal {
+            text: "B".to_owned(),
+            layer: "M1".to_owned(),
+            at: Point::new(54, 99),
+        }]
+    );
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(
+        nets.net("A")
+            .unwrap()
+            .pins()
+            .map(|pin| pin.node_name())
+            .collect::<Vec<_>>(),
+        ["A"]
+    );
 }
 
 #[test]
