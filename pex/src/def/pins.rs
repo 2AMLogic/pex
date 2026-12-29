@@ -12,7 +12,7 @@ use ariadne_pnr::lef::{PinDirection as LefDirection, Shape as LefShape};
 use crate::layout::{Pin, PinKind};
 use crate::spef::Direction;
 
-use super::{Error, Place, Reader, Rect, Warning};
+use super::{names, Error, Place, Reader, Rect, Warning};
 
 /// Reads the `PINS` entries: every shape of a pin as metal of its net,
 /// and its first rectangle as its terminal.
@@ -224,7 +224,7 @@ fn component_pin(
         LefDirection::Output | LefDirection::OutputTristate => Direction::Output,
         LefDirection::Inout | LefDirection::Feedthru => Direction::InOut,
     };
-    let path: Vec<String> = component.name.split(divider).map(str::to_owned).collect();
+    let path = names::levels(&component.name, Some(divider));
     // A point of the macro is taken from its origin to the cell's lower
     // left corner, turned and mirrored by the orientation about that
     // corner, then moved to the component's location.

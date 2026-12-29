@@ -1822,8 +1822,8 @@ fn opensta_annotates_every_net_of_the_spef_file() {
 impl Directory {
     /// A directory with the fixture's files and its stackup in TOML and
     /// JSON, a JSON layout and a GDSII stream.
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("pex-def-cli-{}", std::process::id()));
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("pex-def-{tag}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("routed.lef"), LEF).unwrap();
         fs::write(dir.join("routed-cells.lef"), CELLS).unwrap();
@@ -1859,7 +1859,7 @@ const MESH: &[&str] = &[
 
 #[test]
 fn the_command_reads_a_design_with_its_library() {
-    let dir = Directory::new();
+    let dir = Directory::new("cli");
     let stackup = stackup();
     let mut options = mesh();
     options.design = "routed".to_owned();
@@ -2174,4 +2174,112 @@ fn a_design_is_read_with_the_library_it_was_checked_against() {
     assert_eq!(library.dbu_per_micron(), 2000);
     drop(library);
     assert_eq!(design.read(&stackup()).unwrap(), read());
+}
+
+#[test]
+fn the_command_does_not_overwrite_a_lef_input() {
+    let dir = Directory::new("lef-output");
+    for (output, lef) in [
+        ("--spef", "routed.lef"),
+        ("--spef", "routed-cells.lef"),
+        ("--spice", "routed.lef"),
+        ("--json", "./routed-cells.lef"),
+    ] {
+        let mut args = vec![
+            "--layout",
+            "routed.def",
+            "--stackup",
+            "stackup.toml",
+            "--lef",
+            "routed.lef",
+            "--lef",
+            "routed-cells.lef",
+            output,
+            lef,
+        ];
+        args.extend_from_slice(MESH);
+        let (ok, stderr) = dir.pex(&args);
+        assert!(!ok, "{output} {lef}");
+        assert!(
+            stderr.contains(&format!("{output} and --lef name the same file")),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(dir.path("routed.lef")).unwrap(), LEF);
+        assert_eq!(
+            fs::read_to_string(dir.path("routed-cells.lef")).unwrap(),
+            CELLS
+        );
+    }
+}
+
+#[test]
+fn escapes_in_names_are_decoded() {
+    let stackup = stackup();
+    let dotted = with(DEF, "DIVIDERCHAR \"/\" ;", "DIVIDERCHAR \".\" ;");
+    for (name, path, spef_name) in [
+        ("block.leaf", &["block", "leaf"][..], "*I block/leaf:A I\n"),
+        (r"block\.leaf", &["block.leaf"][..], "*I block.leaf:A I\n"),
+    ] {
+        let def = with(&dotted, "U1", name);
+        let read = read_with(&def, LEF, CELLS, &stackup).unwrap();
+        assert!(
+            read.layout.pins.iter().any(|pin| pin.name == "A"
+                && pin.kind
+                    == PinKind::Instance {
+                        path: path.iter().map(|&level| level.to_owned()).collect()
+                    }),
+            "{name}: {:?}",
+            read.layout.pins
+        );
+        let spef = extract(&read.layout, &stackup, &mesh()).spef().unwrap();
+        assert!(spef.contains(spef_name), "{name}: {spef}");
+    }
+
+    // The port `in` and its net, spelled with escaped bus-bit characters.
+    let escaped = r"in\[0\]";
+    let def = with(DEF, "- in ", &format!("- {escaped} "));
+    let def = with(&def, "PIN in )", &format!("PIN {escaped} )"));
+    let def = with(&def, "NET in ", &format!("NET {escaped} "));
+    let read = read_with(&def, LEF, CELLS, &stackup).unwrap();
+    assert!(read
+        .layout
+        .pins
+        .iter()
+        .any(|pin| pin.kind == PinKind::Port && pin.name == "in[0]"));
+    assert!(read
+        .layout
+        .shapes
+        .iter()
+        .any(|shape| shape.net.as_deref() == Some("in[0]")));
+
+    // Two nets the escapes alone tell apart are not merged.
+    let def = with(DEF, "- out (", "- a[0] (");
+    let def = with(&def, "- mid (", r"- a\[0\] (");
+    let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+    assert!(matches!(error, Error::AmbiguousName { .. }), "{error}");
+}
+
+#[test]
+fn a_generated_via_with_a_layer_out_of_role_is_refused() {
+    let stackup = stackup();
+    for (layers, layer, role) in [
+        ("m1 m2 m2", "m2", "cut layer"),
+        ("via1 via1 m2", "via1", "bottom conductor"),
+        ("m2 via1 m1", "via1", "cut layer"),
+        ("m1 via1 m1", "m1", "top conductor"),
+    ] {
+        let def = with(DEF, "+ LAYERS m1 via1 m2", &format!("+ LAYERS {layers}"));
+        let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+        let expected = Error::ViaLayerRole {
+            layer: layer.to_owned(),
+            role,
+            at: Place::Via {
+                net: "vdd".to_owned(),
+                via: "vgen".to_owned(),
+                at: (2600, 850),
+            },
+        };
+        assert_eq!(error, expected, "{layers}");
+        assert!(error.to_string().contains("via `vgen`"), "{error}");
+    }
 }

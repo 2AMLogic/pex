@@ -218,7 +218,10 @@ fn shapes(reader: &Reader, via: &ViaReference, place: &Place) -> Result<Vec<Shap
                     },
                 })
                 .collect()),
-            ViaDefinition::Generated(rule) => generated(rule, place),
+            ViaDefinition::Generated(rule) => {
+                roles(reader, rule, place)?;
+                generated(rule, place)
+            }
         };
     }
     let Some(lef_via) = reader.technology.vias.iter().find(|v| v.name == via.name) else {
@@ -249,6 +252,35 @@ fn shapes(reader: &Reader, via: &ViaReference, place: &Place) -> Result<Vec<Shap
             })
         })
         .collect())
+}
+
+/// Refuses a generated via whose `LAYERS` are not a conductor, a cut
+/// layer above it and a conductor above that: each shape is read by the
+/// kind of its layer, so a misnamed cut layer would draw cuts as metal.
+fn roles(reader: &Reader, rule: &GeneratedVia, place: &Place) -> Result<(), Error> {
+    let mut below = None;
+    let roles = ["bottom conductor", "cut layer", "top conductor"];
+    for (role, layer) in roles.into_iter().zip(&rule.layers) {
+        let found = reader
+            .technology
+            .layers
+            .iter()
+            .enumerate()
+            .find(|(_, declared)| declared.name == *layer)
+            .filter(|(_, declared)| match declared.kind {
+                LayerKind::Cut(_) => role == "cut layer",
+                LayerKind::Routing(_) | LayerKind::Masterslice => role != "cut layer",
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .filter(|&index| below.is_none_or(|below| index > below));
+        below = Some(found.ok_or_else(|| Error::ViaLayerRole {
+            layer: layer.clone(),
+            role,
+            at: place.clone(),
+        })?);
+    }
+    Ok(())
 }
 
 /// The shapes of a generated via about its origin: `ROWCOL` cuts of

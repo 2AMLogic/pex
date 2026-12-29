@@ -856,6 +856,9 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     if let Some(path) = &args.structure {
         named.push(("--structure", resolved_path(path)));
     }
+    for path in &args.lef {
+        named.push(("--lef", resolved_path(path)));
+    }
     let map = args.layer_map.as_deref().map(|path| ("--layer-map", path));
     let outputs = outputs
         .into_iter()

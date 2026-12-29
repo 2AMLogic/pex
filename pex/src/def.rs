@@ -75,7 +75,16 @@
 //! Nothing else is read: `BLOCKAGES`, `OBS`, rows, tracks, sites and
 //! regions are not metal. Masks on a via, the `SPACING` and
 //! `DESIGNRULEWIDTH` of a pin shape and a wire's `USE` change no
-//! geometry. Names are as the DEF and LEF spell them.
+//! geometry.
+//!
+//! # Names
+//!
+//! A `\\` in a DEF name escapes the character after it, and is not part
+//! of the name of a net, a port or an instance in the layout. The
+//! `DIVIDERCHAR` separates the levels of an instance path only where it
+//! is not escaped. Two net names that differ only in their escapes are
+//! [`Error::AmbiguousName`]. Errors and warnings name things as the DEF
+//! spells them.
 //!
 //! # Faults
 //!
@@ -139,6 +148,7 @@ use crate::layout::{Cut, Layout, Pin, Shape};
 use crate::resistance::{Point, COORDINATE_LIMIT};
 use crate::stackup::{Stackup, ViaLayer};
 
+mod names;
 mod pins;
 mod vias;
 mod wires;
@@ -320,6 +330,23 @@ pub enum Error {
         /// Where it is placed.
         at: Place,
     },
+    /// A generated via whose `LAYERS` name a layer that cannot take its
+    /// place in the stack.
+    ViaLayerRole {
+        /// The LEF layer.
+        layer: String,
+        /// The place it is named for.
+        role: &'static str,
+        /// Where the via is placed.
+        at: Place,
+    },
+    /// Two net names of the DEF that differ only in their escapes.
+    AmbiguousName {
+        /// One name, as the DEF spells it.
+        first: String,
+        /// The other.
+        second: String,
+    },
     /// A wire under a nondefault rule the DEF does not define.
     UnknownRule {
         /// The rule.
@@ -431,6 +458,16 @@ impl fmt::Display for Error {
                     .map(|c| format!("`{c}`"))
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+            Self::ViaLayerRole { layer, role, at } => write!(
+                f,
+                "{at} is generated with `{layer}` as its {role}, which that LEF layer cannot be: \
+                 `LAYERS` names a conductor, a cut layer above it and a conductor above that"
+            ),
+            Self::AmbiguousName { first, second } => write!(
+                f,
+                "net names `{first}` and `{second}` differ only in their escapes: \
+                 the model cannot tell them apart"
             ),
             Self::UnknownRule { rule, net, layer } => write!(
                 f,
@@ -592,6 +629,7 @@ impl Design {
         }
         pins::ports(&mut reader)?;
         pins::connections(&mut reader)?;
+        names::decode(&mut reader)?;
         let omitted = &reader.technology.omitted;
         if omitted.statements() > 0 {
             let mut keywords: Vec<&'static str> = Vec::new();
