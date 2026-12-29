@@ -1,0 +1,38 @@
+# chronos on the SPEF of the fixture of pex/tests/def.rs, one net per file.
+#
+# chronos: 2AMLogic/chronos main at 34193992d44b177ac106aab495f6eadc0e30d2b7
+# (2026-12-29), a checkout of that commit built with `cargo build -p chronos`
+# (workspace version 0.0.0; chronos has no release). Recorded 2026-12-29.
+#
+# The design: the fixture's LEF and cells, the Verilog `top` of the test with
+# the Liberty of the test (`buf.lib`) save that `VPWR` is an input pin, since
+# chronos takes an inout pin of two instances as two drivers of one net; an
+# SDC with a virtual clock of 10 ns, a 0.02 ns transition and 0.2 ns of input
+# delay on `in`, 0.2 ns (0.1 ns min) of output delay and a 0.01 pF load on
+# `out3`; and the SPEF the `pex` command writes from `routed.def` at
+# `--max-edge 0.2 --max-cell 1000`, split at its `*D_NET` records into
+# `<net>.spef`. For each net, from the directory holding the files:
+#
+#   chronos report --liberty buf.lib --verilog top.v --sdc top.sdc \
+#       --spef <net>.spef --top top --out report.json
+#
+# `in` is a resistive tree and is annotated: its port point carries 0.8246 fF,
+# the 0.5 fF of the pin and the 0.3246 fF of wire that OpenSTA reports as the
+# total of the net (opensta-def-spef.txt). The other nets pex extracts from
+# a sheet of metal on one layer, a mesh, and a mesh has resistive loops,
+# which the Elmore delay of chronos takes no account of: each is refused as
+# NotATree, naming a loop. OpenSTA reads every net.
+#
+# net in: exit 0.
+# net out: chronos: net-out.spef: SPEF net "out" is not a resistive tree:
+#   resistive loop between out:2 and out:3
+#   exit 1
+# net mid: chronos: net-mid.spef: SPEF net "mid" is not a resistive tree:
+#   resistive loop between mid:4 and mid:2
+#   exit 1
+# net out3: chronos: net-out3.spef: SPEF net "out3" is not a resistive tree:
+#   resistive loop between out3 and out3:3
+#   exit 1
+# net vdd: chronos: net-vdd.spef: SPEF net "vdd" is not a resistive tree:
+#   resistive loop between U1:VPWR and vdd:2
+#   exit 1

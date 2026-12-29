@@ -1,0 +1,79 @@
+26Q3-1510-g6cb3f2b704
+[INFO ODB-0227] LEF file: routed.lef, created 3 layers, 1 vias
+[INFO ODB-0227] LEF file: routed-cells.lef, created 1 library cells
+Net in
+ Pin capacitance: 0.500000000
+ Wire capacitance: 0.324626863
+ Total capacitance: 0.824626863
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ in input port
+
+Load pins
+ U1/A input (BUF) 0.500000000
+
+Net out
+ Pin capacitance: 0.500000000
+ Wire capacitance: 0.984687448
+ Total capacitance: 1.484687448
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U1/Z output (BUF)
+
+Load pins
+ U2/A input (BUF) 0.500000000
+
+Net mid
+ Pin capacitance: 0.500000000
+ Wire capacitance: 1.053640127
+ Total capacitance: 1.553640127
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U2/Z output (BUF)
+
+Load pins
+ U3/A input (BUF) 0.500000000
+
+Net out3
+ Pin capacitance: 0.000000000
+ Wire capacitance: 0.148833275
+ Total capacitance: 0.148833275
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ U3/Z output (BUF)
+
+Load pins
+ out3 output port
+
+Net vdd
+ Pin capacitance: 0.000000000
+ Wire capacitance: 2.268574715
+ Total capacitance: 2.268574715
+ Number of drivers: 4
+ Number of loads: 4
+ Number of pins: 4
+
+Driver pins
+ U1/VPWR bidirect (BUF)
+ U2/VPWR bidirect (BUF)
+ U3/VPWR bidirect (BUF)
+ vdd bidirect port
+
+Load pins
+ U1/VPWR bidirect (BUF)
+ U2/VPWR bidirect (BUF)
+ U3/VPWR bidirect (BUF)
+ vdd bidirect port
+

@@ -17,3 +17,4 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 crc32fast = "1.5"
+ariadne-pnr = "0.1.0"

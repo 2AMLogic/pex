@@ -1,0 +1,49 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MACRO BUF
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  FOREIGN BUF 0 0 ;
+  SIZE 1.38 BY 1.0 ;
+  SYMMETRY X Y ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER m1 ;
+        RECT 0.1 0.3 0.3 0.5 ;
+      END
+  END A
+  PIN Z
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER m1 ;
+        RECT 1.08 0.3 1.28 0.5 ;
+      END
+  END Z
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER m1 ;
+        RECT 0.1 0.8 0.3 0.9 ;
+      END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER m1 ;
+        RECT 0.5 0.8 0.9 0.9 ;
+      END
+  END VGND
+  OBS
+    LAYER m1 ;
+      RECT 0.4 0.1 1.0 0.2 ;
+  END
+END BUF
+END LIBRARY

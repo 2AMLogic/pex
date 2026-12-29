@@ -38,7 +38,8 @@ pins of a layout drawn against a stackup into nets with their sheets, and
 `pex::pipeline` takes a layout model and a stackup through all of it to a
 reduced RC network, a SPEF file, a SPICE `.subckt` and a JSON summary; the
 `pex` command runs that pipeline on the layout in its JSON form or read
-from a binary GDSII or OASIS stream:
+from a binary GDSII or OASIS stream or a routed DEF design with its LEF
+library:
 
 ```sh
 pex --layout layout.json --stackup stackup.json \
@@ -48,6 +49,9 @@ pex --layout layout.json --stackup stackup.json \
 pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     [--cell TOP] [--window 0,0,50,50] --spef out.spef --json out.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
+
+pex --layout routed.def --lef tech.lef --lef cells.lef --stackup stackup.toml \
+    --spef out.spef --epsilon-r 3.9 --max-edge 1 --max-cell 1000
 ```
 
 `--refine <n>` also extracts at `n` finer meshes, each with every cell cut in
@@ -91,6 +95,36 @@ of materialized names. It tracks up to 2^20 distinct forward references to
 property names and strings. The layer map's `expansion_limit` separately bounds
 placed elements and instances in the selected cell (default 2^20). The
 shared hierarchy walk uses an explicit stack and detects cycles.
+
+A `.def` layout is a DEF 5.8 design, read with the LEF 5.8 files of
+`--lef`, the technology first. The files are parsed by
+[`ariadne-pnr`](https://crates.io/crates/ariadne-pnr), and
+[`pex::def`](pex/src/def.rs) takes into the layout model:
+
+- the horizontal and vertical wires of `NETS` and `SPECIALNETS`, at the LEF,
+  `NONDEFAULTRULES` (with `TAPER` and `TAPERRULE`) or special-wire width,
+  with their point extensions, and regular-net `RECT` patches;
+- LEF vias, DEF `VIAS` and generated via arrays, as cuts and metal
+  enclosures;
+- the rectangles and polygons of top-level `PINS` (named `<port>`), and the
+  LEF `PORT` geometry of connected instance pins (named `<inst>:<pin>`) under
+  the component's orientation.
+
+Each LEF routing layer is the stackup conductor of the same name, and each
+cut must be the `cut_width_um` square of the one stackup via between its two
+conductors. Electrical values come from the stackup, not the LEF. An
+unresolved layer, via, rule or pin, a construct outside this subset (a
+non-manhattan wire, an odd wire width in database units, `MASK` or `STYLE` on
+a wire) and a cut the model cannot hold are errors that name where they are.
+`BLOCKAGES`, `OBS` and the pins of unconnected instances add no metal. The
+full rules are in the module documentation.
+
+`cargo test --test def` checks the reader on a fixture written for this
+repository. Its committed records show OpenSTA reading all five nets of the
+SPEF, and chronos annotating the one net that is a resistive tree and
+refusing the other four as `NotATree`
+(`pex/tests/fixtures/chronos-def-spef.txt` gives the chronos commit and
+command).
 
 To read the dielectric layers from a shared v1 structure JSON file, pass
 it with `--structure`. The accompanying `--stackup` is a native process
@@ -238,8 +272,8 @@ geometry, dielectric stackup descriptions, and
    shared structure file (JSON,
    format version 1) supplies the dielectric layers while the process table
    supplies the conductors and vias. `pex::gds` and `pex::oasis` read GDSII
-   and OASIS into the layout model with a shared layer map. DEF/LEF ingestion
-   remains planned.
+   and OASIS into the layout model with a shared layer map, and `pex::def` reads
+   routed DEF with its LEF library.
 3. **Resistance network extractor (partially implemented).** Finite-volume
    meshing handles traces, bends, tapers, and slots whose edges have any
    slope. Each via cut adds its stackup resistance between the contacted layers.

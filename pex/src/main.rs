@@ -3,10 +3,11 @@
 //! summary, through [`pex::pipeline`].
 //!
 //! ```text
-//! pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+//! pex --layout <layout.json|gds|oas|def> --stackup <stackup.json|toml>
 //!     [--structure <structure.json> [--substrate-depth <um>]]
 //!     [--corners <corners.json|toml> --corner <name>]
 //!     [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
+//!     [--lef <file>]...
 //!     [--spef <file>] [--spice <file>] [--json <file>]
 //!     (--epsilon-r <f> [--ground-plane <z um>]
 //!      | --stratified [--top-epsilon-r <f>] [--backside open|ground]
@@ -124,6 +125,7 @@ use std::process::ExitCode;
 use pex::capacitance::{
     Backside, Boundary, Medium, SolveError, StratifiedMedium, SurfaceConvention,
 };
+use pex::def::{self, Design, Library as LefLibrary};
 use pex::gds::{self, LayerMap, Library};
 use pex::layout::Layout;
 use pex::oasis;
@@ -137,10 +139,11 @@ const USAGE: &str = "\
 pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON summary
 
 USAGE:
-    pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+    pex --layout <layout.json|gds|oas|def> --stackup <stackup.json|toml>
         [--structure <structure.json> [--substrate-depth <um>]]
         [--corners <corners.json|toml> --corner <name>]
         [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
+        [--lef <file>]...
         [--spef <file>] [--spice <file>] [--json <file>]
         (--epsilon-r <f> [--ground-plane <z um>] |
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
@@ -151,7 +154,8 @@ USAGE:
         [--design <name>] [--subckt <name>]
 
 OPTIONS:
-    --layout <file>        OASIS (signature, any name), GDSII (.gds), or a JSON layout model
+    --layout <file>        OASIS (signature, any name), GDSII (.gds), DEF (.def, with --lef), or a
+                           JSON layout model
     --stackup <file>       A stackup document, JSON or TOML by its extension
     --structure <file>     Read dielectric layers from a v1 structure JSON file. Give the
                            conductors and vias in --stackup with dielectrics = [] (TOML)
@@ -164,6 +168,7 @@ OPTIONS:
     --layer-map <file>     The layer map of a GDSII or OASIS stream: via layers, label layers, pins, JSON or TOML
     --cell <name>          The cell of the stream to read; without it, the only cell no other references
     --window <x0,y0,x1,y1> Keep a GDSII or OASIS stream to the window, in micrometres; whole shapes
+    --lef <file>           A LEF 5.8 file of a DEF design: repeat per file, the technology first
     --spef <file>          Write the IEEE 1481 SPEF file
     --spice <file>         Write the SPICE subcircuit of the reduced network
     --json <file>          Write the JSON summary
@@ -200,7 +205,7 @@ OPTIONS:
                            no more than windows; the files are the same at any count)
     --float-unnamed        Let every conductor that no net names and no pin bounds float in the
                            capacitance solve, as marked fill does; held at zero volts without it
-    --design <name>        The design name of the SPEF file (default top)
+    --design <name>        The design name of the SPEF file (default top, or the DEF design name)
     --subckt <name>        The subcircuit name (default extracted_rc)
     -h, --help             Print this help
 
@@ -239,6 +244,7 @@ struct Args {
     layer_map: Option<PathBuf>,
     cell: Option<String>,
     window: Option<String>,
+    lef: Vec<PathBuf>,
     spef: Option<PathBuf>,
     spice: Option<PathBuf>,
     json: Option<PathBuf>,
@@ -339,6 +345,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
             "--layer-map" => parsed.layer_map = Some(reader.path(&flag)?),
             "--cell" => parsed.cell = Some(reader.value(&flag)?),
             "--window" => parsed.window = Some(reader.value(&flag)?),
+            "--lef" => parsed.lef.push(reader.path(&flag)?),
             "--spef" => parsed.spef = Some(reader.path(&flag)?),
             "--spice" => parsed.spice = Some(reader.path(&flag)?),
             "--json" => parsed.json = Some(reader.path(&flag)?),
@@ -394,6 +401,8 @@ enum Fault {
     Layout(serde_json::Error),
     Stream(&'static str, gds::Error),
     Oasis(oasis::Error),
+    Lef(Box<def::Error>),
+    Def(Box<def::Error>),
     LayerMapJson(serde_json::Error),
     LayerMapToml(toml::de::Error),
     Medium(SolveError),
@@ -429,6 +438,8 @@ impl fmt::Display for Fault {
             Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
             Self::Stream(format, error) => write!(f, "the {format} stream cannot be read: {error}"),
             Self::Oasis(error) => write!(f, "the OASIS stream cannot be read: {error}"),
+            Self::Lef(error) => write!(f, "{error}"),
+            Self::Def(error) => write!(f, "{error}"),
             Self::LayerMapJson(error) => {
                 write!(f, "the layer map is not in its JSON form: {error}")
             }
@@ -512,14 +523,24 @@ fn corner(args: &Args) -> Result<Option<Corner>, Fault> {
     Ok(Some(corner.clone()))
 }
 
-/// Open the layout once. Sniff its signature before applying filename rules.
+/// The layout of `--layout`, what was left out of it, and the name of
+/// the design it names: a DEF names one.
+struct Input {
+    layout: Layout,
+    warnings: Vec<String>,
+    design: Option<String>,
+}
+
+/// Open the layout once. Sniff its signature before applying filename
+/// rules, then the extension: GDSII, DEF, or the JSON form.
 fn layout(
     path: &Path,
     stackup: &Stackup,
     map: Option<&Path>,
     cell: Option<&str>,
     window: Option<&str>,
-) -> Result<(Layout, Vec<gds::Warning>), Fault> {
+    lef: &[PathBuf],
+) -> Result<Input, Fault> {
     let read_error = |source| Fault::Read {
         path: path.to_owned(),
         source,
@@ -547,7 +568,8 @@ fn layout(
     } else {
         file.read_to_end(&mut bytes).map_err(read_error)?;
     }
-    if !oasis && path.extension().is_none_or(|ext| ext != "gds") {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if !oasis && extension != Some("gds") {
         let stray = [
             ("--layer-map", map.is_some()),
             ("--cell", cell.is_some()),
@@ -561,13 +583,40 @@ fn layout(
                 path.display()
             )));
         }
+        if extension == Some("def") {
+            if lef.is_empty() {
+                return Err(Fault::Usage(format!(
+                    "a DEF layout needs its LEF library: --lef <file> for {}",
+                    path.display()
+                )));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|e| read_error(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+            return read_def(&text, stackup, lef);
+        }
+        if !lef.is_empty() {
+            return Err(Fault::Usage(format!(
+                "--lef requires a DEF layout, got {}",
+                path.display()
+            )));
+        }
         let text = String::from_utf8(bytes)
             .map_err(|e| read_error(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         return Layout::from_json(&text)
-            .map(|layout| (layout, Vec::new()))
+            .map(|layout| Input {
+                layout,
+                warnings: Vec::new(),
+                design: None,
+            })
             .map_err(Fault::Layout);
     }
 
+    if !lef.is_empty() {
+        return Err(Fault::Usage(format!(
+            "--lef requires a DEF layout, got {}",
+            path.display()
+        )));
+    }
     let mut map = match map {
         Some(path) => layer_map(path)?,
         None => LayerMap::default(),
@@ -588,7 +637,33 @@ fn layout(
             .and_then(|lib| lib.read(stackup, &map))
             .map_err(|e| Fault::Stream("GDSII", e))?
     };
-    Ok((read.layout, read.warnings))
+    Ok(Input {
+        layout: read.layout,
+        warnings: read.warnings.iter().map(ToString::to_string).collect(),
+        design: None,
+    })
+}
+
+/// A DEF design with the LEF library of the `--lef` files, the first the
+/// technology and the others cells, against `stackup`: the layout, what
+/// is left out, and the design's name.
+fn read_def(text: &str, stackup: &Stackup, lef: &[PathBuf]) -> Result<Input, Fault> {
+    let (first, cells) = lef.split_first().expect("--lef names at least one file");
+    let mut library = LefLibrary::parse(&read(first)?).map_err(|e| Fault::Lef(Box::new(e)))?;
+    for cells_file in cells {
+        library
+            .load_cells(&read(cells_file)?)
+            .map_err(|e| Fault::Lef(Box::new(e)))?;
+    }
+    let design = Design::parse(text, &library).map_err(|e| Fault::Def(Box::new(e)))?;
+    let read = design
+        .read(&library, stackup)
+        .map_err(|e| Fault::Def(Box::new(e)))?;
+    Ok(Input {
+        layout: read.layout,
+        warnings: read.warnings.iter().map(ToString::to_string).collect(),
+        design: Some(design.name().to_owned()),
+    })
 }
 
 /// The layer map at `path`: JSON or TOML by its extension.
@@ -682,11 +757,13 @@ fn dielectric(args: &Args, stackup: &Stackup) -> Result<Dielectric, Fault> {
     }
 }
 
-/// The options of the extraction from the command line over the defaults.
-fn options(args: &Args) -> Options {
+/// The options of the extraction from the command line over the
+/// defaults; the design is `--design`, else `design`, the name the layout
+/// gives, else the default.
+fn options(args: &Args, design: Option<&str>) -> Options {
     let mut options = Options::default();
-    if let Some(design) = &args.design {
-        options.design = design.clone();
+    if let Some(design) = args.design.as_deref().or(design) {
+        options.design = design.to_owned();
     }
     if let Some(surface) = args.surface {
         options.surface = surface;
@@ -809,15 +886,17 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     if let Some(corner) = corner(&args)? {
         stackup = corner.apply(&stackup).map_err(Fault::Corner)?;
     }
-    let (layout, stream_warnings) = layout(
+    let input = layout(
         &layout_path,
         &stackup,
         args.layer_map.as_deref(),
         args.cell.as_deref(),
         args.window.as_deref(),
+        &args.lef,
     )?;
+    let layout = input.layout;
     let dielectric = dielectric(&args, &stackup)?;
-    let options = options(&args);
+    let options = options(&args, input.design.as_deref());
     let mut extraction = match &refinement {
         Some(refinement) => pipeline::refine(&layout, &stackup, &dielectric, &options, refinement),
         None => pipeline::extract(&layout, &stackup, &dielectric, &options),
@@ -828,7 +907,7 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
             .into_iter()
             .map(|layer| pipeline::Warning::NonConductingMaterial { layer }),
     );
-    for warning in &stream_warnings {
+    for warning in &input.warnings {
         eprintln!("pex: warning: {warning}");
     }
     for warning in &extraction.summary.warnings {
