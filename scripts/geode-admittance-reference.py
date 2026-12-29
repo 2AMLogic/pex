@@ -21,6 +21,7 @@ commit the fixture was made with. The finest solves take up to about 23 GB
 of memory and, on a loaded host, tens of minutes each, with a direct LU.
 `--cases` solves a subset, and the `cases` of several such outputs may be
 joined into one fixture; `--only` and `--keep` serve debugging.
+Without `--output`, stdout contains the fixture alone. Progress goes to stderr.
 """
 
 import argparse
@@ -265,7 +266,7 @@ def solve_case(case, args):
         })
         mid = runs[-1]["admittance"][1]
         print(stem, eqs["n_dof"], mid["g_siemens"][0][0], mid["c_farad"][0][0],
-              runs[-1]["wall_time_s"], flush=True)
+              runs[-1]["wall_time_s"], file=sys.stderr, flush=True)
         if not args.keep:
             shutil.rmtree(directory)
     return runs

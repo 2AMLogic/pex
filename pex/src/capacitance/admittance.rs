@@ -243,9 +243,12 @@
 //! larger of its two changes as the error. The box error is the larger of
 //! the half-difference of the wall conditions and the near-to-far change,
 //! or the 20 to 200 mm step. The panel error is twice the change between
-//! gradings. Every entry is held to the sum of the three; none is read off
-//! the difference. One coupling of each symmetric pair is listed; errors
-//! and differences are percentages of the reference value.
+//! gradings. The difference must be within the sum of the three errors.
+//! Each panel error must also stay below a fixed limit from the PEX-only
+//! refinement study in `pex/tests/geode_admittance.rs`, so a faulty fine
+//! solve cannot raise its own allowance. One coupling of each symmetric
+//! pair is listed. Errors and differences are percentages of the reference
+//! value.
 //!
 //! | Case | `f / f_p` | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
 //! |------|-----------|-------|-------|-------------|------------|-------------|------------|-----------|

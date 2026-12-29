@@ -54,6 +54,10 @@
 //!   size has `1 / (2^p - 1)` of its last change left, and the factor of two
 //!   covers every order above 0.585. A third grading takes minutes per case,
 //!   so the order is held by the ignored test `the_panel_series_converges`.
+//!   Both tests check the panel error against the study's fixed limits.
+//!   Otherwise a bad fine solve could increase its own allowance.
+//!   Reproduce the study with
+//!   `cargo test --release --test geode_admittance the_panel_series_converges -- --ignored --nocapture`.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -99,13 +103,23 @@ struct Spec {
     sigma: f64,
     /// `(name, [x0, y0, x1, y1])` in micrometres.
     wires: &'static [(&'static str, [f64; 4])],
+    /// Upper limits on the panel error in S and F, in `FACTORS` order.
+    /// Each row is [self, mutual], shared by symmetry.
+    g_limits: [[f64; 2]; 3],
+    c_limits: [[f64; 2]; 3],
 }
 
+// From the PEX-only panel series at 9928efc8. For each row take twice the
+// largest absolute change from grading 1 to 2 over the diagonal entries,
+// and likewise over the off-diagonals. Add 25% headroom and round up to
+// two significant digits. The trace has no mutual entry.
 const TRACE: Spec = Spec {
     name: "trace",
     open: false,
     sigma: 100.0,
     wires: &[("trace", [0.0, 0.0, 10.0, 1.0])],
+    g_limits: [[2.8e-10, 0.0], [2.1e-6, 0.0], [7.2e-6, 0.0]],
+    c_limits: [[3.7e-17, 0.0], [3.2e-17, 0.0], [2.0e-17, 0.0]],
 };
 const PAIR_WIRES: &[(&str, [f64; 4])] = &[
     ("left", [0.0, 0.0, 10.0, 1.0]),
@@ -116,18 +130,30 @@ const PAIR: Spec = Spec {
     open: false,
     sigma: 10.0,
     wires: PAIR_WIRES,
+    g_limits: [[2.3e-11, 1.2e-11], [1.6e-7, 6.8e-8], [5.1e-7, 8.5e-8]],
+    c_limits: [[4.1e-17, 1.1e-17], [3.7e-17, 1.4e-17], [2.9e-17, 1.6e-17]],
 };
 const PAIR_OPEN: Spec = Spec {
     name: "pair-open",
     open: true,
     sigma: 10.0,
     wires: PAIR_WIRES,
+    g_limits: [[2.0e-10, 1.9e-10], [1.4e-7, 3.9e-8], [3.1e-7, 1.2e-7]],
+    c_limits: [[4.1e-17, 1.2e-17], [2.9e-17, 2.2e-17], [2.4e-17, 2.0e-17]],
 };
 
 impl Spec {
     fn knee_hz(&self) -> f64 {
         let series = SILICON + OXIDE * SILICON_UM / (WIRE_Z[0] - SILICON_UM);
         self.sigma / (2.0 * PI * EPSILON_0 * series)
+    }
+
+    fn panel_limit(&self, part: Part, k: usize, i: usize, j: usize) -> f64 {
+        let limits = match part {
+            Part::Conductance => self.g_limits[k],
+            Part::Capacitance => self.c_limits[k],
+        };
+        limits[usize::from(i != j)]
     }
 }
 
@@ -176,6 +202,15 @@ struct Sweep {
 
 fn fixture() -> Fixture {
     serde_json::from_str(include_str!("fixtures/geode-admittance.json")).unwrap()
+}
+
+impl Fixture {
+    fn case(&self, spec: &Spec) -> &Case {
+        self.cases
+            .iter()
+            .find(|case| case.name == spec.name)
+            .unwrap()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -395,12 +430,17 @@ fn solved(panels: &PanelMesh, medium: &StratifiedMedium, frequency_hz: f64) -> A
     y
 }
 
+fn panel_error(coarse: f64, fine: f64) -> f64 {
+    PANEL_SAFETY * (fine - coarse).abs()
+}
+
 /// One entry of a comparison.
 struct Comparison {
     label: String,
     reference: Entry,
     pex: f64,
     panel_error: f64,
+    panel_limit: f64,
 }
 
 impl Comparison {
@@ -408,14 +448,24 @@ impl Comparison {
         self.panel_error + self.reference.error()
     }
 
-    fn holds(&self) -> bool {
+    fn within_reference_bound(&self) -> bool {
         (self.pex - self.reference.value).abs() <= self.bound()
+    }
+
+    fn holds(&self) -> bool {
+        self.panel_error <= self.panel_limit && self.within_reference_bound()
     }
 }
 
 /// Every entry of `G` and `C_eff` of a `pex` solve against the reference at
 /// frequency `k`.
-fn compare(case: &Case, k: usize, y: &Admittance, before: &Admittance) -> Vec<Comparison> {
+fn compare(
+    spec: &Spec,
+    case: &Case,
+    k: usize,
+    y: &Admittance,
+    before: &Admittance,
+) -> Vec<Comparison> {
     let mut comparisons = Vec::new();
     for part in Part::BOTH {
         for i in 0..y.conductors.len() {
@@ -430,7 +480,8 @@ fn compare(case: &Case, k: usize, y: &Admittance, before: &Admittance) -> Vec<Co
                     ),
                     reference: reference(case, part, k, i, j),
                     pex,
-                    panel_error: PANEL_SAFETY * (pex - part.solved(before)[i][j]).abs(),
+                    panel_error: panel_error(part.solved(before)[i][j], pex),
+                    panel_limit: spec.panel_limit(part, k, i, j),
                 });
             }
         }
@@ -537,11 +588,7 @@ fn check_spice(spec: &Spec, y: &Admittance) {
 /// knee: a substrate conductivity and a frequency each three times too high.
 fn holds(spec: &Spec) {
     let fixture = fixture();
-    let case = fixture
-        .cases
-        .iter()
-        .find(|case| case.name == spec.name)
-        .unwrap();
+    let case = fixture.case(spec);
     check_fixture(case, spec);
     let stack = stackup(spec);
     let medium_ = medium(spec, &stack);
@@ -554,10 +601,10 @@ fn holds(spec: &Spec) {
             .iter()
             .map(|p| solved(p, &medium_, frequency_hz))
             .collect();
-        for c in compare(case, k, &runs[1], &runs[0]) {
+        for c in compare(spec, case, k, &runs[1], &runs[0]) {
             let _ = writeln!(
                 table,
-                "{}: ref {:.5e} (mesh {:.2e}, box {:.2e}) pex {:.5e} (panels {:.2e}) \
+                "{}: ref {:.5e} (mesh {:.2e}, box {:.2e}) pex {:.5e} (panels {:.2e}, limit {:.2e}) \
                  difference {:.2e}, {:.2} of the bound{}",
                 c.label,
                 c.reference.value,
@@ -565,6 +612,7 @@ fn holds(spec: &Spec) {
                 c.reference.box_error,
                 c.pex,
                 c.panel_error,
+                c.panel_limit,
                 (c.pex - c.reference.value).abs(),
                 (c.pex - c.reference.value).abs() / c.bound(),
                 if c.reference.regular {
@@ -582,9 +630,13 @@ fn holds(spec: &Spec) {
         }
     }
     eprint!("{table}");
-    assert!(failures.is_empty(), "outside the bound: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "outside the panel limit or reference bound: {failures:?}"
+    );
 
-    // Negative controls, at the knee, where G moves with both.
+    // The wrong inputs must fail the reference bound itself, even if they
+    // also change the panel error beyond the limit for the nominal case.
     let knee = spec.knee_hz();
     let wrong_sigma = Spec {
         sigma: 3.0 * spec.sigma,
@@ -598,9 +650,9 @@ fn holds(spec: &Spec) {
         let wrong_medium = medium(spec, stack);
         let before = solved(&meshes[0], &wrong_medium, frequency_hz);
         let after = solved(&meshes[1], &wrong_medium, frequency_hz);
-        let refused: Vec<String> = compare(case, 1, &after, &before)
+        let refused: Vec<String> = compare(spec, case, 1, &after, &before)
             .into_iter()
-            .filter(|c| !c.holds())
+            .filter(|c| !c.within_reference_bound())
             .map(|c| c.label)
             .collect();
         eprintln!("{} with a wrong {what}: refuses {refused:?}", spec.name);
@@ -626,10 +678,25 @@ fn a_coupled_pair_over_an_open_backside_meets_the_reference() {
     holds(&PAIR_OPEN);
 }
 
+#[test]
+fn a_fine_mesh_error_cannot_widen_its_own_bound() {
+    let fixture = fixture();
+    let stack = stackup(&TRACE);
+    let medium = medium(&TRACE, &stack);
+    let [coarse, mut fine] =
+        [1, 2].map(|g| solved(&panels(&TRACE, &stack, g), &medium, TRACE.knee_hz()));
+    // A tenfold error on the fine mesh alone inflates the panel error to
+    // nearly twice the wrong value, enough to pass the reference bound.
+    fine.capacitance[0][0] *= 10.0;
+    let rows = compare(&TRACE, fixture.case(&TRACE), 1, &fine, &coarse);
+    assert!(rows.iter().all(Comparison::within_reference_bound));
+    assert!(rows.iter().any(|row| !row.holds()));
+}
+
 /// The panel error rests on the series converging at an order above 0.585:
 /// a third grading, whose last change is at most two thirds of the one
-/// before it in every entry, and which stays within the panel error of the
-/// second.
+/// before it in every entry. This also puts the last change within the
+/// panel error of the second grading.
 #[test]
 #[ignore = "minutes per case: cargo test --release --test geode_admittance -- --ignored"]
 fn the_panel_series_converges() {
@@ -637,7 +704,7 @@ fn the_panel_series_converges() {
         let stack = stackup(&spec);
         let medium_ = medium(&spec, &stack);
         let meshes = [1, 2, 3].map(|g| panels(&spec, &stack, g));
-        for factor in FACTORS {
+        for (k, factor) in FACTORS.into_iter().enumerate() {
             let runs = meshes
                 .each_ref()
                 .map(|p| solved(p, &medium_, factor * spec.knee_hz()));
@@ -650,8 +717,15 @@ fn the_panel_series_converges() {
                             spec.name,
                             part.symbol()
                         );
+                        let error = panel_error(a, b);
+                        let limit = spec.panel_limit(part, k, i, j);
+                        assert!(
+                            error <= limit,
+                            "{} {}[{i}][{j}] at {factor} f_p: panel error {error:e} exceeds {limit:e}",
+                            spec.name,
+                            part.symbol()
+                        );
                         assert!((c - b).abs() * 1.5 <= (b - a).abs());
-                        assert!((c - b).abs() <= PANEL_SAFETY * (b - a).abs());
                     }
                 }
             }
