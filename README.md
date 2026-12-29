@@ -60,6 +60,15 @@ use JSON. Both stream formats accept the same `--layer-map`, `--cell` and
 metal names the net and binds its port. The reader reports unmapped geometry
 by layer and datatype.
 
+A `PATH` of either format may run at any slope. It is stroked into one
+polygon on the database grid: the offsets of an oblique segment are
+rounded to the nearest database unit (45 degree edges stay exactly 45
+degrees), a turn beyond 120 degrees is bevelled, and a GDSII round end is
+read as half of the circumscribed octagon. A path that doubles back or
+folds over itself is refused. An oblique outline extracts on a layer with
+no etch bias, and overlaps other shapes only where their edges cross on
+the grid. [`pex::gds`](pex/src/gds.rs) has the rules.
+
 The OASIS reader accepts rectangles, polygons, paths, trapezoids, texts,
 placements and all repetition types. A circle or extension record gives a
 named error. A file and its cumulative inflated data are each limited to

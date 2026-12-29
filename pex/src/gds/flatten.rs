@@ -12,9 +12,8 @@
 //! which places a cell in the frame of the top cell rather than in
 //! that of its parent.
 //!
-//! A PATH becomes one outline with mitred joints and the end extensions
-//! of its path type. Its segments are axis-aligned, none doubling back,
-//! and its width is even in database units. A BOX is a closed walk
+//! A PATH becomes one outline, stroked by [`super::stroke`] from its
+//! placed centreline. A BOX is a closed walk
 //! around the four corners of a rectangle. The hierarchy is walked in
 //! the order of the stream, each reference where it stands; an array
 //! places its members in the order of its columns and rows, and its
@@ -27,6 +26,7 @@
 use std::collections::HashMap;
 
 use super::elements::{Cell, Element, Transform};
+use super::stroke::path;
 use super::{Error, Place};
 use crate::resistance::{validate_region, Point, COORDINATE_LIMIT};
 
@@ -34,10 +34,10 @@ use crate::resistance::{validate_region, Point, COORDINATE_LIMIT};
 pub(crate) type Window = (i128, i128, i128, i128);
 
 /// Where an element was drawn: the name of its cell and its position in it.
-type Where<'a> = (&'a str, usize);
+pub(super) type Where<'a> = (&'a str, usize);
 
 /// The place of an error in the stream, as [`Error`] names it.
-fn place_of(where_: Where<'_>) -> Place {
+pub(super) fn place_of(where_: Where<'_>) -> Place {
     Place {
         cell: where_.0.to_owned(),
         element: where_.1,
@@ -628,7 +628,11 @@ fn raw(points: &[(i64, i64)]) -> Vec<Point> {
 
 /// A point of an element in the frame of the top cell, within the
 /// limit of the engines.
-fn placed_point(at: (i64, i64), placement: Placement, where_: Where<'_>) -> Result<Point, Error> {
+pub(super) fn placed_point(
+    at: (i64, i64),
+    placement: Placement,
+    where_: Where<'_>,
+) -> Result<Point, Error> {
     let (x, y) = placement.apply(at.0, at.1);
     let limit = i128::from(COORDINATE_LIMIT);
     if x.abs() > limit || y.abs() > limit {
@@ -710,144 +714,4 @@ fn rectangle(
         Point::new(x1, y1),
         Point::new(x0, y1),
     ])
-}
-
-/// Drops every vertex of the ring that lies on the line through its
-/// neighbours: a repeated point, a point within a straight edge and the
-/// tip of an edge that is retraced. None of them bounds any area.
-fn drop_straight_vertices(ring: &mut Vec<Point>) {
-    let (mut at, mut kept) = (0, 0);
-    while ring.len() >= 3 && kept < ring.len() {
-        let len = ring.len();
-        let (a, b, c) = (ring[(at + len - 1) % len], ring[at], ring[(at + 1) % len]);
-        let cross = i128::from(b.x - a.x) * i128::from(c.y - a.y)
-            - i128::from(b.y - a.y) * i128::from(c.x - a.x);
-        if cross == 0 {
-            ring.remove(at);
-            at = (at + len - 2) % (len - 1);
-            kept = 0;
-        } else {
-            at = (at + 1) % len;
-            kept += 1;
-        }
-    }
-}
-
-/// The mitred outline of a PATH in the frame of the top cell.
-fn path(
-    pathtype: i64,
-    width: Option<i64>,
-    bgn_extn: i64,
-    end_extn: i64,
-    points: &[(i64, i64)],
-    placement: Placement,
-    where_: Where<'_>,
-) -> Result<Vec<Point>, Error> {
-    let width = width.unwrap_or(0);
-    if width == 0 {
-        return Err(Error::ZeroWidthPath {
-            place: place_of(where_),
-        });
-    }
-    let width = width.unsigned_abs();
-    if !width.is_multiple_of(2) {
-        return Err(Error::OddPathWidth {
-            place: place_of(where_),
-            width: width as i64,
-        });
-    }
-    let half = i64::try_from(width / 2).expect("a width of four bytes");
-    let mut points = points
-        .iter()
-        .map(|&point| placed_point(point, placement, where_).map(|p| (p.x, p.y)))
-        .collect::<Result<Vec<_>, _>>()?;
-    points.dedup();
-    let degenerate = || Error::DegeneratePath {
-        place: place_of(where_),
-    };
-    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
-        return Err(degenerate());
-    };
-    if points.len() == 1 && pathtype != 2 {
-        return Err(degenerate());
-    }
-    let (begin, end) = match pathtype {
-        0 => (0, 0),
-        2 => (half, half),
-        4 if bgn_extn >= 0 && end_extn >= 0 => (bgn_extn, end_extn),
-        4 => {
-            return Err(Error::NegativePathExtension {
-                place: place_of(where_),
-            });
-        }
-        1 => {
-            return Err(Error::RoundEndPath {
-                place: place_of(where_),
-            });
-        }
-        other => {
-            return Err(Error::UnknownPathType {
-                place: place_of(where_),
-                pathtype: other,
-            })
-        }
-    };
-    let direction = |from: (i64, i64), to: (i64, i64)| {
-        let dx = (to.0 - from.0).signum();
-        let dy = (to.1 - from.1).signum();
-        if dx != 0 && dy != 0 {
-            return Err(Error::ObliquePath {
-                place: place_of(where_),
-            });
-        }
-        Ok((dx, dy))
-    };
-    // A single extended point is a square, which can face either way.
-    let mut heading = match points.get(1) {
-        Some(&second) => direction(first, second)?,
-        None => (1, 0),
-    };
-    let mut outline = Vec::with_capacity(2 * points.len());
-    let mut left = Vec::with_capacity(points.len());
-    let mut offset = |(x, y), (dx, dy)| {
-        outline.push(Point::new(x + dy * half, y - dx * half));
-        left.push(Point::new(x - dy * half, y + dx * half));
-    };
-    offset(
-        (first.0 - heading.0 * begin, first.1 - heading.1 * begin),
-        heading,
-    );
-    for pair in points[1..].windows(2) {
-        let next = direction(pair[0], pair[1])?;
-        if next == (-heading.0, -heading.1) {
-            return Err(Error::ReversedPath {
-                place: place_of(where_),
-            });
-        }
-        if next != heading {
-            // At a right angle the sum of the two normals reaches the
-            // intersection of the offset lines on each side of the turn.
-            offset(pair[0], (heading.0 + next.0, heading.1 + next.1));
-            heading = next;
-        }
-    }
-    offset(
-        (last.0 + heading.0 * end, last.1 + heading.1 * end),
-        heading,
-    );
-    outline.extend(left.into_iter().rev());
-    // A leg no longer than the half width has an offset edge that runs
-    // back along the flush end.
-    drop_straight_vertices(&mut outline);
-    validate_region(&outline, &[]).map_err(|source| Error::InvalidPolygon {
-        place: place_of(where_),
-        source,
-    })?;
-    let (first, _) = outline
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, p)| (p.x, p.y))
-        .expect("a validated outline");
-    outline.rotate_left(first);
-    Ok(outline)
 }

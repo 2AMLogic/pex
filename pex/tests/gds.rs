@@ -2054,19 +2054,9 @@ fn geometry_the_grid_cannot_hold_is_refused_by_name() {
             "element 0 of cell `TOP` is a path of one point",
         ),
         (
-            one(&[path(68, Some(0), Some(10), None, &[(0, 0), (100, 100)])]),
-            Error::ObliquePath { place: place(0) },
-            "element 0 of cell `TOP` is a path with a segment parallel to no axis: its outline leaves the grid",
-        ),
-        (
             one(&[path(68, Some(4), Some(10), Some((-5, 0)), &[(0, 0), (100, 0)])]),
             Error::NegativePathExtension { place: place(0) },
             "element 0 of cell `TOP` is a path drawn with a negative extension",
-        ),
-        (
-            one(&[path(68, Some(1), Some(10), None, &[(0, 0), (100, 0)])]),
-            Error::RoundEndPath { place: place(0) },
-            "element 0 of cell `TOP` is a path with round ends, which no polygon of the grid holds",
         ),
         (
             one(&[path(68, Some(7), Some(10), None, &[(0, 0), (100, 0)])]),

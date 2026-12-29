@@ -5,8 +5,9 @@
 //!
 //! RECTANGLE, POLYGON, PATH, TRAPEZOID (including compact forms), TEXT and
 //! PLACEMENT support absolute/relative coordinates, modal fields and all
-//! twelve repetition encodings. The shared layout model accepts Manhattan
-//! paths and unit-scale, orthogonal placements. Circles and extension
+//! twelve repetition encodings. Paths of any slope are stroked as the
+//! GDSII reader strokes them (see [`crate::gds`]); OASIS has no round
+//! end. Placements are unit-scale and orthogonal. Circles and extension
 //! records report their record name. Properties and layer names are metadata.
 //! Offset tables can occur in START or END. The reader checks CRC32 and
 //! checksum32 END signatures over the original file bytes up to the signature.
