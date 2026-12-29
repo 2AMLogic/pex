@@ -1,0 +1,240 @@
+{
+ "vias": [
+  {
+   "via": 0,
+   "gds_layer": 67,
+   "gds_datatype": 44
+  },
+  {
+   "via": 1,
+   "gds_layer": 68,
+   "gds_datatype": 44
+  }
+ ],
+ "pins": [
+  {
+   "name": "iso_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    0,
+    0
+   ],
+   "max": [
+    100,
+    200
+   ]
+  },
+  {
+   "name": "iso_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    9900,
+    0
+   ],
+   "max": [
+    10000,
+    200
+   ]
+  },
+  {
+   "name": "cpa_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    0,
+    10000
+   ],
+   "max": [
+    100,
+    10200
+   ]
+  },
+  {
+   "name": "cpa_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    9900,
+    10000
+   ],
+   "max": [
+    10000,
+    10200
+   ]
+  },
+  {
+   "name": "cpb_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    0,
+    10400
+   ],
+   "max": [
+    100,
+    10600
+   ]
+  },
+  {
+   "name": "cpb_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    9900,
+    10400
+   ],
+   "max": [
+    10000,
+    10600
+   ]
+  },
+  {
+   "name": "xa_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    0,
+    20000
+   ],
+   "max": [
+    100,
+    20200
+   ]
+  },
+  {
+   "name": "xa_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met1",
+   "min": [
+    9900,
+    20000
+   ],
+   "max": [
+    10000,
+    20200
+   ]
+  },
+  {
+   "name": "xb_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    4900,
+    15100
+   ],
+   "max": [
+    5100,
+    15200
+   ]
+  },
+  {
+   "name": "xb_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    4900,
+    25000
+   ],
+   "max": [
+    5100,
+    25100
+   ]
+  },
+  {
+   "name": "plate_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "li1",
+   "min": [
+    2000,
+    30000
+   ],
+   "max": [
+    2100,
+    32000
+   ]
+  },
+  {
+   "name": "plate_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "li1",
+   "min": [
+    7900,
+    30000
+   ],
+   "max": [
+    8000,
+    32000
+   ]
+  },
+  {
+   "name": "over_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    0,
+    30900
+   ],
+   "max": [
+    100,
+    31100
+   ]
+  },
+  {
+   "name": "over_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    9900,
+    30900
+   ],
+   "max": [
+    10000,
+    31100
+   ]
+  },
+  {
+   "name": "stk_a",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "li1",
+   "min": [
+    0,
+    40000
+   ],
+   "max": [
+    100,
+    40300
+   ]
+  },
+  {
+   "name": "stk_b",
+   "kind": "port",
+   "direction": "inout",
+   "layer": "met2",
+   "min": [
+    10900,
+    40000
+   ],
+   "max": [
+    11000,
+    40300
+   ]
+  }
+ ]
+}

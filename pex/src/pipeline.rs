@@ -511,8 +511,8 @@ pub struct Summary {
     pub temperature: Option<Temperature>,
     /// The name of the process corner, [`Options::corner`].
     pub corner: Option<String>,
-    /// One per net of the layout left out of the files, by name, and one
-    /// per layer of the stackup that a temperature leaves as written.
+    /// Omitted nets, layers without temperature coefficients, and any
+    /// material warnings from the CLI's structure reader, bottom to top.
     pub warnings: Vec<Warning>,
 }
 
@@ -715,8 +715,7 @@ pub struct Resistance {
     pub ohm: f64,
 }
 
-/// A warning of an extraction: a net of the layout that is in no file, or
-/// a layer of the stackup that a temperature leaves as written.
+/// A diagnostic about a net or layer in the extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warning {
     /// The net has no pin, so no network.
@@ -735,6 +734,11 @@ pub enum Warning {
         /// [`ViaLayer::name`](crate::stackup::ViaLayer::name) writes it.
         layer: String,
     },
+    /// A structure layer names a material and omits its conductivity.
+    NonConductingMaterial {
+        /// The dielectric layer's name in the structure file.
+        layer: String,
+    },
 }
 
 impl Warning {
@@ -743,6 +747,7 @@ impl Warning {
         match self {
             Self::TooFewPins { .. } => Code::TooFewPins,
             Self::NoTemperatureCoefficient { .. } => Code::NoTemperatureCoefficient,
+            Self::NonConductingMaterial { .. } => Code::NonConductingMaterial,
         }
     }
 }
@@ -756,6 +761,8 @@ pub enum Code {
     /// A temperature was asked for and the layer carries no temperature
     /// coefficient, so its resistance is as written.
     NoTemperatureCoefficient,
+    /// A material reference with no explicit conductivity in the structure file.
+    NonConductingMaterial,
 }
 
 impl fmt::Display for Code {
@@ -763,6 +770,7 @@ impl fmt::Display for Code {
         f.write_str(match self {
             Self::TooFewPins => "too_few_pins",
             Self::NoTemperatureCoefficient => "no_temperature_coefficient",
+            Self::NonConductingMaterial => "non_conducting_material",
         })
     }
 }
@@ -782,6 +790,11 @@ impl fmt::Display for Warning {
                 "{} `{layer}` carries no temperature coefficient: its resistance is as \
                  written at the temperature of the extraction",
                 kind.layer()
+            ),
+            Self::NonConductingMaterial { layer } => write!(
+                f,
+                "dielectric layer `{layer}` gives `material` and `eps_r` but omits \
+                 `conductivity_s_m`. pex treats it as nonconducting"
             ),
         }
     }
@@ -827,7 +840,8 @@ impl<'a> WarningJson<'a> {
     fn of(warning: &'a Warning) -> Self {
         let (net, pins, layer) = match warning {
             Warning::TooFewPins { net, pins } => (Some(net.as_str()), Some(*pins), None),
-            Warning::NoTemperatureCoefficient { layer, .. } => (None, None, Some(layer.as_str())),
+            Warning::NoTemperatureCoefficient { layer, .. }
+            | Warning::NonConductingMaterial { layer } => (None, None, Some(layer.as_str())),
         };
         Self {
             code: warning.code(),

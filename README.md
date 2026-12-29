@@ -71,6 +71,26 @@ property names and strings. The layer map's `expansion_limit` separately bounds
 placed elements and instances in the selected cell (default 2^20). The
 shared hierarchy walk uses an explicit stack and detects cycles.
 
+To read the dielectric layers from a shared v1 structure JSON file, pass
+it with `--structure`. The accompanying `--stackup` is a native process
+table with its usual `conductors` and `vias` arrays and an empty top-level
+`dielectrics` array (`dielectrics = []` in TOML or `"dielectrics": []` in
+JSON). For example, to place a grounded backside 4 µm below the top of
+an open substrate and write a SPEF file, run
+
+```sh
+pex --layout layout.json --structure structure.json --stackup process.toml \
+    --substrate-depth 4 --stratified --backside ground --spef out.spef
+```
+
+When the bottom layer omits `thickness`, supply a finite positive depth
+`d` in micrometres with `--substrate-depth`. The layer spans `z = −d` to
+`z = 0`. When the bottom layer specifies a thickness, it
+starts at zero and the reader ignores the depth option. The solve options
+`--backside`, `--open-epsilon-r` and `--top-epsilon-r` select the exterior
+media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
+is treated as nonconducting and named on stderr and in the JSON warnings.
+
 The pipeline solves capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to
@@ -221,6 +241,7 @@ geometries, solver settings, references, and results are in the
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
+One layout has been compared with Magic, below.
 
 `cargo test --test geode_fem -- --nocapture` compares the capacitance solve
 with `geode-fem` field solutions for conductors of finite thickness, the
@@ -238,7 +259,8 @@ controls, one uniform dielectric for the stratified pair and the layers'
 heights exchanged for the crossing wires, are refused. The table and how
 each error is derived are in the documentation of
 [`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: the stackups of a real process, and Magic reference runs.
+solver: the stackups of real processes other than SKY130, whose cases the
+same test holds the solve to.
 
 `cargo test --test geode_admittance -- --nocapture` compares the conductance
 and effective capacitance of `solve_admittance` with `geode eqs` solutions
@@ -258,6 +280,25 @@ mesh and box error:
 
 The per-entry table is in the documentation of
 [`pex::capacitance::admittance`](pex/src/capacitance/admittance.rs).
+
+`cargo test --test magic -- --nocapture` holds one whole extraction, from a
+GDSII file of eight nets on li1, met1 and met2 to the capacitance between
+nets and the resistance of each, to a committed run beside Magic 8.3.683
+with the sky130A technology file of open_pdks `f6eeac7`. The stack is
+`pex/tests/fixtures/sky130-stackup.toml`, which cites the public source of
+every value, and `pex` takes its dielectric slabs with thin sheets.
+`scripts/magic-reference.py` draws the layout, runs both tools and records
+their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
+`python3 scripts/magic-reference.py table` prints every entry. The test
+calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
+1.7 % lower except on the net with vias, 4.1 % lower, and total capacitances 5 to 36 % lower, mostly because thin sheets
+have no side walls. The coupling of two parallel lines is 23 % lower and
+that of a crossing 92 % higher, which no stated model difference accounts
+for (#179); couplings below 10 aF, several of which Magic does not report,
+differ by up to two orders of magnitude. Magic uses fitted rules, so this
+is a plausibility check and not an accuracy figure. A second test raises
+met1 by 0.1 µm, which the recorded values catch and the wide bounds
+against Magic do not.
 
 `cargo test --test geode_conduction -- --nocapture` compares the
 two-terminal resistance of `pex::resistance`, on one sheet and through via
