@@ -2164,6 +2164,9 @@ pub enum SolveError {
     InvalidPermittivity(f64),
     /// A slab's `conductivity_s_per_m` is not finite or is negative.
     InvalidConductivity(f64),
+    /// A slab's loss tangent is negative or not finite, or `epsilon_r` times
+    /// it overflows.
+    InvalidLossTangent(f64),
     /// The frequency in hertz is not finite or is negative, or is positive
     /// but so small that `σ / (ω ε₀)` of a conductive slab overflows.
     InvalidFrequency(f64),
@@ -2246,6 +2249,10 @@ impl fmt::Display for SolveError {
             Self::InvalidPermittivity(epsilon_r) => write!(
                 f,
                 "relative permittivity must be finite and positive, got {epsilon_r}"
+            ),
+            Self::InvalidLossTangent(tangent) => write!(
+                f,
+                "loss tangent must be finite and not negative, got {tangent}"
             ),
             Self::InvalidConductivity(sigma) => write!(
                 f,

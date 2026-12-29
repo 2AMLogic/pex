@@ -182,7 +182,7 @@
 //! # Narrowband
 //!
 //! Under a positive [`Options::frequency_hz`], over a [`StratifiedMedium`]
-//! with a conducting slab, the capacitance solve is complex: one dense
+//! with a conducting or lossy slab, the capacitance solve is complex: one dense
 //! solve, [`solve_admittance_charges`](capacitance::solve_admittance_charges),
 //! up to 5792 panels, and the
 //! [windowed admittance](capacitance::windowed#conducting-slabs) above that
@@ -202,12 +202,18 @@
 //! comment. For timing SPEF, extract electrostatically.
 //!
 //! No frequency and zero are the electrostatic extraction, which ignores
-//! conductivity, a [`Warning::ConductivityIgnored`] when a slab conducts.
+//! conductivity, a [`Warning::ConductivityIgnored`] when a slab conducts,
+//! and dielectric loss, a [`Warning::DielectricLossIgnored`] when a slab
+//! has one. A stack with a
+//! [`loss_tangent`](crate::stackup::DielectricLayer::loss_tangent) and no
+//! conductivity takes the complex solve at a positive frequency as a
+//! conducting one does, and what this section says of conducting slabs and
+//! substrate conductances holds for it too.
 //! Zero is not the limit of a conductive solve at DC
 //! ([zero frequency](capacitance::admittance#zero-frequency-and-lossless-stacks)).
-//! A positive frequency over slabs that all insulate is the electrostatic
-//! extraction too, windowed above the dense limit as that is. A frequency
-//! with a homogeneous dielectric is refused.
+//! A positive frequency over slabs that all insulate without loss is the
+//! electrostatic extraction too, windowed above the dense limit as that is.
+//! A frequency with a homogeneous dielectric is refused.
 //!
 //! The JSON summary writes a frequency that was asked for under
 //! `narrowband`. After a complex solve each net has a
@@ -673,7 +679,7 @@ pub struct Narrowband {
     pub frequency_hz: f64,
     /// Which network the substrate conductance totals of the nets describe,
     /// [`CONDUCTANCE_STAGE`]; absent when the solve was electrostatic, at
-    /// zero frequency or with no conducting slab, and no net has totals.
+    /// zero frequency or with no conducting or lossy slab, and no net has totals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conductance_stage: Option<&'static str>,
 }
@@ -947,6 +953,10 @@ pub enum Warning {
     /// A slab of the stratified medium conducts and the extraction is
     /// electrostatic, which ignores it: see [Narrowband](#narrowband).
     ConductivityIgnored,
+    /// A slab of the stratified medium has a dielectric loss and the
+    /// extraction is electrostatic, which ignores it: see
+    /// [Narrowband](#narrowband).
+    DielectricLossIgnored,
     /// A structure layer names a material and omits its conductivity.
     NonConductingMaterial {
         /// The dielectric layer's name in the structure file.
@@ -962,6 +972,7 @@ impl Warning {
             Self::NoTemperatureCoefficient { .. } => Code::NoTemperatureCoefficient,
             Self::NonConductingMaterial { .. } => Code::NonConductingMaterial,
             Self::ConductivityIgnored => Code::ConductivityIgnored,
+            Self::DielectricLossIgnored => Code::DielectricLossIgnored,
         }
     }
 }
@@ -979,6 +990,8 @@ pub enum Code {
     NonConductingMaterial,
     /// The electrostatic extraction ignored the conductivity of a slab.
     ConductivityIgnored,
+    /// The electrostatic extraction ignored the dielectric loss of a slab.
+    DielectricLossIgnored,
 }
 
 impl fmt::Display for Code {
@@ -988,6 +1001,7 @@ impl fmt::Display for Code {
             Self::NoTemperatureCoefficient => "no_temperature_coefficient",
             Self::NonConductingMaterial => "non_conducting_material",
             Self::ConductivityIgnored => "conductivity_ignored",
+            Self::DielectricLossIgnored => "dielectric_loss_ignored",
         })
     }
 }
@@ -1018,6 +1032,12 @@ impl fmt::Display for Warning {
                 "a dielectric slab conducts and the extraction is electrostatic: its \
                  conductivity is ignored and the network holds no substrate conductance. \
                  Give a positive frequency to include it"
+            ),
+            Self::DielectricLossIgnored => write!(
+                f,
+                "a dielectric slab has a loss and the extraction is electrostatic: its loss is \
+                 ignored and the network holds no loss conductance. Give a positive frequency to \
+                 include it"
             ),
         }
     }
@@ -1069,7 +1089,7 @@ impl<'a> WarningJson<'a> {
             Warning::TooFewPins { net, pins } => (Some(net.as_str()), Some(*pins), None),
             Warning::NoTemperatureCoefficient { layer, .. }
             | Warning::NonConductingMaterial { layer } => (None, None, Some(layer.as_str())),
-            Warning::ConductivityIgnored => (None, None, None),
+            Warning::ConductivityIgnored | Warning::DielectricLossIgnored => (None, None, None),
         };
         Self {
             code: warning.code(),
@@ -1126,7 +1146,7 @@ pub enum Error {
     Join(rc::Error),
     /// The network could not be reduced.
     Reduce(reduce::Error),
-    /// [`refine`] with a positive frequency over a conducting slab: the
+    /// [`refine`] with a positive frequency over a conducting or lossy slab: the
     /// changes of substrate conductances are not measured.
     RefinementNarrowband,
     /// [`refine`] of a layout of which no net is extracted: there is no
@@ -1188,7 +1208,7 @@ impl fmt::Display for Error {
             Self::RefinementNarrowband => write!(
                 f,
                 "mesh refinement does not measure substrate conductances: give no positive \
-                 frequency over a conducting slab with it"
+                 frequency over a conducting or lossy slab with it"
             ),
             Self::NothingToCompare => write!(
                 f,
@@ -1280,8 +1300,8 @@ fn extract_within(
         }
     }
     // The frequency of a complex solve, when this extraction has one.
-    let conducting = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
-    let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && conducting);
+    let lossy = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
+    let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && lossy);
     // The stackup at the temperature, before anything reads a resistance.
     let scaled = options
         .temperature_c
@@ -1303,8 +1323,13 @@ fn extract_within(
                 .map(|(kind, layer)| Warning::NoTemperatureCoefficient { kind, layer }),
         );
     }
-    if conducting && frequency.is_none() {
-        warnings.push(Warning::ConductivityIgnored);
+    if let (Dielectric::Stratified(medium), None) = (dielectric, frequency) {
+        if !medium.is_insulating() {
+            warnings.push(Warning::ConductivityIgnored);
+        }
+        if medium.has_dielectric_loss() {
+            warnings.push(Warning::DielectricLossIgnored);
+        }
     }
     let mut geometry = nets.geometry(options.surface);
     for net in nets.nets().iter() {
@@ -1463,7 +1488,7 @@ struct Solved {
     /// The floating conductors, and those a window held only in part.
     floating: Floating,
     /// Whether the solve was complex, so each net has substrate totals.
-    conducting: bool,
+    complex: bool,
 }
 
 /// Joins the resistive `nets` with the charges of their panels: those of
@@ -1487,7 +1512,7 @@ fn join(
             conductors: panels.floating.len(),
             cut,
         },
-        conducting: false,
+        complex: false,
     };
     if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
         let (window, control) = (&options.windows, &options.solve);
@@ -1530,7 +1555,7 @@ fn join_narrowband(
             conductors: panels.floating.len(),
             cut,
         },
-        conducting: true,
+        complex: true,
     };
     if options.windowed || panels.panels.len() > capacitance::admittance::MAX_COMPLEX_PANELS {
         let found = rc::extract_windowed_multilayer_admittance(
@@ -1715,7 +1740,7 @@ fn summary(
             }
         }
     }
-    let solved_conducting = solved.conducting;
+    let solved_complex = solved.complex;
     let summaries: Vec<NetSummary> = extracted
         .iter()
         .enumerate()
@@ -1739,8 +1764,7 @@ fn summary(
                 ground_capacitance_f: ground[net],
                 coupling_capacitance_f: std::mem::take(&mut coupling[net]),
                 resistance_ohm: resistance,
-                substrate_conductance: solved_conducting
-                    .then(|| std::mem::take(&mut substrate[net])),
+                substrate_conductance: solved_complex.then(|| std::mem::take(&mut substrate[net])),
             }
         })
         .collect();

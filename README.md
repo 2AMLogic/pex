@@ -113,8 +113,10 @@ media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
 is treated as nonconducting and named on stderr and in the JSON warnings.
 
 Extraction is electrostatic by default, and warns `conductivity_ignored`
-when a slab conducts. `--frequency <Hz>` with `--stratified` includes the
-conductivity at that frequency: the SPICE and JSON outputs then carry metal
+when a slab conducts, or `dielectric_loss_ignored` when a slab has a
+dielectric loss (`loss_tangent` or `epsilon_r_loss` in a stackup document, a
+negative `eps_r` imaginary part in a structure file). `--frequency <Hz>` with
+`--stratified` includes the conductivity and the loss at that frequency: the SPICE and JSON outputs then carry metal
 resistances, capacitances and substrate conductances, a narrowband network.
 SPEF has no record for those conductances, so `--spef` fails and no output
 is written; extract without `--frequency` for a timing SPEF. A negative
@@ -246,7 +248,7 @@ geometry, dielectric stackup descriptions, and
 4. **2.5D and 3D capacitance extractor (partially implemented).** The panel
    solver handles planar stacks with an open or grounded backside: Maxwell
    capacitance between lossless slabs, and frequency-dependent admittance once
-   a slab conducts. A windowed solve takes either matrix past its dense panel
+   a slab conducts or has a dielectric loss. A windowed solve takes either matrix past its dense panel
    limit, dropping and reporting coupling beyond a halo; it holds
    every conductor at a potential unless it is marked floating: dummy fill
    carries no net charge instead, every solve eliminates it, in a window

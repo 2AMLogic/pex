@@ -108,7 +108,10 @@
 //! loaders, this keeps no rule between conductors and slabs: a conductor
 //! made thick enough to reach the one above is not refused.
 //!
-//! The etch bias and the cut width are not changed by a corner.
+//! The etch bias and the cut width are not changed by a corner. Nor is a
+//! dielectric's conductivity or loss tangent: a corner that changes
+//! `epsilon_r` keeps `tan δ`, so the loss part `ε'' = epsilon_r · tan δ`
+//! scales with it, also where the stack document wrote `epsilon_r_loss`.
 //!
 //! # Temperature
 //!

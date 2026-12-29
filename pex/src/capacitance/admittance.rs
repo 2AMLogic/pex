@@ -1,4 +1,5 @@
-//! Complex shunt admittance of conductors over conductive dielectric slabs.
+//! Complex shunt admittance of conductors over conductive and lossy
+//! dielectric slabs.
 //!
 //! A silicon substrate is neither an insulator nor a ground plane. A slab
 //! of permittivity `ε` and conductivity `σ` carries the displacement
@@ -11,9 +12,21 @@
 //! ```
 //!
 //! (J. D. Jackson, *Classical Electrodynamics*, 3rd ed., Wiley 1999,
-//! section 7.5, written there for `exp(−iωt)`). [`solve_admittance`]
+//! section 7.5, written there for `exp(−iωt)`). The polarization of a
+//! dielectric may lag the field too, a loss written as the loss tangent
+//! `tan δ = ε'' / ε_r` (the same section), and the two add:
+//!
+//! ```text
+//!   ε̃(ω) / ε₀ = ε_r − j (ε'' + σ / (ω ε₀)),        ε'' = ε_r tan δ.
+//! ```
+//!
+//! `ε''` is taken as constant over frequency, the value the stack gives, so
+//! its conductance grows as `ω` while that of `σ` does not. Such a material
+//! is not causal over all frequencies; give `tan δ` as measured near the
+//! frequency of the solve. [`solve_admittance`]
 //! takes the slabs of a [`StratifiedMedium`], each with the
-//! `conductivity_s_per_m` of its [`crate::stackup::DielectricLayer`], and
+//! `conductivity_s_per_m` and `loss_tangent` of its
+//! [`crate::stackup::DielectricLayer`], and
 //! a frequency in hertz, and returns the admittance matrix of the
 //! conductors
 //!
@@ -65,7 +78,7 @@
 //! divergence theorem give
 //!
 //! ```text
-//!   qᴴ P̃ q = ∫ ε̃* |E|² dV = ∫ ε |E|² dV + j ∫ (σ/ω) |E|² dV,              (4)
+//!   qᴴ P̃ q = ∫ ε̃* |E|² dV = ∫ ε |E|² dV + j ∫ (ε₀ε'' + σ/ω) |E|² dV,     (4)
 //! ```
 //!
 //! a real part in proportion to the stored electric energy and an
@@ -77,7 +90,7 @@
 //! By (3) `C_eff` is therefore positive definite and `G` positive
 //! semidefinite: the network stores energy for every excitation and
 //! generates none. `G` is positive definite when every excitation drives
-//! a field through a conductive slab, as over a grounded lossy substrate.
+//! a field through a conductive or lossy slab, as over a grounded lossy substrate.
 //! A discretisation by charges constant on panels restricts (4) to a
 //! subspace and keeps both properties, as far as the integrals are exact.
 //! The solve checks them on its result and refuses one that breaks them
@@ -95,13 +108,14 @@
 //!
 //! # Zero frequency and lossless stacks
 //!
-//! With every conductivity zero, (1) is real at any frequency. The solve
+//! With every conductivity and loss tangent zero, the permittivities are
+//! real at any frequency. The solve
 //! is then [`solve_stratified`] itself, `C_eff` is its Maxwell matrix bit
 //! for bit and every entry of `G` is exactly zero.
 //!
 //! At `frequency_hz = 0` the result is the same electrostatic matrix of
 //! the real permittivities, with `G` exactly zero, whatever the slabs
-//! conduct. That is the limit `ω → ∞` of `C_eff`, where displacement
+//! conduct or lose. That is the limit `ω → ∞` of `C_eff`, where displacement
 //! current swamps conduction, and it is *not* the limit `ω → 0⁺` of (2).
 //! A conductive solve at DC obeys `∇·(σ ∇φ) = 0` inside a conductive
 //! slab, which then holds no field of its own: a grounded substrate acts
@@ -209,6 +223,22 @@
 //! Every solve in the table also passes the passivity checks above. The
 //! figures at 1.5 THz test the formulas far above relaxation; the
 //! quasi-static model itself does not hold for a real wafer there.
+//!
+//! *Dielectric loss.* `cargo test --test capacitance dielectric_loss --
+//! --nocapture` reproduces these with the default [`SolveControl`], on the
+//! guarded electrode above at 34 panels over a grounded backside with air
+//! above. One 1 µm slab of ε_r 3.9, `(σ in S/m, tan δ)` of `(0, 0.02)`,
+//! `(0.5, 0)`, `(0.5, 0.02)` and `(0, 2)`, at 0.1, 1, 10 and 100 GHz:
+//! `G` is within 4.3e-5 of `ω C₀ ε_r tan δ + σ A / d` and `C_eff` within
+//! 5.6e-5 of `C₀ ε_r`, with `C₀ = ε₀ A / d` and `A` to mid-gap. Two slabs,
+//! 2 µm of ε_r 7 and `tan δ` 0.3 under 1 µm of ε_r 3.9 and `tan δ` 0.01, at
+//! 0.1 and 10 GHz: (5) with complex permittivities, `G` within 1.1e-4 and
+//! `C_eff` within 6.1e-5. On the three ports of the table with a different
+//! `tan δ` in each slab, at 0.1 and 10 GHz, the windowed solve with a halo
+//! that takes everything agrees with the dense one within 1e-9 of
+//! `√(M[i][i] M[j][j])` for `M` either matrix. These are checks against
+//! one-dimensional closed forms and between the two solves; no field solver
+//! has been run with a dielectric loss.
 //!
 //! # Field-solver reference
 //!
@@ -423,12 +453,12 @@ pub struct Admittance {
     /// The frequency of the solve in hertz.
     pub frequency_hz: f64,
     /// Conductance matrix `G = Re Y` in siemens. Exactly zero in every
-    /// entry at zero frequency and when no slab conducts.
+    /// entry at zero frequency and when no slab conducts or has a loss.
     pub conductance: Vec<Vec<f64>>,
     /// Capacitance matrix `C_eff = Im Y / ω` in farads: `capacitance[i][j]`
     /// is the charge on conductor `i`, in phase with one volt on conductor
     /// `j`, every other conductor and the reference at zero. At zero
-    /// frequency, and when no slab conducts, the electrostatic Maxwell
+    /// frequency, and when no slab conducts or has a loss, the electrostatic Maxwell
     /// matrix of the real permittivities.
     pub capacitance: Vec<Vec<f64>>,
 }
@@ -509,9 +539,9 @@ pub(super) fn assembled_complex(
 pub(super) fn permittivities(medium: &StratifiedMedium, omega: f64) -> Option<Vec<Complex>> {
     let eps: Vec<Complex> = medium
         .regions()
-        .map(|(epsilon_r, sigma)| Complex {
+        .map(|(epsilon_r, sigma, loss)| Complex {
             re: epsilon_r,
-            im: -sigma / (omega * EPSILON_0),
+            im: -sigma / (omega * EPSILON_0) - loss,
         })
         .collect();
     eps.iter().all(|e| e.modulus().is_finite()).then_some(eps)
@@ -538,16 +568,16 @@ pub(super) fn not_passive(
 /// `panels` in the layered `medium` at `frequency_hz` hertz, under the
 /// time dependence `exp(jωt)`.
 ///
-/// Each conductive slab enters with the complex permittivity
-/// `ε − jσ/ω`; the module documentation gives the model, its units and
-/// its checks. With every conductivity zero the solve is
+/// Each slab enters with the complex permittivity
+/// `ε − jε₀ε'' − jσ/ω`; the module documentation gives the model, its units
+/// and its checks. With every conductivity and loss tangent zero the solve is
 /// [`solve_stratified`] and `G` is exactly zero. At zero frequency it is
 /// the same electrostatic solve of the real permittivities, which is not
 /// the limit of a conductive solve at DC.
 ///
 /// A panel may lie on a face between slabs or end there. A panel that
 /// straddles a face where the permittivity or, at a positive frequency,
-/// the conductivity changes must be split by the caller.
+/// the conductivity or loss tangent changes must be split by the caller.
 ///
 /// # Errors
 ///
@@ -556,7 +586,7 @@ pub(super) fn not_passive(
 /// the complex permittivity of a conductive slab overflows. Everything
 /// [`solve_stratified`] refuses is refused here, floating conductors
 /// included, a mesh above 5792 panels at a positive frequency over a
-/// conductive slab among it. A result that is not passive is a
+/// conductive or lossy slab among it. A result that is not passive is a
 /// [`SolveError::NotPassive`].
 pub fn solve_admittance(
     panels: &PanelMesh,

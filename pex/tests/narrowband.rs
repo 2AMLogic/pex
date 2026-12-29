@@ -51,6 +51,7 @@ fn stackup(z_um: f64, sigma: f64) -> Stackup {
         thickness_um,
         epsilon_r,
         conductivity_s_per_m,
+        loss_tangent: 0.0,
     };
     Stackup {
         dielectrics: vec![slab(-4.0, 4.0, 11.9, sigma), slab(0.0, 3.0, 3.9, 0.0)],
@@ -693,5 +694,58 @@ fn the_command_extracts_a_narrowband_network_from_either_stack_form() {
         assert!(!dir.join("bad.spice").exists());
         assert!(!dir.join("bad.json").exists());
     }
+    // A dielectric loss without conduction: the same outputs and refusals.
+    let lossy = read("native.toml").replace("conductivity_s_per_m = 10.0", "loss_tangent = 0.05")
+        + "loss_tangent = 0.05\n";
+    fs::write(dir.join("loss.toml"), lossy).unwrap();
+    let (ok, stderr) = pex("--stackup loss.toml --frequency 1e10 --spice l.spice --json l.json");
+    assert!(ok, "{stderr}");
+    assert!(!stderr.contains("_ignored"), "{stderr}");
+    assert!(read("l.json").contains(r#""ground_s""#));
+    let (ok, stderr) = pex("--stackup loss.toml --frequency 1e10 --spef lossy.spef");
+    assert!(!ok && stderr.contains("is a conductance"), "{stderr}");
+    assert!(!dir.join("lossy.spef").exists());
+    let (ok, stderr) = pex("--stackup loss.toml --spef l.spef");
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("dielectric_loss_ignored"), "{stderr}");
+    assert!(!stderr.contains("conductivity_ignored"), "{stderr}");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_dielectric_loss_alone_is_extracted_at_a_frequency_and_warned_without_one() {
+    let lossless = stackup(0.0, 0.0);
+    let mut lossy = lossless.clone();
+    for slab in &mut lossy.dielectrics {
+        slab.loss_tangent = 0.05;
+    }
+    let reference = run(&layout(), &lossless, &options(None)).unwrap();
+    for frequency_hz in [None, Some(0.0)] {
+        let found = run(&layout(), &lossy, &options(frequency_hz)).unwrap();
+        let codes: Vec<Code> = found.summary.warnings.iter().map(|w| w.code()).collect();
+        assert_eq!(codes, [Code::TooFewPins, Code::DielectricLossIgnored]);
+        assert_eq!(branches(&found), branches(&reference));
+        assert_eq!(found.spef().unwrap(), reference.spef().unwrap());
+    }
+    // Conduction and loss together give both warnings.
+    let mut both = lossy.clone();
+    both.dielectrics[0].conductivity_s_per_m = SIGMA_S_PER_M;
+    let found = run(&layout(), &both, &options(None)).unwrap();
+    let codes: Vec<Code> = found.summary.warnings.iter().map(|w| w.code()).collect();
+    assert_eq!(
+        codes,
+        [
+            Code::TooFewPins,
+            Code::ConductivityIgnored,
+            Code::DielectricLossIgnored
+        ]
+    );
+
+    let found = run(&layout(), &lossy, &options(Some(FREQUENCY_HZ))).unwrap();
+    assert!(found
+        .network
+        .elements()
+        .iter()
+        .any(|e| matches!(e.kind, Kind::Conductance(g) if g > 0.0)));
+    assert!(found.spef().is_err());
 }

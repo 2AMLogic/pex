@@ -763,6 +763,7 @@ fn benchmarks_coupled_strips_change_and_error() {
             thickness_um: width,
             epsilon_r,
             conductivity_s_per_m: 0.0,
+            loss_tangent: 0.0,
         }],
         conductors: vec![conductor("M1", 1, width - 0.5, 1.0)],
         vias: vec![],

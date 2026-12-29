@@ -169,6 +169,12 @@ may also write zero. A reader never meets `resistivity_ohm_cm`.
 
 ### R5. Permittivity
 
+*Since [#207](https://github.com/2AMLogic/pex/issues/207) `pex` carries a
+dielectric loss: `im` below zero is read as the loss `ε'' = −im`, kept as the
+`loss_tangent` `−im / re` of the slab, and `im` above zero, or one whose loss
+tangent is not finite, is refused. The rest of R5, R9 and answer 4 is the
+record of the rule before that, and of why it could be lifted.*
+
 `eps_r` is `[re, im]`. `re` becomes `epsilon_r` and must be finite and
 positive, as it must be on a slab `pex` loads (`stackup.rs:543`) and in a
 medium `pex` builds (`stratified.rs:143-149`). The file asks only that `re`
@@ -243,9 +249,8 @@ A reader refuses every document the file says a reader refuses:
   repeats or leaves `[A-Za-z0-9_.-]`; a layer with neither `material` nor
   `eps_r`.
 
-A reader also refuses two layers of `pex`'s own: one whose `im` is below
-zero, and one whose `re` is not positive (R5). The file allows the first and
-says nothing against the second. An `im` above zero is refused too, as the
+A reader also refuses a layer of `pex`'s own: one whose `re` is not
+positive (R5), which the file says nothing against. An `im` above zero is refused too, as the
 file requires.
 
 A layer's `name` serves one purpose in `pex`: naming the layer in a refusal.
@@ -259,7 +264,8 @@ rules: the fields of `Stackup` are public, and only `from_toml` and
 
 ### R9. Which solve sees what
 
-A conductivity read from the file reaches one solve: `solve_admittance` at a
+A conductivity read from the file, and since #207 a dielectric loss,
+reaches one solve: `solve_admittance` at a
 positive frequency, which builds `ε_r − jσ/(ωε₀)` for each region
 (`admittance.rs:460-467`). `solve_stratified` solves with the real
 permittivities and ignores conductivity (`stratified.rs:295-316`), and
@@ -305,6 +311,8 @@ stays as proposed: optional, SI, left out when there is no conduction. Only
 `solve_admittance` at a positive frequency does anything with it (R9).
 
 **4. `eps_r` with an imaginary part, next to a conductivity: `agree`.**
+Since #207 the two losses of a layer add, `ε_r − j(ε'' + σ/(ωε₀))`, and
+neither wins (R5). As first answered:
 `pex`'s reader rule is R5: a layer whose `im` is not zero is refused, not
 read as `re` with the loss dropped, because a reader does not read past a
 value the file writes; `im` of zero is read as a real permittivity. With
@@ -414,9 +422,9 @@ panels, backside and settings, and find the Maxwell matrices equal bit for
 bit, the admittances at the relaxation frequency of silicon equal bit for
 bit, and `G` exactly zero at zero frequency from either.
 
-Two rules can be relaxed later in `pex` alone: R5, if `pex` carries a
-dielectric loss into `solve_admittance`, and R6, if `pex` consumes a
-sibling's material library. Neither needs a new `format_version`.
+Two rules could be relaxed later in `pex` alone: R5, which #207 did by
+carrying a dielectric loss into `solve_admittance`, and R6, if `pex` consumes
+a sibling's material library. Neither needs a new `format_version`.
 
 `pex-wasm` takes its dielectrics as slabs of `pex`'s own document today
 (`MediumInput::Stratified`, `pex-wasm/src/main.rs:305-318`). Whether its

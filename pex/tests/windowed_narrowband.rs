@@ -38,6 +38,7 @@ fn stackup(sigma: f64, depth: f64, z: f64) -> Stackup {
         thickness_um,
         epsilon_r,
         conductivity_s_per_m,
+        loss_tangent: 0.0,
     };
     Stackup {
         dielectrics: vec![slab(-depth, depth, 11.9, sigma), slab(0.0, 3.0, 3.9, 0.0)],
