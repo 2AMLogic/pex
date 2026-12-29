@@ -9,3 +9,9 @@ license = "MIT"
 repository = "https://github.com/2AMLogic/pex"
 homepage = "https://github.com/2AMLogic/pex"
 authors = ["Two AM Logic, Inc"]
+
+# The capacitance tests integrate thousands of panel pairs: unoptimised, the
+# SKY130 cases of `pex/tests/geode_fem.rs` are about five times slower and do
+# not fit the time limit of CI. Debug assertions and overflow checks stay on.
+[profile.test.package.pex]
+opt-level = 3

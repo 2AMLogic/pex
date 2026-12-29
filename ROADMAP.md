@@ -51,8 +51,8 @@ Not yet on `main`, although the README names them:
   and OpenSTA, for the written SPEF file. One layout on a SKY130 stackup is
   held to a committed run beside Magic (#175, `pex/tests/magic.rs`), with
   thin sheets in the slabs; on two couplings cut down to 1 µm, Magic is
-  60 to 62 % under a thick-wall `pex` reference, unexplained, and the mcon
-  value is in question (#180). The field solutions of
+  60 to 62 % under a thick-wall `pex` reference, unexplained. The field
+  solutions of
   `geode-fem` for thick wires, a pair over a ground plane in one and in
   two dielectrics and a pair crossing on two layers, are a committed
   reference the capacitance solve is held to (#91,

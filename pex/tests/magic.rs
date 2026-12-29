@@ -61,11 +61,23 @@
 //! are 0.03 to 0.8 aF in Magic and 4 to 5.7 aF in `pex`. Each is below
 //! 1 % of either net's total.
 //!
-//! *Resistance of `stk`, 71 % over Magic: an input value.* The stackup
-//! takes 152 Ω for the mcon cut from the public SkyWater table. Without
-//! that and the 4.5 Ω via `pex` has 168 Ω of wire, which leaves Magic, at
-//! 189 Ω in all, some 17 Ω for the mcon cut if the rest agrees. Which value
-//! is right is filed as #180.
+//! # The mcon cut resistance
+//!
+//! The stackup takes **9.3 Ω per mcon cut**, the typical value `rcl1` of
+//! SkyWater's SPICE models (google/skywater-pdk-libs-sky130_fd_pr at
+//! f62031a1be9aefe902d6d54cddd6f59b57627436,
+//! `models/r+c/res_typical__cap_typical.spice`; 3.91 and 18.61 Ω at the low
+//! and high resistance corners). Those models write an array of `nmcon` cuts
+//! as `rcl1/nmcon`, so the value is that of one cut. The table of the PDK
+//! documentation (`docs/rules/rcx/resistance-values.tsv`), which the stackup
+//! takes its other cut resistances from, gives 152000 mΩ for "MCON contact",
+//! and the two public sources do not agree; with its 152 Ω, `stk` had 324.5 Ω,
+//! 71 % over Magic (#180). The models were preferred because they are what
+//! SkyWater simulates its own mcon arrays with; Magic was not the reason for
+//! the number and is no measurement of the process.
+//!
+//! With 9.3 Ω, `stk` has 181.8 Ω, 4.1 % under Magic, of which 168.0 Ω are
+//! wire, nearly all li1.
 //!
 //! The other resistances are 1.0 to 1.7 % under Magic: a pin of `pex` is a
 //! 100 nm patch held at one potential, so current runs from inner edge to
@@ -172,7 +184,7 @@ const MAGIC_BOUNDS: &[(&str, &str, f64, f64)] = &[
     ("r", "iso", -0.02, 0.0),
     ("r", "over", -0.02, 0.0),
     ("r", "plate", -0.03, 0.0),
-    ("r", "stk", 0.65, 0.78),
+    ("r", "stk", -0.06, -0.02),
     ("r", "xa", -0.02, 0.0),
     ("r", "xb", -0.02, 0.0),
 ];
