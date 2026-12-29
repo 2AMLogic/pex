@@ -18,7 +18,7 @@
 //! held at zero volts, as [`rc`](crate::rc) says, unless it is
 //! [floating metal](#floating-metal), which the solve eliminates.
 //!
-//! Each net with two pins or more has its sheets from [`Nets::conductors`],
+//! Each net with a pin has its sheets from [`Nets::conductors`],
 //! etched, and its cuts, and [`resistance::extract_multilayer_mesh`] keeps
 //! the mesh of each; the sheets and the charges are joined into one
 //! network, whose unknowns are named `<net>:<layer>:<k>` and whose kept
@@ -30,16 +30,27 @@
 //! pins as its ports. Each file is written by its writer and refuses what
 //! the writer refuses.
 //!
-//! # Nets with fewer than two pins
+//! # Nets with one pin or none
 //!
-//! Resistance extraction needs two terminals, so a net with no pin or one
-//! has no network: it is left out of every file and named in a
-//! [`Summary::warnings`] entry instead. Its metal stays in the capacitance
-//! solve, where it is held at zero volts, so its capacitance is counted as
-//! its neighbours' capacitance to ground and its own pin has none: a net
-//! that matters is to have its pins. The pins of a layout are unique, so
-//! the nets in the files, the nets in the warnings and the floating
-//! conductors are the nets of the layout without rest.
+//! A net with one pin, a gate, a stub or a port seen from one side, is
+//! extracted as any other: a distributed network from its one pin, the
+//! mesh of its sheets with every cell a node, the pin kept and each cell's
+//! capacitance at that cell. No current flows between pins, so no terminal
+//! matrix is solved, its [`NetSummary::resistance_ohm`] is empty and the
+//! resistances are in the SPEF and SPICE files alone; a reduction treats
+//! its nodes as those of any net. Its coupling to another extracted net is
+//! in the blocks of both, and no longer in that net's capacitance to ground.
+//! As a net with more pins, it is to be joined: shapes of one name that no
+//! cut or overlap connects are an [`Error::Resistance`], and the join
+//! refuses a negative share at one of its nodes as at any other.
+//!
+//! A net with no pin has no node to hang a network from: it is left out of
+//! every file and named in a [`Summary::warnings`] entry instead. Its metal
+//! stays in the capacitance solve, where it is held at zero volts, so its
+//! capacitance is counted as its neighbours' capacitance to ground. The
+//! pins of a layout are unique, so the nets in the files, the nets in the
+//! warnings and the floating conductors are the nets of the layout without
+//! rest.
 //!
 //! # Floating metal
 //!
@@ -70,6 +81,43 @@
 //! The panel mesh is that of the shapes as [`capacitance::mesh`] etches
 //! them, so the sheets are [`Nets::conductors`] etched: under a bias both
 //! engines see the same metal, and under none the sheets are as drawn.
+//!
+//! # Temperature
+//!
+//! Under [`Options::temperature_c`] the sheet resistance of every
+//! conductor and the resistance per cut of every via layer that carries a
+//! [temperature coefficient](crate::stackup#temperature) is scaled to that
+//! temperature, in degrees Celsius, from the reference temperature of the
+//! stackup by [`Stackup::at_temperature`], before the layout is resolved
+//! and anything is meshed. The resistance meshes, the join, the reduction,
+//! the three files and the summary all see the scaled values, and so do
+//! the reports of a resistance extraction written from the resolved nets.
+//! The capacitance reads none of them, so at a threshold of zero it is
+//! the same at every temperature; under a reduction the network may
+//! differ, as the time constants change. Without a temperature nothing is
+//! scaled, and the files are those of a stackup without coefficients,
+//! byte for byte.
+//!
+//! A layer that carries no coefficient keeps its resistance, and each is a
+//! [`Warning::NoTemperatureCoefficient`] naming it: never silence. A
+//! coefficient with no reference temperature to apply it from is refused,
+//! and so is a factor that is not finite and positive, as an
+//! [`Error::Temperature`] naming the layer. The temperature asked for and
+//! the reference it was scaled from are [`Summary::temperature`]: the JSON
+//! summary writes them under `temperature`, and the SPEF file carries them
+//! as a comment after its header. An extraction without a temperature has
+//! neither, as before.
+//!
+//! # Corners
+//!
+//! A [process corner](crate::stackup::corner) is applied by the caller,
+//! before [`extract`]: it is given the stackup of
+//! [`Corner::apply`](crate::stackup::corner::Corner::apply), with the
+//! dielectric built from that stackup, and [`Options::corner`] names it.
+//! [`Options::temperature_c`] then scales the resistances of the corner. The
+//! JSON summary writes the name under `corner` and the SPEF file carries it
+//! as a comment after its header, before that of a temperature. Without a
+//! name neither is written.
 //!
 //! # Dense and windowed
 //!
@@ -123,6 +171,14 @@
 //! halo of 1 µm in sections of 4 µm, 768 windows of at most 144 panels,
 //! in a test that peaks at 112 MB with the matrix solved once more.
 //!
+//! *Threads.* [`Options::windows`] carries
+//! [`threads`](capacitance::WindowControl::threads), one by default: the
+//! windows are solved in the order of the sections on the calling thread,
+//! which starts no thread. Two or more share the windows between threads
+//! and give the same SPEF, SPICE and JSON bytes bit for bit; the `pex`
+//! command takes the count as `--threads`. What the count costs and what
+//! it saves is in [capacitance::windowed](crate::capacitance::windowed#threads).
+//!
 //! # Summary
 //!
 //! [`Extraction::json`] writes the summary as one JSON object: the design,
@@ -152,12 +208,17 @@
 //! ([`Floating::cut`]). The JSON of a layout without floating shapes is
 //! as it was before either, byte for byte: `cargo test --test floating`
 //! holds the three files of one to the bytes the `pex` command wrote
-//! before floating conductors were introduced.
+//! before floating conductors were introduced. `temperature` is written
+//! only under [`Options::temperature_c`], as [Temperature](#temperature)
+//! says, and the files without one are those of a stackup without
+//! coefficients, byte for byte: `cargo test --test pipeline
+//! a_stackup_with_coefficients` holds the golden files to it.
 //!
 //! # Errors
 //!
 //! An [`Error`] names the stage that failed and what it reported: the
-//! resolution of the layout, a pin named like an unknown, the panel mesh,
+//! stackup brought to a temperature, the resolution of the layout, a pin
+//! named like an unknown, the panel mesh,
 //! the dense solve, a window above the dense limit, the resistance of a
 //! net, the join, with the windowed solve, or the
 //! reduction. Nothing is built on a fault.
@@ -182,11 +243,14 @@
 //!     thickness_um: 0.3,
 //!     sheet_resistance_ohm_per_sq: sheet,
 //!     etch_bias_um: 0.0,
+//!     tc1_per_k: None,
+//!     tc2_per_k2: None,
 //! };
 //! let stackup = Stackup {
 //!     dielectrics: vec![],
 //!     conductors: vec![conductor("M1", 68, 0.1)],
 //!     vias: vec![],
+//!     reference_temperature_c: None,
 //! };
 //! let rect = |x0, y0, x1, y1| {
 //!     vec![
@@ -258,7 +322,7 @@ use crate::reduce::{self, Kind, Network};
 use crate::resistance::{self, Conductor, MeshControl, MultilayerExtraction, Solver};
 use crate::spef;
 use crate::spice;
-use crate::stackup::Stackup;
+use crate::stackup::{LayerKind, Stackup, TemperatureError};
 
 /// The halo of the windowed solve under [`Options::default`], in
 /// micrometres.
@@ -267,6 +331,12 @@ pub const DEFAULT_HALO_UM: f64 = 5.0;
 /// The section side of the windowed solve under [`Options::default`], in
 /// micrometres.
 pub const DEFAULT_SECTION_UM: f64 = 10.0;
+
+/// The threads of the windowed solve under [`Options::default`]: one, the
+/// calling thread alone, which starts no thread. The solve gives the same
+/// files at every count
+/// ([`threads`](capacitance::WindowControl::threads)).
+pub const DEFAULT_THREADS: usize = 1;
 
 /// What [`extract`] is given beyond the layout, the stackup and the
 /// dielectric: the settings of every stage.
@@ -284,8 +354,8 @@ pub struct Options {
     pub solver: Solver,
     /// The settings of the capacitance solve, dense or windowed.
     pub solve: capacitance::SolveControl,
-    /// The halo and the section side of the windowed solve, taken above
-    /// the dense limit and, under `windowed`, below it.
+    /// The halo, the section side and the threads of the windowed solve,
+    /// taken above the dense limit and, under `windowed`, below it.
     pub windows: capacitance::WindowControl,
     /// Take the windowed solve below the dense limit too, so that the two
     /// paths can be compared on one layout.
@@ -297,6 +367,16 @@ pub struct Options {
     /// well as the marked [floating metal](#floating-metal): false by
     /// default, when such a conductor is a derived net held at zero volts.
     pub float_unnamed: bool,
+    /// The temperature of the resistances in degrees Celsius, as
+    /// [Temperature](#temperature) says: every sheet resistance and
+    /// resistance per cut of a layer that carries a temperature
+    /// coefficient is scaled to it before anything is meshed. `None`
+    /// leaves every resistance as written.
+    pub temperature_c: Option<f64>,
+    /// The [process corner](#corners) the stackup and the dielectric are
+    /// at, which the JSON summary and the SPEF file name. It is a label
+    /// alone and changes nothing that is extracted.
+    pub corner: Option<String>,
 }
 
 impl Default for Options {
@@ -311,10 +391,13 @@ impl Default for Options {
             windows: capacitance::WindowControl {
                 halo_um: DEFAULT_HALO_UM,
                 section_um: DEFAULT_SECTION_UM,
+                threads: DEFAULT_THREADS,
             },
             windowed: false,
             threshold_s: 0.0,
             float_unnamed: false,
+            temperature_c: None,
+            corner: None,
         }
     }
 }
@@ -334,7 +417,7 @@ pub enum Dielectric {
 /// the SPEF writer takes, and the summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
-    /// The network of every net with two pins or more, reduced.
+    /// The network of every net with a pin, reduced.
     pub network: Network,
     /// The design the SPEF file names: its nets, their nodes and pins.
     pub design: spef::Design,
@@ -390,17 +473,10 @@ impl Extraction {
                 elements_before: summary.reduction.elements_before,
                 elements_after: summary.reduction.elements_after,
             },
+            corner: summary.corner.as_deref(),
+            temperature: summary.temperature.as_ref(),
             floating: (summary.floating.conductors > 0).then_some(&summary.floating),
-            warnings: summary
-                .warnings
-                .iter()
-                .map(|warning| WarningJson {
-                    code: warning.code,
-                    net: &warning.net,
-                    pins: warning.pins,
-                    message: warning.to_string(),
-                })
-                .collect(),
+            warnings: summary.warnings.iter().map(WarningJson::of).collect(),
         };
         let mut text = serde_json::to_string_pretty(&report)?;
         text.push('\n');
@@ -418,7 +494,7 @@ pub struct Summary {
     pub panels: usize,
     /// Which capacitance solve ran, and what the windowed one reports.
     pub solve: Solve,
-    /// The nets in the files: those with two pins or more.
+    /// The nets in the files: those with a pin.
     pub net_count: usize,
     /// The pins of those nets, the ports of the SPICE subcircuit.
     pub port_count: usize,
@@ -429,8 +505,42 @@ pub struct Summary {
     /// The floating metal the capacitance solve eliminated: how many
     /// conductors, and those a window cut. Of no conductor by default.
     pub floating: Floating,
-    /// One per net of the layout left out of the files, by name.
+    /// The temperature the resistances were scaled to, under
+    /// [`Options::temperature_c`]: `None` without one, when every
+    /// resistance is as written.
+    pub temperature: Option<Temperature>,
+    /// The name of the process corner, [`Options::corner`].
+    pub corner: Option<String>,
+    /// Omitted nets, layers without temperature coefficients, and any
+    /// material warnings from the CLI's structure reader, bottom to top.
     pub warnings: Vec<Warning>,
+}
+
+/// The temperature the resistances were scaled to, as
+/// [`Summary::temperature`] holds it and the JSON summary writes it under
+/// `temperature`, and only when one was asked for.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Temperature {
+    /// The temperature of the resistances, in degrees Celsius.
+    pub celsius: f64,
+    /// The reference temperature of the stackup the coefficients apply
+    /// from, in degrees Celsius; absent when the stackup gives none, and
+    /// then no layer carries a coefficient.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_celsius: Option<f64>,
+}
+
+impl Temperature {
+    /// The comment the SPEF file carries after its header.
+    fn comment(&self) -> String {
+        match self.reference_celsius {
+            Some(reference) => format!(
+                "resistances at {} C (reference {reference} C)",
+                self.celsius
+            ),
+            None => format!("resistances at {} C", self.celsius),
+        }
+    }
 }
 
 /// The floating metal of a layout, as [`Summary::floating`] counts it and
@@ -590,7 +700,7 @@ pub struct NetSummary {
     pub coupling_capacitance_f: BTreeMap<String, f64>,
     /// The resistance in ohms between each pair of the net's pins, the
     /// others floating: the resistance extraction's own, which the
-    /// reduction keeps at direct current.
+    /// reduction keeps at direct current. Empty for a net with one pin.
     pub resistance_ohm: Vec<Resistance>,
 }
 
@@ -605,44 +715,86 @@ pub struct Resistance {
     pub ohm: f64,
 }
 
-/// A net of the layout that is in no file, and why.
+/// A diagnostic about a net or layer in the extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Warning {
+pub enum Warning {
+    /// The net has no pin, so no network.
+    TooFewPins {
+        /// The name of the net.
+        net: String,
+        /// How many pins the net has: zero in a warning of [`extract`].
+        pins: usize,
+    },
+    /// A temperature was asked for and the conductor or via layer carries
+    /// no temperature coefficient, so its resistance is as written.
+    NoTemperatureCoefficient {
+        /// Which kind of layer.
+        kind: LayerKind,
+        /// The conductor by name, or the via layer as
+        /// [`ViaLayer::name`](crate::stackup::ViaLayer::name) writes it.
+        layer: String,
+    },
+    /// A structure layer names a material and omits its conductivity.
+    NonConductingMaterial {
+        /// The dielectric layer's name in the structure file.
+        layer: String,
+    },
+}
+
+impl Warning {
     /// Which warning it is.
-    pub code: Code,
-    /// The name of the net.
-    pub net: String,
-    /// How many pins the net has.
-    pub pins: usize,
+    pub fn code(&self) -> Code {
+        match self {
+            Self::TooFewPins { .. } => Code::TooFewPins,
+            Self::NoTemperatureCoefficient { .. } => Code::NoTemperatureCoefficient,
+            Self::NonConductingMaterial { .. } => Code::NonConductingMaterial,
+        }
+    }
 }
 
 /// The kinds of [`Warning`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// The net has no pin or one, so no network.
+    /// The net has no pin, so no network.
     TooFewPins,
+    /// A temperature was asked for and the layer carries no temperature
+    /// coefficient, so its resistance is as written.
+    NoTemperatureCoefficient,
+    /// A material reference with no explicit conductivity in the structure file.
+    NonConductingMaterial,
 }
 
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::TooFewPins => "too_few_pins",
+            Self::NoTemperatureCoefficient => "no_temperature_coefficient",
+            Self::NonConductingMaterial => "non_conducting_material",
         })
     }
 }
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.code {
-            Code::TooFewPins => write!(
+        match self {
+            Self::TooFewPins { net, pins } => write!(
                 f,
-                "net `{}` has {} pin{} and no network: at least two are needed. Its metal is \
-                 held at zero volts in the capacitance solve, so its capacitance counts as its \
-                 neighbours' to ground and its pin has none",
-                self.net,
-                self.pins,
-                if self.pins == 1 { "" } else { "s" }
+                "net `{net}` has {pins} pin{} and no network: at least two are needed. Its \
+                 metal is held at zero volts in the capacitance solve, so its capacitance \
+                 counts as its neighbours' to ground and its pin has none",
+                if *pins == 1 { "" } else { "s" }
+            ),
+            Self::NoTemperatureCoefficient { kind, layer } => write!(
+                f,
+                "{} `{layer}` carries no temperature coefficient: its resistance is as \
+                 written at the temperature of the extraction",
+                kind.layer()
+            ),
+            Self::NonConductingMaterial { layer } => write!(
+                f,
+                "dielectric layer `{layer}` gives `material` and `eps_r` but omits \
+                 `conductivity_s_m`. pex treats it as nonconducting"
             ),
         }
     }
@@ -662,16 +814,43 @@ struct Report<'a> {
     nets: &'a [NetSummary],
     reduction: Reduction,
     #[serde(skip_serializing_if = "Option::is_none")]
+    corner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<&'a Temperature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     floating: Option<&'a Floating>,
     warnings: Vec<WarningJson<'a>>,
 }
 
+/// A [`Warning`] as the JSON summary writes it: its code, what it names
+/// and its message.
 #[derive(Serialize)]
 struct WarningJson<'a> {
     code: Code,
-    net: &'a str,
-    pins: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pins: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer: Option<&'a str>,
     message: String,
+}
+
+impl<'a> WarningJson<'a> {
+    fn of(warning: &'a Warning) -> Self {
+        let (net, pins, layer) = match warning {
+            Warning::TooFewPins { net, pins } => (Some(net.as_str()), Some(*pins), None),
+            Warning::NoTemperatureCoefficient { layer, .. }
+            | Warning::NonConductingMaterial { layer } => (None, None, Some(layer.as_str())),
+        };
+        Self {
+            code: warning.code(),
+            net,
+            pins,
+            layer,
+            message: warning.to_string(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -686,6 +865,10 @@ struct Reduction {
 /// Why nothing was extracted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
+    /// The stackup could not be brought to [`Options::temperature_c`]: a
+    /// coefficient with no reference temperature, a factor that is not
+    /// finite and positive, or a temperature that is not finite.
+    Temperature(TemperatureError),
     /// [`Layout::resolve`] refused the layout, or the etch bias could not
     /// be applied to a sheet.
     Layout(layout::Error),
@@ -715,6 +898,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Temperature(error) => write!(f, "{error}"),
             Self::Layout(error) => write!(f, "{error}"),
             Self::PinNamesACell { pin } => write!(
                 f,
@@ -754,9 +938,27 @@ pub fn extract(
     dielectric: &Dielectric,
     options: &Options,
 ) -> Result<Extraction, Error> {
+    // The stackup at the temperature, before anything reads a resistance.
+    let scaled = options
+        .temperature_c
+        .map(|celsius| stackup.at_temperature(celsius))
+        .transpose()
+        .map_err(Error::Temperature)?;
+    let stackup = scaled.as_ref().unwrap_or(stackup);
+    let temperature = options.temperature_c.map(|celsius| Temperature {
+        celsius,
+        reference_celsius: stackup.reference_temperature_c,
+    });
     let nets = layout.resolve(stackup).map_err(Error::Layout)?;
     check_pin_names(&nets, stackup)?;
-    let (extracted, warnings) = partition(&nets, options.float_unnamed);
+    let (extracted, mut warnings) = partition(&nets, options.float_unnamed);
+    if temperature.is_some() {
+        warnings.extend(
+            stackup
+                .layers_without_coefficients()
+                .map(|(kind, layer)| Warning::NoTemperatureCoefficient { kind, layer }),
+        );
+    }
     let mut geometry = nets.geometry(options.surface);
     for net in nets.nets().iter() {
         if is_floating(net, options.float_unnamed) {
@@ -807,16 +1009,26 @@ pub fn extract(
         &extracted,
         &joined,
         &reduction.network,
+        options
+            .corner
+            .iter()
+            .map(|corner| format!("corner {corner}"))
+            .chain(temperature.as_ref().map(Temperature::comment))
+            .collect(),
     );
-    let summary = summary(
-        &nets,
-        &extracted,
-        &extractions,
-        &joined,
-        &reduction,
-        solved,
-        warnings,
-    );
+    let summary = Summary {
+        temperature,
+        corner: options.corner.clone(),
+        ..summary(
+            &nets,
+            &extracted,
+            &extractions,
+            &joined,
+            &reduction,
+            solved,
+            warnings,
+        )
+    };
     Ok(Extraction {
         network: reduction.network,
         design,
@@ -862,9 +1074,8 @@ fn partition(nets: &Nets<'_>, float_unnamed: bool) -> (Vec<usize>, Vec<Warning>)
             continue;
         }
         let pins = net.pins().count();
-        if pins < 2 {
-            warnings.push(Warning {
-                code: Code::TooFewPins,
+        if pins == 0 {
+            warnings.push(Warning::TooFewPins {
                 net: net.name.clone(),
                 pins,
             });
@@ -976,6 +1187,7 @@ fn design(
     extracted: &[usize],
     joined: &rc::Extraction,
     reduced: &Network,
+    comments: Vec<String>,
 ) -> spef::Design {
     let kept: HashSet<&str> = reduced
         .nodes()
@@ -1003,6 +1215,7 @@ fn design(
     }
     spef::Design {
         name: name.to_owned(),
+        comments,
         nets: design,
     }
 }
@@ -1108,6 +1321,8 @@ fn summary(
         nets: summaries,
         reduction: reduction.report.clone(),
         floating,
+        temperature: None,
+        corner: None,
         warnings,
     }
 }

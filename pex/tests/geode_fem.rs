@@ -150,17 +150,7 @@ fn wires(case: &str) -> Vec<(&'static str, [f64; 6])> {
                     .find(|conductor| conductor.name == layer)
                     .unwrap();
                 let bottom = conductor.z_bottom_um;
-                (
-                    name,
-                    [
-                        a,
-                        b,
-                        c,
-                        d,
-                        bottom,
-                        bottom + conductor.thickness_um,
-                    ],
-                )
+                (name, [a, b, c, d, bottom, bottom + conductor.thickness_um])
             })
             .collect();
     }
@@ -341,7 +331,7 @@ fn series(case: &str) -> Vec<MeshControl> {
     match case {
         "parallel" | "crossing" => vec![graded(0.5, 1), graded(0.5, 2), graded(0.5, 3)],
         "parallel-dielectric" => vec![graded(2.0, 0), graded(1.0, 0)],
-        _ if sky130(case).is_some() => vec![graded(1.5, 0), graded(1.0, 0)],
+        _ if sky130(case).is_some() => vec![graded(0.5, 1), graded(0.5, 2)],
         _ => panic!("no case {case}"),
     }
 }
@@ -663,7 +653,7 @@ fn compare(pex: &[Vec<f64>], panel_error: &[Vec<f64>], reference: &Reference) ->
 
 /// What a case gave: its panel series, and every entry compared.
 struct Measured {
-    runs: Vec<(usize, Maxwell)>,
+    panel_error: Vec<Vec<f64>>,
     rows: Vec<Comparison>,
 }
 
@@ -687,11 +677,9 @@ fn measure(case: &str) -> Measured {
             );
         }
     }
-    let rows = compare(
-        &runs[runs.len() - 1].1.matrix,
-        &panel_errors(&runs),
-        &reference,
-    );
+    let last = &runs[runs.len() - 1].1.matrix;
+    let panel_error = panel_errors(&runs);
+    let rows = compare(last, &panel_error, &reference);
     let panels: Vec<String> = runs.iter().map(|(count, _)| count.to_string()).collect();
     eprintln!(
         "\n{case}: {} panels on the pex series, {} degrees of freedom on the finest geode mesh",
@@ -726,7 +714,7 @@ fn measure(case: &str) -> Measured {
             .collect();
         eprintln!("  pex mesh {index}, {count} panels: {} fF", cells.join(" "));
     }
-    Measured { runs, rows }
+    Measured { panel_error, rows }
 }
 
 /// Holds every entry of a case within the sum of its two errors.
@@ -858,7 +846,7 @@ fn thick_parallel_wires_under_a_second_dielectric_agree_with_geode_fem() {
         &SolveControl::default(),
     )
     .unwrap();
-    let rows = compare(&uniform.matrix, &panel_errors(&measured.runs), &reference);
+    let rows = compare(&uniform.matrix, &measured.panel_error, &reference);
     assert_refused(case, "one uniform dielectric", &rows);
 }
 
@@ -871,7 +859,7 @@ fn crossing_wires_on_two_layers_agree_with_geode_fem() {
     // Negative control: the heights of the two layers exchanged.
     let reference = reference(fixture().case(case));
     let exchanged = panel_series(case, true).pop().unwrap().1.matrix;
-    let rows = compare(&exchanged, &panel_errors(&measured.runs), &reference);
+    let rows = compare(&exchanged, &measured.panel_error, &reference);
     assert_refused(case, "the layers' heights exchanged", &rows);
 }
 
@@ -912,7 +900,8 @@ fn stratified_case_is_independent_of_the_integral_tolerance() {
 /// The committed SKY130 stackup loads and is the stack the cases solve:
 /// its conductors from li1 to met5 with the cuts between them, its slabs
 /// contiguous from the ground plane to the top of the polyimide, every
-/// conductor inside one slab, and the stratified medium resolves.
+/// conductor inside one slab but met5, which crosses one face, and the
+/// stratified medium resolves.
 #[test]
 fn the_sky130_stackup_loads() {
     let stackup = sky130_stackup();
@@ -924,14 +913,12 @@ fn the_sky130_stackup_loads() {
     assert_eq!(names, ["li1", "met1", "met2", "met3", "met4", "met5"]);
     assert_eq!(stackup.vias.len(), 5);
     assert_eq!(stackup.dielectrics.len(), 10);
-    for (conductor, gds) in stackup.conductors.iter().zip([
-        (67, 20),
-        (68, 20),
-        (69, 20),
-        (70, 20),
-        (71, 20),
-        (72, 20),
-    ]) {
+    for (conductor, gds) in
+        stackup
+            .conductors
+            .iter()
+            .zip([(67, 20), (68, 20), (69, 20), (70, 20), (71, 20), (72, 20)])
+    {
         assert_eq!(
             (conductor.gds_layer, conductor.gds_datatype),
             gds,
@@ -951,21 +938,27 @@ fn the_sky130_stackup_loads() {
     slabs.sort_by(|a, b| a.z_bottom_um.total_cmp(&b.z_bottom_um));
     assert_eq!(slabs[0].z_bottom_um, 0.0);
     for pair in slabs.windows(2) {
-        assert_eq!(
-            pair[0].z_bottom_um + pair[0].thickness_um,
+        let top = pair[0].z_bottom_um + pair[0].thickness_um;
+        assert!(
+            (top - pair[1].z_bottom_um).abs() < 1e-12,
+            "a slab ends at {top} and the next starts at {}",
             pair[1].z_bottom_um
         );
     }
     for conductor in &stackup.conductors {
         let top = conductor.z_bottom_um + conductor.thickness_um;
-        assert!(
-            slabs.iter().any(|slab| {
-                slab.z_bottom_um <= conductor.z_bottom_um
-                    && top <= slab.z_bottom_um + slab.thickness_um + 1e-12
-            }),
-            "{} is not inside one slab",
-            conductor.name
-        );
+        let crossed: Vec<f64> = slabs
+            .iter()
+            .map(|slab| slab.z_bottom_um)
+            .filter(|&face| face > conductor.z_bottom_um + 1e-12 && face < top - 1e-12)
+            .collect();
+        // TOPNIT ends inside the met5 level, as the file states.
+        let expected: &[f64] = if conductor.name == "met5" {
+            &[5.7488]
+        } else {
+            &[]
+        };
+        assert_eq!(crossed, expected, "{}", conductor.name);
     }
     for via in &stackup.vias {
         let lower = stackup
@@ -1045,7 +1038,7 @@ fn sky130_met1_wires_side_by_side_agree_with_geode_fem() {
         &SolveControl::default(),
     )
     .unwrap();
-    let rows = compare(&uniform.matrix, &panel_errors(&measured.runs), &reference);
+    let rows = compare(&uniform.matrix, &measured.panel_error, &reference);
     assert_refused(case, "one dielectric of 3.9", &rows);
 }
 
@@ -1067,6 +1060,26 @@ fn sky130_met1_met2_crossing_agrees_with_geode_fem() {
     let stackup = stackup(case, true);
     let panels = mesh(&geometry(&stackup, case), &series(case)[1]).unwrap();
     let exchanged = solved(case, &panels, &stackup).matrix;
-    let rows = compare(&exchanged, &panel_errors(&measured.runs), &reference);
-    assert_refused(case, "the layers' heights exchanged", &rows);
+    let rows = compare(&exchanged, &measured.panel_error, &reference);
+    // Only a self entry can tell: the wires keep their distance, and the
+    // coupling moves by less than 1% even in one dielectric.
+    assert!(
+        rows.iter().any(|row| row.self_entry() && row.fails()),
+        "{case}, the layers' heights exchanged: no self entry moves by more than its bound"
+    );
+
+    // Negative control of the coupling: one dielectric of 3.9.
+    let stackup = self::stackup(case, false);
+    let panels = mesh(&geometry(&stackup, case), &series(case)[1]).unwrap();
+    let uniform = solve(
+        &panels,
+        &Medium {
+            epsilon_r: OXIDE,
+            boundary: Boundary::GroundPlane { z_um: 0.0 },
+        },
+        &SolveControl::default(),
+    )
+    .unwrap();
+    let rows = compare(&uniform.matrix, &measured.panel_error, &reference);
+    assert_refused(case, "one dielectric of 3.9", &rows);
 }

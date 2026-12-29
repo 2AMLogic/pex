@@ -37,31 +37,34 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::Instant;
 
 mod common;
 
+#[path = "common/acceptance.rs"]
+mod acceptance;
 #[path = "common/network.rs"]
 mod network;
 #[path = "common/openroad.rs"]
 mod openroad;
 
+use acceptance::{close, options, schur, Directory};
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
-use network::{capacitance, check_invariants, conductance, index, solve_dense};
+use network::{capacitance, check, index};
 use openroad::{liberty, openroad_output, openroad_version, LEF};
 use pex::capacitance::{
-    mesh as cut_panels, solve_windowed, Boundary, Medium, SurfaceConvention, WindowControl,
+    mesh as cut_panels, solve_windowed, Boundary, Medium, SolveControl, SurfaceConvention,
+    WindowControl,
 };
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
 use pex::pipeline::{
-    Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, DEFAULT_HALO_UM,
-    DEFAULT_SECTION_UM,
+    Code, Dielectric, Error, Extraction, NetSummary, Options, Solve, Summary, Temperature, Warning,
+    DEFAULT_HALO_UM, DEFAULT_SECTION_UM, DEFAULT_THREADS,
 };
 use pex::reduce::{Kind, Network};
 use pex::resistance::Point;
-use pex::stackup::{ConductorLayer, Stackup, ViaLayer};
+use pex::stackup::{ConductorLayer, LayerKind, Stackup, TemperatureError, ViaLayer};
 
 const DBU_UM: f64 = 0.001;
 const EPSILON_R: f64 = 3.9;
@@ -91,7 +94,22 @@ fn conductor(name: &str, gds_layer: u32, z: f64, sheet: f64, bias: f64) -> Condu
         thickness_um: 0.3,
         sheet_resistance_ohm_per_sq: sheet,
         etch_bias_um: bias,
+        tc1_per_k: None,
+        tc2_per_k2: None,
     }
+}
+
+/// The stackup with a reference temperature of 25 °C and a linear
+/// coefficient on every layer, different from layer to layer: M1 0.003,
+/// M2 0.002 and the via 0.001 per kelvin, so that at 125 °C, 100 K on,
+/// they scale by 1.3, 1.2 and 1.1.
+fn coefficient_stackup(bias: f64) -> Stackup {
+    let mut stackup = stackup(bias);
+    stackup.reference_temperature_c = Some(25.0);
+    stackup.conductors[0].tc1_per_k = Some(0.003);
+    stackup.conductors[1].tc1_per_k = Some(0.002);
+    stackup.vias[0].tc1_per_k = Some(0.001);
+    stackup
 }
 
 /// `M1` at 0.5 µm of 0.1 ohm per square, `M2` at 1.3 µm of 0.05, a via
@@ -108,7 +126,10 @@ fn stackup(bias: f64) -> Stackup {
             upper: "M2".into(),
             resistance_per_cut_ohm: 2.0,
             cut_width_um: 1.0,
+            tc1_per_k: None,
+            tc2_per_k2: None,
         }],
+        reference_temperature_c: None,
     }
 }
 
@@ -244,22 +265,6 @@ const STACKUP_JSON: &str = r#"{ "dielectrics": [], "conductors": [
     "vias": [ { "lower": "M1", "upper": "M2", "resistance_per_cut_ohm": 2.0, "cut_width_um": 1.0 } ]
   }"#;
 
-/// Finite-thickness surfaces, panels and cells of at most 1 µm, the design
-/// `top`, no reduction.
-fn options() -> Options {
-    Options {
-        panels: pex::capacitance::MeshControl {
-            max_edge_um: 1.0,
-            edge_grading: 0,
-        },
-        sheets: pex::resistance::MeshControl {
-            max_cell: 1000.0,
-            regions: Vec::new(),
-        },
-        ..Options::default()
-    }
-}
-
 fn dielectric() -> Dielectric {
     Dielectric::Homogeneous(Medium {
         epsilon_r: EPSILON_R,
@@ -278,34 +283,6 @@ fn model() -> Extraction {
 
 // The oracles.
 
-/// The direct-current conductance matrix among the `pins` of `network`,
-/// by node index: the Schur complement of its nodal conductance matrix
-/// over every other node, ground neither a pin nor eliminated.
-fn schur(network: &Network, ports: &[usize]) -> Vec<Vec<f64>> {
-    let g = conductance(network);
-    let internal: Vec<usize> = (0..network.nodes().len())
-        .filter(|k| !ports.contains(k))
-        .collect();
-    let matrix: Vec<Vec<f64>> = internal
-        .iter()
-        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
-        .collect();
-    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
-    for (c, &p) in ports.iter().enumerate() {
-        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
-        let x = solve_dense(&matrix, &rhs);
-        for (r, &q) in ports.iter().enumerate() {
-            result[r][c] = g[q][p]
-                - internal
-                    .iter()
-                    .zip(&x)
-                    .map(|(&i, &v)| g[q][i] * v)
-                    .sum::<f64>();
-        }
-    }
-    result
-}
-
 /// The indices of the `names` in `network`.
 fn pin_indices(network: &Network, names: &[&str]) -> Vec<usize> {
     names.iter().map(|name| index(network, name)).collect()
@@ -314,29 +291,6 @@ fn pin_indices(network: &Network, names: &[&str]) -> Vec<usize> {
 /// The largest absolute entry of `matrix`.
 fn largest(matrix: &[Vec<f64>]) -> f64 {
     matrix.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
-}
-
-/// Checks a network against the invariants within `1e-12` of its largest
-/// element of each kind.
-fn check(network: &Network) {
-    let scale = |conductance: bool| {
-        network
-            .elements()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    (conductance, e.kind),
-                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
-                )
-            })
-            .map(|e| e.kind.value())
-            .fold(0.0, f64::max)
-    };
-    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
-}
-
-fn close(actual: f64, expected: f64, relative: f64) -> bool {
-    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
 }
 
 /// The net of the summary by name.
@@ -701,18 +655,16 @@ fn the_network_holds_the_invariants_and_its_dc_behaviour_before_and_after_reduct
 }
 
 #[test]
-fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
+fn a_net_with_no_pin_is_a_warning_not_a_loss() {
     let input = layout(
         vec![
             shape("M1", Some("in"), rect(0.0, 0.0, 10.0, 2.0)),
-            shape("M1", Some("stub"), rect(0.0, 4.0, 6.0, 6.0)),
             shape("M2", Some("plane"), rect(-10.0, -10.0, 30.0, 20.0)),
         ],
         vec![],
         vec![
             port("in", Direction::Input, "M1", 0.5, 0.5),
             port("out", Direction::Output, "M1", 8.5, 0.5),
-            port("tip", Direction::InOut, "M1", 4.5, 4.5),
         ],
     );
     let extracted = run(&input, &options());
@@ -721,40 +673,27 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
     assert_eq!(summary.nets[0].name, "in");
     assert_eq!(
         summary.warnings,
-        vec![
-            pex::pipeline::Warning {
-                code: Code::TooFewPins,
-                net: "plane".into(),
-                pins: 0
-            },
-            pex::pipeline::Warning {
-                code: Code::TooFewPins,
-                net: "stub".into(),
-                pins: 1
-            },
-        ]
+        vec![Warning::TooFewPins {
+            net: "plane".into(),
+            pins: 0
+        }]
     );
+    assert_eq!(summary.warnings[0].code(), Code::TooFewPins);
     assert!(summary.warnings[0]
         .to_string()
         .contains("net `plane` has 0 pins"));
-    assert!(summary.warnings[1]
-        .to_string()
-        .contains("net `stub` has 1 pin"));
     let spef = extracted.spef().unwrap();
     let file = blocks(&spef);
     assert_eq!(file.keys().map(String::as_str).collect::<Vec<_>>(), ["in"]);
     assert_eq!(ports(&extracted.spice("dut").unwrap()), ["in", "out"]);
     let json = extracted.json().unwrap();
     assert!(json.contains(r#""code": "too_few_pins""#), "{json}");
-    assert!(
-        json.contains(r#""net": "plane""#) && json.contains(r#""net": "stub""#),
-        "{json}"
-    );
+    assert!(json.contains(r#""net": "plane""#), "{json}");
     // A layout of such nets alone gives files with no net and no port.
     let alone = layout(
-        vec![shape("M1", Some("stub"), rect(0.0, 0.0, 6.0, 2.0))],
+        vec![shape("M1", Some("plane"), rect(0.0, 0.0, 6.0, 2.0))],
         vec![],
-        vec![port("tip", Direction::InOut, "M1", 1.5, 0.5)],
+        vec![],
     );
     let extracted = run(&alone, &options());
     assert_eq!(extracted.network.nodes().len(), 0);
@@ -768,6 +707,176 @@ fn a_net_with_fewer_than_two_pins_is_a_warning_not_a_loss() {
         .spice("dut")
         .unwrap()
         .contains(".subckt dut\n.ends dut\n"));
+}
+
+/// The model of [`two_nets`] with `tip`, a stub on `M2` of one port beside
+/// `out`, and `plane`, metal on `M1` under them with no pin. With
+/// `pinned` false `tip` has no pin either.
+fn stubbed(pinned: bool) -> Layout {
+    let mut input = two_nets();
+    input.shapes.extend([
+        shape("M2", Some("tip"), rect(12.0, 8.0, 20.0, 10.0)),
+        shape("M1", Some("plane"), rect(12.0, 3.0, 22.0, 9.0)),
+    ]);
+    if pinned {
+        input
+            .pins
+            .push(port("tip", Direction::InOut, "M2", 12.5, 8.5));
+    }
+    input
+}
+
+#[test]
+fn a_net_with_one_pin_is_extracted_into_every_file() {
+    let extracted = run(&stubbed(true), &options());
+    let summary = &extracted.summary;
+    assert_eq!(summary.net_count, 3);
+    assert_eq!(
+        summary.warnings,
+        vec![Warning::TooFewPins {
+            net: "plane".into(),
+            pins: 0
+        }]
+    );
+    check(&extracted.network);
+    let tip = net(summary, "tip");
+    assert_eq!(tip.pins, ["tip"]);
+    assert!(tip.resistance_ohm.is_empty());
+    assert!(tip.nodes > 1, "a distributed network: {}", tip.nodes);
+    assert!(tip.ground_capacitance_f > 0.0);
+    // Each coupling is alike in the maps of both nets.
+    for other in ["in", "out"] {
+        let there = tip.coupling_capacitance_f[other];
+        assert!(there > 0.0);
+        assert_eq!(there, net(summary, other).coupling_capacitance_f["tip"]);
+    }
+    let spef = extracted.spef().unwrap();
+    let (total_ff, connections, capacitors, resistors) = blocks(&spef)["tip"];
+    assert!(close(total_ff, total(tip) * 1e15, 1e-6), "{total_ff}");
+    assert_eq!(connections, 1);
+    assert!(capacitors > 0 && resistors > 0, "{spef}");
+    assert!(ports(&extracted.spice("dut").unwrap()).contains(&"tip".to_string()));
+    let json = extracted.json().unwrap();
+    assert!(json.contains(r#""name": "tip""#), "{json}");
+
+    // Without its pin, what the neighbours had to `tip` is to ground.
+    let without = run(&stubbed(false), &options());
+    assert_eq!(without.summary.net_count, 2);
+    for other in ["in", "out"] {
+        let (now, then) = (net(summary, other), net(&without.summary, other));
+        assert!(close(
+            then.ground_capacitance_f,
+            now.ground_capacitance_f + now.coupling_capacitance_f["tip"],
+            1e-9
+        ));
+        assert!(close(total(now), total(then), 1e-9));
+    }
+
+    // The pin stays under a reduction, and so does the capacitance.
+    let mut reduced = options();
+    reduced.threshold_s = 1.0;
+    let reduced = run(&stubbed(true), &reduced);
+    check(&reduced.network);
+    let short = net(&reduced.summary, "tip");
+    assert_eq!((short.nodes, short.pins.len()), (1, 1));
+    assert!(close(total(short), total(tip), 1e-9));
+    reduced.spef().unwrap();
+    reduced.spice("dut").unwrap();
+}
+
+#[test]
+fn the_capacitances_of_a_one_pin_layout_are_the_solved_matrix_on_both_paths() {
+    let input = stubbed(true);
+    let stackup = stackup(0.0);
+    let nets = input.resolve(&stackup).unwrap();
+    let medium = Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    };
+    for windowed in [false, true] {
+        let mut options = options();
+        options.windowed = windowed;
+        options.windows.halo_um = 2.0;
+        options.windows.section_um = 4.0;
+        let extracted = run(&input, &options);
+        let panels = cut_panels(&nets.geometry(options.surface), &options.panels).unwrap();
+        let (conductors, matrix) = if windowed {
+            let solve = solve_windowed(&panels, &medium, &options.windows, &options.solve).unwrap();
+            (solve.conductors, solve.matrix)
+        } else {
+            let solve = pex::capacitance::solve(&panels, &medium, &options.solve).unwrap();
+            (solve.conductors, solve.matrix)
+        };
+        let at = |name: &str| conductors.iter().position(|c| c == name).unwrap();
+        let largest = (0..matrix.len()).map(|k| matrix[k][k]).fold(0.0, f64::max);
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * largest;
+        let names = ["in", "out", "tip"];
+        for name in names {
+            let found = net(&extracted.summary, name);
+            // `plane`, held quiet, counts as ground.
+            let ground: f64 = names.iter().map(|other| matrix[at(name)][at(other)]).sum();
+            assert!(
+                near(found.ground_capacitance_f, ground),
+                "{name}: {windowed}"
+            );
+            for other in names.into_iter().filter(|&other| other != name) {
+                let coupling = found
+                    .coupling_capacitance_f
+                    .get(other)
+                    .copied()
+                    .unwrap_or(0.0);
+                assert!(
+                    near(coupling, -matrix[at(name)][at(other)]),
+                    "{name} to {other}: {windowed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layout_whose_only_net_has_one_pin_gives_that_net_and_port() {
+    // A wire with a pin at one end, and metal that is all under its pin.
+    for (length, resistive) in [(6.0, true), (1.0, false)] {
+        let alone = layout(
+            vec![shape("M1", Some("stub"), rect(0.0, 0.0, length, 1.0))],
+            vec![],
+            vec![port("tip", Direction::InOut, "M1", 0.0, 0.0)],
+        );
+        let extracted = run(&alone, &options());
+        check(&extracted.network);
+        assert_eq!(
+            (extracted.summary.net_count, extracted.summary.port_count),
+            (1, 1)
+        );
+        assert!(extracted.summary.warnings.is_empty());
+        let (total_ff, connections, capacitors, resistors) =
+            blocks(&extracted.spef().unwrap())["stub"];
+        assert!(total_ff > 0.0 && capacitors > 0);
+        assert_eq!(connections, 1);
+        assert_eq!(resistors > 0, resistive);
+        assert_eq!(ports(&extracted.spice("dut").unwrap()), ["tip"]);
+        extracted.json().unwrap();
+    }
+}
+
+#[test]
+fn a_one_pin_net_in_two_pieces_is_refused_as_any_net_is() {
+    let apart = layout(
+        vec![
+            shape("M1", Some("stub"), rect(0.0, 0.0, 6.0, 2.0)),
+            shape("M1", Some("stub"), rect(0.0, 4.0, 6.0, 6.0)),
+        ],
+        vec![],
+        vec![port("tip", Direction::InOut, "M1", 0.5, 0.5)],
+    );
+    let found = pex::pipeline::extract(&apart, &stackup(0.0), &dielectric(), &options());
+    assert!(matches!(
+        found,
+        Err(Error::Resistance(
+            pex::resistance::Error::UnjoinedLayer { .. }
+        ))
+    ));
 }
 
 /// The square of 10 by 10 µm on `M1`, the net `q`, with the ports `a` and
@@ -793,10 +902,13 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
         options.windows,
         WindowControl {
             halo_um: DEFAULT_HALO_UM,
-            section_um: DEFAULT_SECTION_UM
+            section_um: DEFAULT_SECTION_UM,
+            threads: DEFAULT_THREADS,
         }
     );
     assert_eq!((DEFAULT_HALO_UM, DEFAULT_SECTION_UM), (5.0, 10.0));
+    // One thread by default: the calling thread alone, which starts none.
+    assert_eq!(DEFAULT_THREADS, 1);
     let too_large = Error::WindowTooLarge {
         conductor: "q".into(),
         panels: 10_000,
@@ -813,6 +925,7 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: f64::INFINITY,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     assert_eq!(
         pex::pipeline::extract(&square, &stackup(0.0), &dielectric(), &options).unwrap_err(),
@@ -823,6 +936,7 @@ fn a_mesh_over_the_dense_limit_takes_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: 0.1,
         section_um: 0.5,
+        threads: 1,
     };
     let extracted = run(&square, &options);
     assert_eq!(extracted.summary.panels, 10_000);
@@ -912,6 +1026,7 @@ fn the_windowed_path_below_the_limit_agrees_with_the_dense_one() {
     options.windows = WindowControl {
         halo_um: 1.5,
         section_um: 2.5,
+        threads: 1,
     };
     let windowed = run(&lines, &options);
     let Solve::Windowed(windows) = &windowed.summary.solve else {
@@ -1028,6 +1143,7 @@ fn a_layout_just_below_the_limit_agrees_both_ways() {
     options.windows = WindowControl {
         halo_um: 2.5,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     let started = Instant::now();
     let windowed = run(&lines, &options);
@@ -1064,6 +1180,7 @@ fn a_mesh_of_24576_panels_extracts_through_the_windowed_path() {
     let windows = WindowControl {
         halo_um: 1.0,
         section_um: 4.0,
+        threads: 1,
     };
     let options = Options {
         surface: SurfaceConvention::ThinSheet,
@@ -1179,6 +1296,90 @@ fn a_mesh_of_24576_panels_extracts_through_the_windowed_path() {
     );
 }
 
+/// The high-water mark of the process's resident memory in MB, from the
+/// `VmHWM` line of `/proc/self/status` on Linux; `None` elsewhere.
+fn peak_memory_mb() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+#[test]
+#[ignore = "the windowed solve of 24,576 panels takes a minute unoptimized, four times here: cargo test --release -p pex --test pipeline -- --ignored --nocapture threads"]
+fn the_768_windows_are_timed_on_1_2_4_and_8_threads() {
+    // The bus of 192 lines of 16 µm by 0.5 µm at a pitch of 1 µm, thin
+    // sheets in cells of 0.25 µm: 24,576 panels, 768 windows of at most
+    // 144 panels at a halo of 1 µm in sections of 4 µm. At 1, 2, 4 and 8
+    // threads: the windowed solve alone, the whole extraction, and the
+    // peak memory of the process so far, which is that of the largest
+    // count run before. The figures are in the documentation of
+    // `pex::capacitance::windowed`, with the host they were measured on.
+    let lines = bus(192, 16.0, 0.5, 1.0);
+    let panels = pex::capacitance::MeshControl {
+        max_edge_um: 0.25,
+        edge_grading: 0,
+    };
+    let stackup = stackup(0.0);
+    let nets = lines.resolve(&stackup).unwrap();
+    let mesh = cut_panels(&nets.geometry(SurfaceConvention::ThinSheet), &panels).unwrap();
+    assert_eq!(mesh.panels.len(), 24_576);
+    let medium = Medium {
+        epsilon_r: EPSILON_R,
+        boundary: Boundary::GroundPlane { z_um: 0.0 },
+    };
+    let control = SolveControl::default();
+    let mut one: Option<(pex::capacitance::Windowed, [String; 3])> = None;
+    for threads in [1, 2, 4, 8] {
+        let windows = WindowControl {
+            halo_um: 1.0,
+            section_um: 4.0,
+            threads,
+        };
+        let started = Instant::now();
+        let solve = solve_windowed(&mesh, &medium, &windows, &control).unwrap();
+        let solve_time = started.elapsed().as_secs_f64();
+        assert_eq!(solve.windows, 768);
+        let options = Options {
+            surface: SurfaceConvention::ThinSheet,
+            panels: pex::capacitance::MeshControl {
+                max_edge_um: 0.25,
+                edge_grading: 0,
+            },
+            sheets: pex::resistance::MeshControl {
+                max_cell: 1000.0,
+                regions: Vec::new(),
+            },
+            windows,
+            ..Options::default()
+        };
+        let started = Instant::now();
+        let extracted = run(&lines, &options);
+        let whole_time = started.elapsed().as_secs_f64();
+        let files = [
+            extracted.spef().unwrap(),
+            extracted.spice("dut").unwrap(),
+            extracted.json().unwrap(),
+        ];
+        eprintln!(
+            "{threads} thread{}: windowed solve {solve_time:.1} s, whole extraction {whole_time:.1} s, \
+             peak {} MB so far",
+            if threads == 1 { "" } else { "s" },
+            peak_memory_mb().map_or_else(|| "?".to_owned(), |mb| mb.to_string())
+        );
+        // Every count: the solve and the three files of one thread.
+        if let Some((first, first_files)) = &one {
+            assert_eq!(solve.matrix, first.matrix, "{threads} threads");
+            assert_eq!(solve.asymmetry, first.asymmetry);
+            assert_eq!(solve.dropped, first.dropped);
+            assert_eq!(solve.cut_floating, first.cut_floating);
+            assert_eq!(files, *first_files, "{threads} threads");
+        } else {
+            one = Some((solve, files));
+        }
+    }
+}
+
 #[test]
 fn the_etch_bias_reaches_the_sheets_and_the_panels() {
     // A 10 by 2 µm wire beside a victim 2 µm above it, each with two
@@ -1243,6 +1444,425 @@ fn the_etch_bias_reaches_the_sheets_and_the_panels() {
     assert!(r_biased[0] < r_ignored[0] && r_ignored[0] < r_shrunk[0]);
     assert!(c_biased[0] > c_ignored[0] && c_ignored[0] > c_shrunk[0]);
     assert!(c_biased[2] > c_ignored[2] && c_ignored[2] > c_shrunk[2]);
+}
+
+/// The layer a node of the network of the model lies on: the middle of
+/// the name of an unknown, `<net>:<layer>:<k>`, or the layer of its pin.
+fn layer_of(node: &str) -> &str {
+    match node {
+        "in" => "M1",
+        "U1:A" | "U1:Z" | "out" => "M2",
+        unknown => unknown.split(':').nth(1).expect("an unknown of a net"),
+    }
+}
+
+#[test]
+fn a_temperature_scales_every_resistance_and_nothing_else() {
+    let cold = model();
+    assert_eq!(cold.summary.temperature, None);
+    let mut hot_options = options();
+    hot_options.temperature_c = Some(125.0);
+    let hot = pex::pipeline::extract(
+        &two_nets(),
+        &coefficient_stackup(0.0),
+        &dielectric(),
+        &hot_options,
+    )
+    .unwrap();
+    assert!(
+        hot.summary.warnings.is_empty(),
+        "{:?}",
+        hot.summary.warnings
+    );
+    assert_eq!(
+        hot.summary.temperature,
+        Some(Temperature {
+            celsius: 125.0,
+            reference_celsius: Some(25.0)
+        })
+    );
+
+    // The one-layer wire `out`, on M2 alone: every resistor of its mesh
+    // scales alike, so its resistance is 1.2 times the cold one.
+    let (cold_out, hot_out) = (net(&cold.summary, "out"), net(&hot.summary, "out"));
+    assert!(
+        close(
+            hot_out.resistance_ohm[0].ohm,
+            1.2 * cold_out.resistance_ohm[0].ohm,
+            1e-12
+        ),
+        "{} against 1.2 x {}",
+        hot_out.resistance_ohm[0].ohm,
+        cold_out.resistance_ohm[0].ohm
+    );
+    // The two-layer path `in`: sheet by sheet, every resistor between two
+    // nodes on M1 is 1.3 times the cold one, on M2 1.2 times, and the one
+    // between the layers, the cut, 1.1 times. The three differ, so a cut
+    // left as written or scaled as a sheet fails here.
+    let (cold_in, hot_in) = (net(&cold.summary, "in"), net(&hot.summary, "in"));
+    assert!(hot_in.resistance_ohm[0].ohm > cold_in.resistance_ohm[0].ohm);
+    assert_eq!(cold.network.elements().len(), hot.network.elements().len());
+    let mut cuts = 0;
+    for (cold_element, hot_element) in cold.network.elements().iter().zip(hot.network.elements()) {
+        let (a, b) = (cold_element.a.as_str(), cold_element.b.as_deref());
+        assert_eq!((a, b), (hot_element.a.as_str(), hot_element.b.as_deref()));
+        match (&cold_element.kind, &hot_element.kind) {
+            (Kind::Capacitance(cold_c), Kind::Capacitance(hot_c)) => {
+                // The capacitance does not change with the temperature.
+                assert_eq!(cold_c.to_bits(), hot_c.to_bits(), "{a}");
+            }
+            (Kind::Conductance(cold_g), Kind::Conductance(hot_g)) => {
+                let b = b.expect("a resistor of a net joins two nodes");
+                let factor = match (layer_of(a), layer_of(b)) {
+                    ("M1", "M2") | ("M2", "M1") => {
+                        cuts += 1;
+                        1.1
+                    }
+                    ("M1", "M1") => 1.3,
+                    ("M2", "M2") => 1.2,
+                    (a, b) => panic!("{a} and {b}"),
+                };
+                assert!(
+                    close(1.0 / hot_g, factor / cold_g, 1e-12),
+                    "{a} to {b}: {} against {} x {}",
+                    1.0 / hot_g,
+                    factor,
+                    1.0 / cold_g
+                );
+            }
+            kinds => panic!("{kinds:?}"),
+        }
+    }
+    assert!(cuts > 0, "the cut of the model joins its layers");
+    // The summary's capacitances are those of the cold extraction.
+    for (c, h) in cold.summary.nets.iter().zip(&hot.summary.nets) {
+        assert_eq!(
+            c.ground_capacitance_f.to_bits(),
+            h.ground_capacitance_f.to_bits()
+        );
+        assert_eq!(
+            c.coupling_capacitance_f.len(),
+            h.coupling_capacitance_f.len()
+        );
+        for (to, v) in &c.coupling_capacitance_f {
+            assert_eq!(
+                v.to_bits(),
+                h.coupling_capacitance_f[to].to_bits(),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    // The same extraction as a stackup written at 125 °C: M1 at 0.13 ohm
+    // per square, M2 at 0.06 and the cut at 2.2 ohm, hand values, give the
+    // same files, the comment of the SPEF file and the temperature of the
+    // summary excepted.
+    let written = coefficient_stackup(0.0).at_temperature(125.0).unwrap();
+    assert!((written.conductors[0].sheet_resistance_ohm_per_sq - 0.13).abs() < 1e-15);
+    assert!((written.conductors[1].sheet_resistance_ohm_per_sq - 0.06).abs() < 1e-15);
+    assert!((written.vias[0].resistance_per_cut_ohm - 2.2).abs() < 1e-14);
+    // The nets resolved against the stackup at the temperature carry the
+    // scaled values into the reports of a resistance extraction too.
+    let sheets = two_nets()
+        .resolve(&written)
+        .unwrap()
+        .conductors(0, true)
+        .unwrap();
+    let layers: Vec<(&str, &pex::resistance::Conductor)> = sheets
+        .layers
+        .iter()
+        .map(|(name, conductor)| (name.as_str(), conductor))
+        .collect();
+    let network = pex::resistance::extract_multilayer(
+        &layers,
+        &sheets.cuts,
+        DBU_UM,
+        &options().sheets,
+        &options().solver,
+    )
+    .unwrap();
+    let report = pex::spice::write_report(
+        &pex::spice::Multilayer::new(&network, &layers, &sheets.cuts, DBU_UM),
+        "in",
+    )
+    .unwrap();
+    assert!(
+        report.contains("\"sheet_resistance_ohm_per_square\": 0.13")
+            && report.contains("\"sheet_resistance_ohm_per_square\": 0.06")
+            && report.contains("\"resistance_ohm\": 2.2"),
+        "{report}"
+    );
+    let prescaled =
+        pex::pipeline::extract(&two_nets(), &written, &dielectric(), &options()).unwrap();
+    let comment = "// resistances at 125 C (reference 25 C)\n";
+    let spef = hot.spef().unwrap();
+    assert_eq!(spef.match_indices("//").count(), 1);
+    assert!(
+        spef.contains(&format!("*L_UNIT 1 HENRY\n{comment}\n*D_NET in ")),
+        "{spef}"
+    );
+    assert_eq!(spef.replace(comment, ""), prescaled.spef().unwrap());
+    assert_eq!(hot.spice("dut").unwrap(), prescaled.spice("dut").unwrap());
+    let json = hot.json().unwrap();
+    assert!(
+        json.contains(
+            "\"temperature\": {\n    \"celsius\": 125.0,\n    \"reference_celsius\": \
+             25.0\n  },\n"
+        ),
+        "{json}"
+    );
+    let without = |json: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+        value.as_object_mut().unwrap().remove("temperature");
+        value
+    };
+    assert_eq!(without(&json), without(&prescaled.json().unwrap()));
+    // The cold files carry neither.
+    assert!(!cold.json().unwrap().contains("temperature"));
+    assert!(!cold.spef().unwrap().contains("//"));
+    // At the reference temperature, the files are the cold files but for
+    // the comment and the member.
+    let mut reference = options();
+    reference.temperature_c = Some(25.0);
+    let at_reference = pex::pipeline::extract(
+        &two_nets(),
+        &coefficient_stackup(0.0),
+        &dielectric(),
+        &reference,
+    )
+    .unwrap();
+    assert_eq!(
+        at_reference
+            .spef()
+            .unwrap()
+            .replace("// resistances at 25 C (reference 25 C)\n", ""),
+        cold.spef().unwrap()
+    );
+    assert_eq!(
+        at_reference.spice("dut").unwrap(),
+        cold.spice("dut").unwrap()
+    );
+    assert_eq!(
+        at_reference.summary.temperature,
+        Some(Temperature {
+            celsius: 25.0,
+            reference_celsius: Some(25.0)
+        })
+    );
+
+    // OpenSTA reads the file with its comment.
+    if openroad_version().is_some() {
+        let output = openroad_output(
+            &[
+                ("tech.lef", LEF),
+                ("buf.lib", &liberty()),
+                ("top.v", VERILOG),
+                ("top.spef", &spef),
+            ],
+            TCL,
+        );
+        assert!(
+            !(output.contains("[WARNING") || output.contains("[ERROR")),
+            "OpenSTA reported:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn a_layer_without_a_coefficient_is_warned_of_under_a_temperature() {
+    // Only M1 carries a coefficient: the via layer and M2 are named, in
+    // the order of the stackup, and their resistance is as written.
+    let mut partial = stackup(0.0);
+    partial.reference_temperature_c = Some(25.0);
+    partial.conductors[0].tc1_per_k = Some(0.003);
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let extracted = pex::pipeline::extract(&two_nets(), &partial, &dielectric(), &hot).unwrap();
+    assert_eq!(
+        extracted.summary.warnings,
+        [
+            Warning::NoTemperatureCoefficient {
+                kind: LayerKind::Conductor,
+                layer: "M2".into()
+            },
+            Warning::NoTemperatureCoefficient {
+                kind: LayerKind::Via,
+                layer: "M1-M2".into()
+            },
+        ]
+    );
+    assert_eq!(
+        extracted
+            .summary
+            .warnings
+            .iter()
+            .map(Warning::code)
+            .collect::<Vec<_>>(),
+        [
+            Code::NoTemperatureCoefficient,
+            Code::NoTemperatureCoefficient
+        ]
+    );
+    assert_eq!(
+        extracted.summary.warnings[0].to_string(),
+        "conductor layer `M2` carries no temperature coefficient: its resistance is as written \
+         at the temperature of the extraction"
+    );
+    assert_eq!(
+        extracted.summary.warnings[1].to_string(),
+        "via layer `M1-M2` carries no temperature coefficient: its resistance is as written at \
+         the temperature of the extraction"
+    );
+    let json = extracted.json().unwrap();
+    assert!(
+        json.contains(
+            "{\n      \"code\": \"no_temperature_coefficient\",\n      \"layer\": \"M2\",\n"
+        ),
+        "{json}"
+    );
+    assert!(json.contains("\"layer\": \"M1-M2\""), "{json}");
+    // `out`, on M2 alone, resists as in an extraction without a
+    // temperature; `in` has the 1.3 of M1 in it and more than that alone.
+    let cold = pex::pipeline::extract(&two_nets(), &partial, &dielectric(), &options()).unwrap();
+    assert!(cold.summary.warnings.is_empty());
+    assert!(!cold.json().unwrap().contains("no_temperature_coefficient"));
+    assert_eq!(
+        net(&extracted.summary, "out").resistance_ohm[0]
+            .ohm
+            .to_bits(),
+        net(&cold.summary, "out").resistance_ohm[0].ohm.to_bits()
+    );
+    let (hot_in, cold_in) = (
+        net(&extracted.summary, "in").resistance_ohm[0].ohm,
+        net(&cold.summary, "in").resistance_ohm[0].ohm,
+    );
+    assert!(
+        hot_in > cold_in && hot_in < 1.3 * cold_in,
+        "{hot_in} against {cold_in}"
+    );
+}
+
+#[test]
+fn a_temperature_refuses_a_coefficient_without_a_reference_and_a_bad_factor() {
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let mut no_reference = coefficient_stackup(0.0);
+    no_reference.reference_temperature_c = None;
+    assert_eq!(
+        pex::pipeline::extract(&two_nets(), &no_reference, &dielectric(), &hot).unwrap_err(),
+        Error::Temperature(TemperatureError::NoReferenceTemperature {
+            kind: LayerKind::Conductor,
+            layer: "M1".into()
+        })
+    );
+    // Without any coefficient, no reference is needed: every layer is
+    // warned of, and the temperature is recorded without one.
+    let mut plain = hot.clone();
+    plain.temperature_c = Some(f64::NAN);
+    let nan = pex::pipeline::extract(&two_nets(), &stackup(0.0), &dielectric(), &plain);
+    assert!(matches!(
+        nan,
+        Err(Error::Temperature(TemperatureError::NonFinite(value))) if value.is_nan()
+    ));
+    let all_plain =
+        pex::pipeline::extract(&two_nets(), &stackup(0.0), &dielectric(), &hot).unwrap();
+    assert_eq!(
+        all_plain.summary.temperature,
+        Some(Temperature {
+            celsius: 125.0,
+            reference_celsius: None
+        })
+    );
+    assert_eq!(all_plain.summary.warnings.len(), 3);
+    assert!(all_plain
+        .json()
+        .unwrap()
+        .contains("\"temperature\": {\n    \"celsius\": 125.0\n  },"));
+    assert!(all_plain
+        .spef()
+        .unwrap()
+        .contains("*L_UNIT 1 HENRY\n// resistances at 125 C\n\n"));
+    // A factor that is not positive, naming the via layer.
+    let mut bad = coefficient_stackup(0.0);
+    bad.vias[0].tc1_per_k = Some(-0.01);
+    assert_eq!(
+        pex::pipeline::extract(&two_nets(), &bad, &dielectric(), &hot).unwrap_err(),
+        Error::Temperature(TemperatureError::Factor {
+            kind: LayerKind::Via,
+            layer: "M1-M2".into(),
+            temperature_c: 125.0,
+            factor: 0.0,
+        })
+    );
+}
+
+#[test]
+fn a_stackup_with_coefficients_gives_the_bytes_it_gave_without_a_temperature() {
+    // The layout of `pex/tests/fixtures/golden/` with every layer carrying
+    // a coefficient and a reference temperature: the three files of each
+    // path byte for byte as the `pex` command wrote them without either.
+    let directory = format!("{}/tests/fixtures/golden", env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| {
+        fs::read_to_string(format!("{directory}/{name}")).unwrap_or_else(|error| {
+            panic!("golden {name} is unreadable: {error}; is it tracked by git?")
+        })
+    };
+    let layout = Layout::from_json(&read("wires.json")).unwrap();
+    let mut stackup = Stackup::from_toml(&read("stackup.toml")).unwrap();
+    stackup.reference_temperature_c = Some(25.0);
+    for (k, layer) in stackup.conductors.iter_mut().enumerate() {
+        layer.tc1_per_k = Some(0.003 + 0.001 * k as f64);
+        layer.tc2_per_k2 = Some(1e-6);
+    }
+    stackup.vias[0].tc1_per_k = Some(0.0005);
+    for (path, windowed) in [("dense", false), ("windowed", true)] {
+        let options = Options {
+            surface: SurfaceConvention::ThinSheet,
+            panels: pex::capacitance::MeshControl {
+                max_edge_um: 1.0,
+                edge_grading: 0,
+            },
+            sheets: pex::resistance::MeshControl {
+                max_cell: 1000.0,
+                regions: Vec::new(),
+            },
+            windowed,
+            windows: WindowControl {
+                halo_um: 1.5,
+                section_um: 2.5,
+                threads: DEFAULT_THREADS,
+            },
+            ..Options::default()
+        };
+        let extraction = pex::pipeline::extract(
+            &layout,
+            &stackup,
+            &Dielectric::Homogeneous(Medium {
+                epsilon_r: EPSILON_R,
+                boundary: Boundary::GroundPlane { z_um: 0.0 },
+            }),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(extraction.summary.temperature, None);
+        assert!(extraction.json().unwrap().find("temperature").is_none());
+        assert_eq!(
+            extraction.spef().unwrap(),
+            read(&format!("{path}.spef")),
+            "{path} spef"
+        );
+        assert_eq!(
+            extraction.spice("extracted_rc").unwrap(),
+            read(&format!("{path}.spice")),
+            "{path} spice"
+        );
+        assert_eq!(
+            extraction.json().unwrap(),
+            read(&format!("{path}.json")),
+            "{path} json"
+        );
+    }
 }
 
 #[test]
@@ -1515,13 +2135,45 @@ fn opensta_annotates_every_net_of_the_spef_file() {
     }
 }
 
+#[test]
+fn opensta_reads_one_pin_nets_without_a_warning() {
+    let Some(version) = openroad_version() else {
+        eprintln!("skipped: openroad is not on PATH");
+        return;
+    };
+    // `g` ends at a gate input, `tip` at a port, one pin each.
+    let mut input = two_nets();
+    input.shapes.extend([
+        shape("M2", Some("g"), rect(12.0, 8.0, 20.0, 10.0)),
+        shape("M2", Some("tip"), rect(12.0, 12.0, 20.0, 14.0)),
+    ]);
+    input.pins.extend([
+        instance("A", &["U2"], Direction::Input, "M2", 12.5, 8.5),
+        port("tip", Direction::Input, "M2", 12.5, 12.5),
+    ]);
+    let extracted = run(&input, &options());
+    assert_eq!(extracted.summary.net_count, 4);
+    let spef = extracted.spef().unwrap();
+    let verilog = "module top (in, out, tip);\n  input in;\n  input tip;\n  output out;\n  \
+                   wire g;\n  BUF U1 (.A(in), .Z(out));\n  BUF U2 (.A(g), .Z());\nendmodule\n";
+    let tcl = format!("{TCL}report_net -digits 6 g\nreport_net -digits 6 tip\n");
+    let output = openroad_output(
+        &[
+            ("tech.lef", LEF),
+            ("buf.lib", &liberty()),
+            ("top.v", verilog),
+            ("top.spef", &spef),
+        ],
+        &tcl,
+    );
+    check_capture(&format!("{version}\n{output}"), &extracted.summary);
+}
+
 // The command.
 
-/// A private directory under the system temporary directory, holding the
-/// model and the stackup in their JSON forms, removed when dropped.
-struct Directory(PathBuf);
-
 impl Directory {
+    /// A directory holding the model and the stackup in their JSON forms,
+    /// among others.
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pex-cli-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1531,34 +2183,6 @@ impl Directory {
         fs::write(dir.join("stratified.json"), stratified_stackup()).unwrap();
         fs::write(dir.join("stackup.txt"), STACKUP_JSON).unwrap();
         Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.path(name).exists()
-    }
-
-    /// Runs the command with `args` in the directory and returns its
-    /// status and its standard error.
-    fn pex(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
@@ -1592,6 +2216,142 @@ etch_bias_um = 0.0
 "#
     .to_string()
         + "[[vias]]\nlower = \"M1\"\nupper = \"M2\"\nresistance_per_cut_ohm = 2.0\ncut_width_um = 1.0\n"
+}
+
+/// `STACKUP_JSON` with a reference temperature of 25 °C and `tc1` on M1,
+/// on M2 and on the via, as [`coefficient_stackup`].
+fn coefficient_stackup_json() -> String {
+    STACKUP_JSON
+        .replacen(
+            "{ \"dielectrics\": [],",
+            "{ \"reference_temperature_c\": 25.0, \"dielectrics\": [],",
+            1,
+        )
+        .replace(
+            "\"sheet_resistance_ohm_per_sq\": 0.1,",
+            "\"sheet_resistance_ohm_per_sq\": 0.1, \"tc1\": 0.003,",
+        )
+        .replace(
+            "\"sheet_resistance_ohm_per_sq\": 0.05,",
+            "\"sheet_resistance_ohm_per_sq\": 0.05, \"tc1\": 0.002,",
+        )
+        .replace(
+            "\"resistance_per_cut_ohm\": 2.0,",
+            "\"resistance_per_cut_ohm\": 2.0, \"tc1\": 0.001,",
+        )
+}
+
+#[test]
+fn the_command_scales_at_a_temperature_and_names_what_it_cannot() {
+    let dir = Directory::new("temperature");
+    assert_eq!(
+        Stackup::from_json(&coefficient_stackup_json()).unwrap(),
+        coefficient_stackup(0.0)
+    );
+    fs::write(dir.path("coefficients.json"), coefficient_stackup_json()).unwrap();
+    fs::write(
+        dir.path("m1-only.json"),
+        STACKUP_JSON
+            .replacen(
+                "{ \"dielectrics\": [],",
+                "{ \"reference_temperature_c\": 25.0, \"dielectrics\": [],",
+                1,
+            )
+            .replace(
+                "\"sheet_resistance_ohm_per_sq\": 0.1,",
+                "\"sheet_resistance_ohm_per_sq\": 0.1, \"tc1\": 0.003,",
+            ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path("no-reference.json"),
+        coefficient_stackup_json().replace("\"reference_temperature_c\": 25.0, ", ""),
+    )
+    .unwrap();
+    let run = |stackup: &str, more: &[&str]| {
+        let mut args = vec![
+            "--layout",
+            "layout.json",
+            "--stackup",
+            stackup,
+            "--spef",
+            "out.spef",
+            "--spice",
+            "out.spice",
+            "--json",
+            "out.json",
+            "--epsilon-r",
+            "3.9",
+            "--ground-plane",
+            "0",
+            "--max-edge",
+            "1",
+            "--max-cell",
+            "1000",
+        ];
+        args.extend(more);
+        dir.pex(&args)
+    };
+    let read = |name: &str| fs::read_to_string(dir.path(name)).ok();
+    let plain = model();
+    // At 125 °C: the files of the library's extraction at that temperature.
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "125"]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let mut hot = options();
+    hot.temperature_c = Some(125.0);
+    let extracted =
+        pex::pipeline::extract(&two_nets(), &coefficient_stackup(0.0), &dielectric(), &hot)
+            .unwrap();
+    assert_eq!(read("out.spef").unwrap(), extracted.spef().unwrap());
+    assert_eq!(
+        read("out.spice").unwrap(),
+        extracted.spice("extracted_rc").unwrap()
+    );
+    assert_eq!(read("out.json").unwrap(), extracted.json().unwrap());
+    assert!(read("out.json")
+        .unwrap()
+        .contains("\"temperature\": {\n    \"celsius\": 125.0,"));
+    assert!(read("out.spef")
+        .unwrap()
+        .contains("// resistances at 125 C (reference 25 C)\n"));
+    // Without `--temperature`, a stackup with coefficients gives the files
+    // of one without, byte for byte.
+    let (ok, stderr) = run("coefficients.json", &[]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    assert_eq!(read("out.json").unwrap(), plain.json().unwrap());
+    assert_eq!(read("out.spef").unwrap(), plain.spef().unwrap());
+    assert!(!read("out.spef").unwrap().contains("//"));
+    // A layer without a coefficient is named on the standard error, and
+    // the files are written.
+    let (ok, stderr) = run("m1-only.json", &["--temperature", "125"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("pex: warning: no_temperature_coefficient: conductor layer `M2` carries no temperature coefficient") && stderr.contains("pex: warning: no_temperature_coefficient: via layer `M1-M2` carries no temperature coefficient"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+    assert!(read("out.json")
+        .unwrap()
+        .contains("\"code\": \"no_temperature_coefficient\""));
+    // A coefficient with no reference temperature, and a temperature that
+    // is not a number, are refused and write nothing.
+    let _ = fs::remove_file(dir.path("out.json"));
+    let (ok, stderr) = run("no-reference.json", &["--temperature", "125"]);
+    assert!(!ok && stderr.contains("conductor layer `M1` carries a temperature coefficient and the stackup gives no `reference_temperature_c`"), "{stderr}");
+    assert!(!dir.exists("out.json"));
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "nan"]);
+    assert!(
+        !ok && stderr.contains("the temperature must be finite, got NaN"),
+        "{stderr}"
+    );
+    let (ok, stderr) = run("coefficients.json", &["--temperature", "hot"]);
+    assert!(
+        !ok && stderr.contains("--temperature needs a number") && stderr.contains("USAGE"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("out.json"));
+    assert!(staging_files(&dir).is_empty());
 }
 
 #[test]
@@ -1840,6 +2600,29 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
         ports(&fs::read_to_string(dir.path("out.spice")).unwrap()),
         ["a", "b"]
     );
+    // On four threads the three files are the same bytes.
+    let (ok, stderr) = square(&[
+        "--spef",
+        "four.spef",
+        "--spice",
+        "four.spice",
+        "--json",
+        "four.json",
+        "--halo",
+        "0.1",
+        "--section",
+        "0.5",
+        "--threads",
+        "4",
+    ]);
+    assert!(ok, "{stderr}");
+    for which in ["spef", "spice", "json"] {
+        assert_eq!(
+            fs::read_to_string(dir.path(&format!("four.{which}"))).unwrap(),
+            fs::read_to_string(dir.path(&format!("out.{which}"))).unwrap(),
+            "{which}"
+        );
+    }
     // Below the limit, in panels of half a micrometre, the path is dense,
     // and windowed under --windowed with the controls given.
     let (_, stderr) = square(&["--json", "dense.json", "--max-edge", "0.5"]);
@@ -1873,6 +2656,7 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
     options.windows = WindowControl {
         halo_um: 1.5,
         section_um: 2.5,
+        threads: 1,
     };
     let (ok, stderr) = dir.pex(&[
         "--layout",
@@ -1918,6 +2702,27 @@ fn the_command_extracts_an_over_limit_layout_by_the_windowed_path() {
         (
             &["--json", "x.json", "--section", "wide"][..],
             "--section needs a number",
+        ),
+        // A thread count that is not a whole number of one or more.
+        (
+            &["--json", "x.json", "--threads", "0"][..],
+            "--threads needs a whole number of 1 or more, got \"0\"",
+        ),
+        (
+            &["--json", "x.json", "--threads", "-2"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads", "1.5"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads", "many"][..],
+            "--threads needs a whole number of 1 or more",
+        ),
+        (
+            &["--json", "x.json", "--threads"][..],
+            "--threads needs a value",
         ),
     ] {
         let (ok, stderr) = square(args);
@@ -2101,7 +2906,7 @@ fn a_command_over_the_dense_limit_fails_and_writes_nothing() {
 }
 
 /// The model without the port `out`: the net `out` keeps its one instance
-/// pin, so it has no network.
+/// pin.
 const ONE_PIN_JSON: &str = r#"{ "dbu_um": 0.001,
     "shapes": [
       { "layer": "M1", "net": "in",  "outline": [[0, 0], [10000, 0], [10000, 2000], [0, 2000]] },
@@ -2122,12 +2927,21 @@ const ONE_PIN_JSON: &str = r#"{ "dbu_um": 0.001,
 #[test]
 fn the_command_names_a_net_it_leaves_out_on_stderr() {
     let dir = Directory::new("warning");
+    // The net `out` with no pin at all.
+    let no_pin = ONE_PIN_JSON.replace(
+        r#",
+      { "name": "Z",   "kind": "instance", "path": ["U1"], "direction": "output",
+        "layer": "M2", "min": [12500, 4500], "max": [13500, 5500] }"#,
+        "",
+    );
+    assert_ne!(no_pin, ONE_PIN_JSON);
+    fs::write(dir.path("no_pin.json"), no_pin).unwrap();
     fs::write(dir.path("one_pin.json"), ONE_PIN_JSON).unwrap();
     // A SPEF file alone: no JSON summary carries the warning, so the
     // command prints it, and the net is in no block.
     let (ok, stderr) = dir.pex(&[
         "--layout",
-        "one_pin.json",
+        "no_pin.json",
         "--stackup",
         "stackup.json",
         "--spef",
@@ -2137,7 +2951,7 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     ]);
     assert!(ok, "{stderr}");
     assert!(
-        stderr.contains("pex: warning: too_few_pins: net `out` has 1 pin and no network"),
+        stderr.contains("pex: warning: too_few_pins: net `out` has 0 pins and no network"),
         "{stderr}"
     );
     let spef = fs::read_to_string(dir.path("out.spef")).unwrap();
@@ -2148,7 +2962,7 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     // A SPICE subcircuit alone names it the same way.
     let (ok, stderr) = dir.pex(&[
         "--layout",
-        "one_pin.json",
+        "no_pin.json",
         "--stackup",
         "stackup.json",
         "--spice",
@@ -2158,6 +2972,20 @@ fn the_command_names_a_net_it_leaves_out_on_stderr() {
     ]);
     assert!(ok, "{stderr}");
     assert!(stderr.contains("too_few_pins: net `out`"), "{stderr}");
+    // A net with one pin is in the file, with no warning.
+    let (ok, stderr) = dir.pex(&[
+        "--layout",
+        "one_pin.json",
+        "--stackup",
+        "stackup.json",
+        "--spef",
+        "one.spef",
+        "--epsilon-r",
+        "3.9",
+    ]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    let spef = fs::read_to_string(dir.path("one.spef")).unwrap();
+    assert!(spef.contains("*D_NET out "), "{spef}");
     // A layout with every net extracted prints no warning.
     let (ok, stderr) = dir.pex(&[
         "--layout",

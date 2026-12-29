@@ -3188,6 +3188,7 @@ fn dielectric_stack(spec: &[(f64, f64, f64)]) -> Stackup {
             .collect(),
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     }
 }
 
@@ -3512,6 +3513,73 @@ fn stratified_meshed_solid_on_dielectric() {
     assert_eq!(layered_solve(&panels, &split, 1., Backside::Ground), c);
 }
 
+/// The two slabs and the one metal of a wire that lies on the upper slab.
+const LONG_WIRE_STACKUP: &str = r#"
+vias = []
+
+[[dielectrics]]
+z_bottom_um = 0.0
+thickness_um = 2.0061
+epsilon_r = 3.9
+
+[[dielectrics]]
+z_bottom_um = 2.0061
+thickness_um = 0.78
+epsilon_r = 4.2
+
+[[conductors]]
+name = "met2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 2.0061
+thickness_um = 0.36
+sheet_resistance_ohm_per_sq = 0.125
+etch_bias_um = 0.0
+"#;
+
+/// Thick walls and faces 10 µm long and unrefined, 0.2 µm wide, over slabs
+/// thinner than a micrometre: the smooth remainder between a face and a
+/// wall did not converge by tensor rules over the whole panels.
+#[test]
+fn stratified_long_thick_wires() {
+    let stack = Stackup::from_toml(LONG_WIRE_STACKUP).unwrap();
+    let geometry = layout(
+        &stack,
+        SurfaceConvention::FiniteThickness,
+        vec![
+            shape("met2", "a", rect(0., 0., 10., 0.2)),
+            shape("met2", "b", rect(0., 0.4, 10., 0.6)),
+        ],
+    );
+    let coarse = ok(&geometry, &base_mesh());
+    let c = layered_solve(&coarse, &stack, 1., Backside::Ground);
+
+    // The same wires cut into 1 µm cells. Constant panel charges bound the
+    // capacitance from below more loosely on the coarse mesh.
+    let fine = layered_solve(&ok(&geometry, &cells(1.)), &stack, 1., Backside::Ground);
+    for i in 0..2 {
+        for j in 0..2 {
+            let error = relative_error(c.matrix[i][j], fine.matrix[i][j]);
+            eprintln!("long wires [{i}][{j}]: unrefined against 1 um cells {error:e}");
+            assert!(error < 0.005, "{i},{j}: {c:?} vs {fine:?}");
+        }
+    }
+
+    // Slabs and air within 1e-9 of one permittivity keep the stratified
+    // kernel but must give the uniform solve over ground.
+    let near_uniform = dielectric_stack(&[(0., 2.0061, 3.9), (2.0061, 0.78, 3.9 * (1. + 1e-9))]);
+    compare_layered(
+        &layered_solve(&coarse, &near_uniform, 3.9, Backside::Ground),
+        &solved(
+            &coarse,
+            &Medium {
+                epsilon_r: 3.9,
+                boundary: Boundary::GroundPlane { z_um: 0.0 },
+            },
+        ),
+    );
+}
+
 /// Slabs of `(z_bottom_um, thickness_um, epsilon_r, conductivity_s_per_m)`.
 fn conductive_stack(spec: &[(f64, f64, f64, f64)]) -> Stackup {
     Stackup {
@@ -3530,6 +3598,7 @@ fn conductive_stack(spec: &[(f64, f64, f64, f64)]) -> Stackup {
             .collect(),
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     }
 }
 

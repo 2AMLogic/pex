@@ -183,6 +183,8 @@
 //!     thickness_um: 0.2,
 //!     sheet_resistance_ohm_per_sq: sheet,
 //!     etch_bias_um: 0.0,
+//!     tc1_per_k: None,
+//!     tc2_per_k2: None,
 //! };
 //! let stackup = Stackup {
 //!     dielectrics: vec![],
@@ -192,7 +194,10 @@
 //!         upper: "M2".into(),
 //!         resistance_per_cut_ohm: 2.0,
 //!         cut_width_um: 0.2,
+//!         tc1_per_k: None,
+//!         tc2_per_k2: None,
 //!     }],
+//!     reference_temperature_c: None,
 //! };
 //! let rect = |x0, y0, x1, y1| {
 //!     vec![

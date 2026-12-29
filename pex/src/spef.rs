@@ -20,8 +20,9 @@
 //! The syntax is that of the Standard Parasitic Exchange Format of IEEE
 //! Std 1481-1999, *IEEE Standard for Integrated Circuit (IC) Delay and
 //! Power Calculation System*. The header is written in full, in the order
-//! of the standard, and the nets follow, one block per net in the order
-//! of the design, a blank line before each:
+//! of the standard, then a comment line per entry of
+//! [`Design::comments`], and the nets follow, one block per net in the
+//! order of the design, a blank line before each:
 //!
 //! ```text
 //! *SPEF "IEEE 1481-1999"
@@ -38,6 +39,7 @@
 //! *C_UNIT 1 FF
 //! *R_UNIT 1 OHM
 //! *L_UNIT 1 HENRY
+//! //<comment>
 //!
 //! *D_NET <net name> <total capacitance>
 //! *CONN
@@ -54,7 +56,10 @@
 //! The writer never reads the clock, so that equal input gives equal
 //! bytes: the date field holds a constant, the epoch of 1970-01-01 in
 //! ISO 8601, and nothing else. The vendor and the program are pex, and
-//! the version is that of the crate. OpenSTA, the reference reader,
+//! the version is that of the crate. A comment is a line of the graphic
+//! ASCII range and spaces, so that it stays one line; the format has no
+//! record for what a comment says, and the pipeline writes the
+//! temperature of the resistances in one. OpenSTA, the reference reader,
 //! takes the header only in full: it fails on a file without the vendor,
 //! program, version or design flow line. It reads the units in the
 //! `*T_UNIT` form and the directions as `I`, `O` and `B`; a `*UNITS`
@@ -145,15 +150,16 @@
 //! # Errors
 //!
 //! The first fault is named and nothing is written: the design name; a
-//! net name, or a repeated one; a node a net lists that the network does
-//! not have, as one eliminated by [`Network::reduce`], or that an
-//! earlier net holds; the pin a connection names, when it cannot be
-//! written and when an earlier connection names it, the node it is on when
-//! the network does not have it, and that node when it is another net's;
-//! a node of the network in no net; a conductance to ground, as ground
-//! is no node of the file, and a conductance between two nets, as the
-//! blocks of a file are not joined; then, element by element, a scaled
-//! value that is not finite, and net by net, a total that is not.
+//! comment that cannot be written; a net name, or a repeated one; a node
+//! a net lists that the network does not have, as one eliminated by
+//! [`Network::reduce`], or that an earlier net holds; the pin a
+//! connection names, when it cannot be written and when an earlier
+//! connection names it, the node it is on when the network does not have
+//! it, and that node when it is another net's; a node of the network in
+//! no net; a conductance to ground, as ground is no node of the file,
+//! and a conductance between two nets, as the blocks of a file are not
+//! joined; then, element by element, a scaled value that is not finite,
+//! and net by net, a total that is not.
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
@@ -234,11 +240,16 @@ pub struct Net {
     pub connections: Vec<Connection>,
 }
 
-/// The design a [`Network`] is written for: its name and its nets.
+/// The design a [`Network`] is written for: its name, its nets and the
+/// comments after its header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Design {
     /// The name of the design, the `*DESIGN` of the file.
     pub name: String,
+    /// One line each, written `// <comment>` after the header, in order:
+    /// what the file does not record otherwise, as the temperature of the
+    /// resistances. Empty writes no comment.
+    pub comments: Vec<String>,
     /// The nets, in the order the file lists them.
     pub nets: Vec<Net>,
 }
@@ -248,6 +259,9 @@ pub struct Design {
 pub enum Error {
     /// `0` is the design name, which cannot be [written](#names).
     InvalidDesignName(String),
+    /// Comment `index` cannot be written: it is empty, or holds a
+    /// character outside the graphic ASCII range and the space.
+    InvalidComment { index: usize },
     /// Net `net` has the name `name`, which cannot be written.
     InvalidNetName { net: usize, name: String },
     /// Connection `connection` of net `net` names a pin written `name`,
@@ -320,6 +334,11 @@ impl fmt::Display for Error {
             Self::InvalidDesignName(name) => {
                 write!(f, "design name {name:?} cannot be written")
             }
+            Self::InvalidComment { index } => write!(
+                f,
+                "comment {index} cannot be written: it must be a line of the graphic ASCII \
+                 range and spaces, and not empty"
+            ),
             Self::InvalidNetName { net, name } => {
                 write!(
                     f,
@@ -427,6 +446,12 @@ pub fn write(network: &Network, design: &Design) -> Result<String, Error> {
         String::from("*R_UNIT 1 OHM"),
         String::from("*L_UNIT 1 HENRY"),
     ]);
+    lines.extend(
+        design
+            .comments
+            .iter()
+            .map(|comment| format!("// {comment}")),
+    );
     for (index, net) in layout.nets.iter().enumerate() {
         lines.push(String::new());
         lines.push(format!(
@@ -463,6 +488,15 @@ fn escape(name: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Whether a comment can be written: not empty, and no character outside
+/// the graphic ASCII range and the space, which would end its line.
+fn comment_writable(comment: &str) -> bool {
+    !comment.is_empty()
+        && comment
+            .bytes()
+            .all(|b| b == b' ' || (0x21..=0x7e).contains(&b))
 }
 
 /// Whether a name [can be written](#names).
@@ -524,6 +558,13 @@ impl Layout {
     fn new(network: &Network, design: &Design) -> Result<Self, Error> {
         if !writable(&design.name) {
             return Err(Error::InvalidDesignName(design.name.clone()));
+        }
+        if let Some(index) = design
+            .comments
+            .iter()
+            .position(|comment| !comment_writable(comment))
+        {
+            return Err(Error::InvalidComment { index });
         }
         let index: BTreeMap<&str, usize> = network
             .nodes()

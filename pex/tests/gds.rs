@@ -22,16 +22,18 @@
 //! from the stream is run.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 mod common;
 
+#[path = "common/acceptance.rs"]
+mod acceptance;
 #[path = "common/network.rs"]
 mod network;
 
+use acceptance::{close, options, schur, Directory};
 use common::{ngspice_on_path, ngspice_raw, parse_raw};
-use network::{capacitance, check_invariants, conductance, solve_dense};
+use network::{capacitance, check_invariants};
 use pex::capacitance::{Boundary, Medium};
 use pex::gds::{Error, FillMap, LabelMap, LayerMap, Library, Read, ViaMap, Warning};
 use pex::layout::{Cut, Direction, Layout, Pin, PinKind, Shape};
@@ -252,22 +254,6 @@ fn wires() -> Layout {
 }
 
 // The pipeline.
-
-/// Finite-thickness surfaces, panels and cells of at most 1 µm, no
-/// reduction.
-fn options() -> Options {
-    Options {
-        panels: pex::capacitance::MeshControl {
-            max_edge_um: 1.0,
-            edge_grading: 0,
-        },
-        sheets: pex::resistance::MeshControl {
-            max_cell: 1000.0,
-            regions: Vec::new(),
-        },
-        ..Options::default()
-    }
-}
 
 fn dielectric() -> Dielectric {
     Dielectric::Homogeneous(Medium {
@@ -688,6 +674,25 @@ fn the_fixture_reads_to_the_model_by_hand() {
             assert_eq!(pins[0], name, "the port is named as its net");
             assert!(pins[0] < pins[1]);
         }
+    }
+}
+
+#[test]
+fn oasis_conversion_matches_the_resolved_gds_cells_and_all_three_outputs() {
+    let library = pex::oasis::Library::from_bytes(include_bytes!("fixtures/wires.oas")).unwrap();
+    let stackup = stackup();
+    for cell in ["WIRES", "CROSSING"] {
+        let gds = read(cell);
+        let oasis = library.read(&stackup, &map(cell)).unwrap();
+        assert_eq!(oasis.warnings, gds.warnings);
+        assert_eq!(
+            oasis.layout.resolve(&stackup).unwrap(),
+            gds.layout.resolve(&stackup).unwrap()
+        );
+        assert_eq!(
+            bytes(&extract(&oasis.layout, &stackup, &options())),
+            bytes(&extract(&gds.layout, &stackup, &options()))
+        );
     }
 }
 
@@ -1182,16 +1187,10 @@ fn a_text_over_fill_names_it_and_it_floats_no_more() {
     assert!(!nets.nets()[1].given);
     let extraction = extract(&read.layout, &stackup, &options());
     assert_eq!(extraction.summary.floating.conductors, 1);
-    assert_eq!(extraction.summary.net_count, 0);
-    assert_eq!(
-        extraction
-            .summary
-            .warnings
-            .iter()
-            .map(|warning| (warning.code, warning.net.as_str()))
-            .collect::<Vec<_>>(),
-        [(pex::pipeline::Code::TooFewPins, "A")]
-    );
+    // The named net has one pin, so it is extracted.
+    assert_eq!(extraction.summary.net_count, 1);
+    assert_eq!(extraction.summary.nets[0].name, "A");
+    assert!(extraction.summary.warnings.is_empty());
 }
 
 #[test]
@@ -1523,34 +1522,6 @@ fn the_crossing_wires_read_from_a_stream_agree_with_geode_fem() {
 
 // ngspice.
 
-/// The direct-current conductance matrix among the `ports` of
-/// `network`, by node index: the Schur complement of its nodal
-/// conductance matrix over every other node.
-fn schur(network: &pex::reduce::Network, ports: &[usize]) -> Vec<Vec<f64>> {
-    let g = conductance(network);
-    let internal: Vec<usize> = (0..network.nodes().len())
-        .filter(|k| !ports.contains(k))
-        .collect();
-    let matrix: Vec<Vec<f64>> = internal
-        .iter()
-        .map(|&i| internal.iter().map(|&j| g[i][j]).collect())
-        .collect();
-    let mut result = vec![vec![0.0; ports.len()]; ports.len()];
-    for (c, &p) in ports.iter().enumerate() {
-        let rhs: Vec<f64> = internal.iter().map(|&i| g[i][p]).collect();
-        let x = solve_dense(&matrix, &rhs);
-        for (r, &q) in ports.iter().enumerate() {
-            result[r][c] = g[q][p]
-                - internal
-                    .iter()
-                    .zip(&x)
-                    .map(|(&i, &v)| g[q][i] * v)
-                    .sum::<f64>();
-        }
-    }
-    result
-}
-
 /// The ports of a written subcircuit, in the order of its header.
 fn ports(subckt: &str) -> Vec<String> {
     let header = subckt
@@ -1598,10 +1569,6 @@ fn ngspice_currents(
     let text = ngspice_raw(|raw| deck(subckt, ports, volts, frequency, raw));
     let points = parse_raw(&text).points;
     points[0][1..].iter().map(|[re, im]| [-re, -im]).collect()
-}
-
-fn close(actual: f64, expected: f64, relative: f64) -> bool {
-    (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE)
 }
 
 #[test]
@@ -2592,11 +2559,8 @@ fn what_is_left_out_is_listed() {
 
 // The command.
 
-/// A private directory under the system temporary directory with the
-/// fixture, its stackup and its map, removed when dropped.
-struct Directory(PathBuf);
-
 impl Directory {
+    /// A directory with the fixture, its stackup and its map.
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("pex-gds-cli-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2626,32 +2590,6 @@ impl Directory {
         .unwrap();
         Self(dir)
     }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.path(name).exists()
-    }
-
-    fn pex(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
 }
 
 const COMMON: &[&str] = &[
@@ -2670,12 +2608,13 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     let dir = Directory::new();
     let stackup = stackup();
     let from_stream = bytes(&extract(&read("WIRES").layout, &stackup, &options()));
-    let run = |more: &[&str]| {
-        let mut args = vec!["--layout", "wires.gds", "--stackup", "stackup.json"];
+    let run_layout = |layout: &str, more: &[&str]| {
+        let mut args = vec!["--layout", layout, "--stackup", "stackup.json"];
         args.extend_from_slice(more);
         args.extend_from_slice(COMMON);
         dir.pex(&args)
     };
+    let run = |more: &[&str]| run_layout("wires.gds", more);
     // Without a map the stream is read with its top cell, and the one
     // boundary on 64/20 is a warning on the standard error.
     let (ok, stderr) = run(&[
@@ -2750,6 +2689,73 @@ fn the_command_reads_a_stream_with_a_layer_map() {
             .json()
             .unwrap()
     );
+    // OASIS detection precedes filename dispatch. Compare the selected cell
+    // and cropped top separately, so ignoring either option changes the result.
+    let window_bytes = bytes(&extract(&windowed.layout, &stackup, &options()));
+    for (name, selection, expected) in [
+        (
+            "converted.gds",
+            ["--layer-map", "map.toml", "--cell", "CROSSING"],
+            &crossing,
+        ),
+        (
+            "layout.data",
+            ["--layer-map", "map.json", "--window", "11,2.5,23,4.5"],
+            &window_bytes,
+        ),
+    ] {
+        fs::write(dir.path(name), include_bytes!("fixtures/wires.oas")).unwrap();
+        let mut args = selection.to_vec();
+        args.extend([
+            "--spef",
+            "oas.spef",
+            "--spice",
+            "oas.spice",
+            "--json",
+            "oas.json",
+            "--subckt",
+            "dut",
+        ]);
+        let (ok, stderr) = run_layout(name, &args);
+        assert!(ok, "{stderr}");
+        for (file, text) in ["oas.spef", "oas.spice", "oas.json"].iter().zip(expected) {
+            assert_eq!(fs::read(dir.path(file)).unwrap(), text.as_bytes());
+        }
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_pex"))
+        .current_dir(&dir.0)
+        .args([
+            "--layout",
+            "missing.oas",
+            "--stackup",
+            "stackup.json",
+            "--layer-map",
+            "map.json",
+            "--epsilon-r",
+            "3.9",
+            "--json",
+            "missing.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read missing.oas"));
+
+    // A sparse file exercises the real 1 GiB limit without reading a gigabyte.
+    let large = dir.path("oversized.oas");
+    fs::write(&large, pex::oasis::SIGNATURE).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(pex::oasis::FILE_LIMIT as u64 + 1)
+        .unwrap();
+    let (ok, stderr) = run_layout("oversized.oas", &["--json", "oversized.json"]);
+    assert!(
+        !ok && stderr.contains("stream bytes limit (1073741824) exceeded"),
+        "{stderr}"
+    );
+    assert!(!dir.exists("oversized.json"));
     // Faults: named, and no file written.
     let (ok, stderr) = run(&[
         "--json",
@@ -2904,7 +2910,7 @@ fn the_command_reads_a_stream_with_a_layer_map() {
     ] {
         let (ok, stderr) = json_layout(&["--json", "x.json", flag, value]);
         assert!(
-            !ok && stderr.contains(&format!("{flag} goes with a .gds layout"))
+            !ok && stderr.contains(&format!("{flag} requires a GDSII or OASIS layout"))
                 && stderr.contains("USAGE"),
             "{stderr}"
         );

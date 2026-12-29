@@ -73,6 +73,26 @@ pub fn check_invariants(network: &Network, g_tol: f64, c_tol: f64) {
     verify::capacitance(&capacitance(network), c_tol).unwrap();
 }
 
+/// Tolerances of [`check_invariants`] from the scale of `network`: its
+/// largest element of each kind, times `1e-12`.
+#[allow(dead_code)] // Not every crate that declares this module calls it.
+pub fn check(network: &Network) {
+    let scale = |conductance: bool| {
+        network
+            .elements()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    (conductance, e.kind),
+                    (true, Kind::Conductance(_)) | (false, Kind::Capacitance(_))
+                )
+            })
+            .map(|e| e.kind.value())
+            .fold(0.0, f64::max)
+    };
+    check_invariants(network, 1e-12 * scale(true), 1e-12 * scale(false));
+}
+
 /// Solves `a x = b` by Gauss elimination with partial pivoting.
 pub fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
     let n = b.len();

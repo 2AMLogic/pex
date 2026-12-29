@@ -16,6 +16,8 @@ fn conductor(name: &str, layer: u32, z: f64, sheet: f64, bias: f64) -> Conductor
         thickness_um: 0.2,
         sheet_resistance_ohm_per_sq: sheet,
         etch_bias_um: bias,
+        tc1_per_k: None,
+        tc2_per_k2: None,
     }
 }
 
@@ -25,6 +27,8 @@ fn via(lower: &str, upper: &str, ohm: f64, width_um: f64) -> ViaLayer {
         upper: upper.into(),
         resistance_per_cut_ohm: ohm,
         cut_width_um: width_um,
+        tc1_per_k: None,
+        tc2_per_k2: None,
     }
 }
 
@@ -40,6 +44,7 @@ fn stackup(bias: f64) -> Stackup {
             conductor("M3", 70, 1.2, 0.03, bias),
         ],
         vias: vec![via("M1", "M2", 2.0, 0.2), via("M2", "M3", 2.0, 0.2)],
+        reference_temperature_c: None,
     }
 }
 
@@ -279,6 +284,22 @@ fn abutting_overlapping_and_contained_shapes_merge_into_outlines_with_holes() {
     .unwrap();
     let r = network.effective_resistance_at(0, 1);
     assert!(0.18 < r && r < 0.31, "{r}");
+}
+
+#[test]
+fn holes_are_ordered_by_the_x_then_y_of_their_lowest_vertices() {
+    // The lower hole lies to the right of the higher one.
+    let mut drawn = shape("M1", None, rect(0, 0, 1000, 1000));
+    drawn.holes = vec![rect(600, 100, 700, 200), rect(200, 500, 300, 600)];
+    let stack = stackup(0.0);
+    let nets = layout(vec![drawn], vec![], vec![]).resolve(&stack).unwrap();
+    assert_eq!(
+        nets.nets()[0].regions[0].region.holes,
+        vec![
+            points(&[(200, 500), (200, 600), (300, 600), (300, 500)]),
+            points(&[(600, 100), (600, 200), (700, 200), (700, 100)]),
+        ]
+    );
 }
 
 #[test]
@@ -1432,6 +1453,7 @@ fn a_footprint_that_only_touches_metal_does_not_land() {
             conductor("M2", 69, 0.6, 0.05, 0.0),
         ],
         vias: vec![via("M1", "M2", 2.0, 0.09765625)],
+        reference_temperature_c: None,
     };
     let draw = |shapes: Vec<Shape>, cut_at: Cut| Layout {
         dbu_um: 0.000244140625,

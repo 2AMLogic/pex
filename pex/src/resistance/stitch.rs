@@ -3,8 +3,8 @@
 use super::cut_cells::{Landing, Node};
 use super::{
     check_coordinate, check_mesh_control, check_terminals, layer_mesh, reduce, solve_interior,
-    Conductor, Contact, Error, Link, Location, Locator, Mesh, MeshControl, NodalSystem, Point,
-    Solver, TerminalNetwork, EAST, MAX_CELLS, NORTH,
+    Conductor, Contact, Diagnostics, Error, Link, Location, Locator, Mesh, MeshControl,
+    NodalSystem, Point, Solver, TerminalNetwork, EAST, MAX_CELLS, NORTH,
 };
 use crate::groups::Groups;
 use crate::stackup::ViaLayer;
@@ -62,7 +62,7 @@ pub fn extract_multilayer(
     mesh: &MeshControl,
     solver: &Solver,
 ) -> Result<TerminalNetwork, Error> {
-    let assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    let assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 2)?;
     reduce(
         &assembled.circuit,
         assembled.names,
@@ -165,10 +165,17 @@ impl MultilayerExtraction {
 /// The entries of `layers` are to be one net: every entry is joined to the
 /// others through cuts.
 ///
+/// Unlike [`extract_multilayer`] it takes a net of one terminal. No current
+/// flows between terminals there, so nothing is solved: the network is the
+/// 1 by 1 zero matrix with no edge, its diagnostics of no iteration, and
+/// the kept mesh is the distributed resistance from the terminal to every
+/// cell.
+///
 /// # Errors
 ///
-/// As [`extract_multilayer`], and [`Error::UnjoinedLayer`] for the first
-/// entry of `layers` that no chain of cuts joins to the first entry.
+/// As [`extract_multilayer`], but [`Error::TooFewTerminals`] only with no
+/// terminal, and [`Error::UnjoinedLayer`] for the first entry of `layers`
+/// that no chain of cuts joins to the first entry.
 pub fn extract_multilayer_mesh(
     layers: &[(&str, &Conductor)],
     cuts: &[ViaCut<'_>],
@@ -176,15 +183,23 @@ pub fn extract_multilayer_mesh(
     mesh: &MeshControl,
     solver: &Solver,
 ) -> Result<MultilayerExtraction, Error> {
-    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 1)?;
     check_joined(&mut assembled)?;
-    let network = reduce(
-        &assembled.circuit,
-        assembled.names,
-        assembled.cells,
-        1.0,
-        solver,
-    )?;
+    let network = if assembled.ports == 1 {
+        one_terminal(
+            std::mem::take(&mut assembled.names),
+            assembled.cells,
+            assembled.circuit.diag.len(),
+        )
+    } else {
+        reduce(
+            &assembled.circuit,
+            std::mem::take(&mut assembled.names),
+            assembled.cells,
+            1.0,
+            solver,
+        )?
+    };
 
     // The unknowns of the circuit, renumbered in cell order.
     let ports = assembled.ports;
@@ -235,6 +250,26 @@ pub fn extract_multilayer_mesh(
         unknowns,
         links: interior.chain(contacts).chain(terminal).collect(),
     })
+}
+
+/// The terminal network of a net with one terminal, which has nothing to
+/// solve: see [`extract_multilayer_mesh`].
+fn one_terminal(terminals: Vec<String>, cells: usize, unknowns: usize) -> TerminalNetwork {
+    TerminalNetwork {
+        terminals,
+        conductance: vec![0.0],
+        effective_resistance: vec![0.0],
+        edges: Vec::new(),
+        diagnostics: Diagnostics {
+            cells,
+            unknowns,
+            iterations: Vec::new(),
+            residuals: Vec::new(),
+            symmetry_error: 0.0,
+            passivity_correction: 0.0,
+            row_sum_error: 0.0,
+        },
+    }
 }
 
 /// Every cell and terminal of every layer entry is joined to those of the
@@ -290,7 +325,7 @@ pub fn solve_multilayer_field(
     solver: &Solver,
     terminal_voltages: &[f64],
 ) -> Result<MultilayerField, Error> {
-    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh)?;
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 2)?;
     let ports = assembled.ports;
     assert_eq!(
         terminal_voltages.len(),
@@ -369,13 +404,14 @@ fn assemble_multilayer(
     cuts: &[ViaCut<'_>],
     dbu_um: f64,
     mesh: &MeshControl,
+    minimum_terminals: usize,
 ) -> Result<AssembledMultilayer, Error> {
     if !dbu_um.is_finite() || dbu_um <= 0.0 {
         return Err(Error::InvalidCoordinateScale(dbu_um));
     }
     check_mesh_control(mesh)?;
     let terminals = layers.iter().flat_map(|(_, layer)| &layer.terminals);
-    check_terminals(terminals.clone())?;
+    check_terminals(terminals.clone(), minimum_terminals)?;
     let names: Vec<_> = terminals.map(|t| t.name.clone()).collect();
     let ports = names.len();
     let mut nodes = Groups::default();

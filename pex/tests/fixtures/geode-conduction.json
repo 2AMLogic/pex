@@ -1,0 +1,3279 @@
+{
+ "schema_version": 1,
+ "oracle": {
+  "program": "geode",
+  "repository": "https://github.com/2AMLogic/geode-fem",
+  "version": "0.10.0",
+  "git_sha": "c41377e32136",
+  "commit": "c41377e32136cf2d55d6d9575d8a27e8487786dd",
+  "commands": [
+   "geode conduction <spec.json> --threads 2 -o <report.json>"
+  ],
+  "command": "scripts/geode-conduction-reference.py --geode geode --work <dir> --oracle-check --output pex/tests/fixtures/geode-conduction.json",
+  "version_reported": "geode 0.10.0 (c41377e32136)"
+ },
+ "units": {
+  "length": "um",
+  "resistance": "ohm",
+  "conductance": "S",
+  "conductivity": "S/m"
+ },
+ "method": {
+  "element": "p1_tet",
+  "sheet_resistance_ohm_per_sq": 0.03,
+  "sheet_thickness_um": 0.5,
+  "sigma_sheet_s_m": 66666666.66666667,
+  "cells_through_thickness": 1,
+  "terminals": "Dirichlet over the tagged faces of a full-thickness end contact, or of the four walls of each via footprint",
+  "slanted_edges": "the structured grid is mapped onto the trace, nodes on its edges",
+  "other_boundaries": "insulating",
+  "tets_per_hex": 6
+ },
+ "meshes": [
+  {
+   "name": "coarse",
+   "n": 1
+  },
+  {
+   "name": "medium",
+   "n": 2
+  },
+  {
+   "name": "fine",
+   "n": 4
+  },
+  {
+   "name": "finer",
+   "n": 8
+  },
+  {
+   "name": "finest",
+   "n": 16
+  }
+ ],
+ "cases": [
+  {
+   "name": "bar",
+   "description": "a 20 um by 5 um bar with full-width end contacts",
+   "shape": "rectangle",
+   "extent": [
+    0.0,
+    0.0,
+    20.0,
+    5.0
+   ],
+   "holes": [],
+   "terminals": [
+    {
+     "name": "a",
+     "segments": [
+      [
+       0.0,
+       0.0,
+       0.0,
+       5.0
+      ]
+     ],
+     "plane": null
+    },
+    {
+     "name": "b",
+     "segments": [
+      [
+       20.0,
+       0.0,
+       20.0,
+       5.0
+      ]
+     ],
+     "plane": null
+    }
+   ],
+   "squares": 4.0,
+   "runs": [
+    {
+     "mesh": "coarse",
+     "cells_per_um": 1,
+     "n_nodes": 252,
+     "n_tets": 600,
+     "n_dof": 252,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       8.333333333333364,
+       -8.333333333333368
+      ],
+      [
+       -8.333333333333368,
+       8.333333333333357
+      ]
+     ],
+     "resistance_ohm": 0.11999999999999955,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.3411045074462853e-15,
+     "max_rel_residual": 7.30079566291375e-15,
+     "mesh_sha256": "2b67e7e2b1ceedc0df89c3bc36a7aa1d6aac189edf51f20de20c3ef296d1119d",
+     "wall_time_s": 0.0
+    },
+    {
+     "mesh": "medium",
+     "cells_per_um": 2,
+     "n_nodes": 902,
+     "n_tets": 2400,
+     "n_dof": 902,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       8.333333333333046,
+       -8.333333333333039
+      ],
+      [
+       -8.333333333333039,
+       8.333333333333076
+      ]
+     ],
+     "resistance_ohm": 0.12000000000000413,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 4.470348358154435e-15,
+     "max_rel_residual": 5.287305345439401e-15,
+     "mesh_sha256": "4321b82a0733077645ae200e9827fb9407033c3ee24fb12964829b2d1be49918",
+     "wall_time_s": 0.01
+    },
+    {
+     "mesh": "fine",
+     "cells_per_um": 4,
+     "n_nodes": 3402,
+     "n_tets": 9600,
+     "n_dof": 3402,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       8.333333333333403,
+       -8.333333333333659
+      ],
+      [
+       -8.333333333333659,
+       8.333333333333188
+      ]
+     ],
+     "resistance_ohm": 0.119999999999999,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 5.6549906730652835e-14,
+     "max_rel_residual": 5.980348246447425e-15,
+     "mesh_sha256": "1e08570c0a4c31aa97dc587a523f31c8937636173d13ab77e4e48a9b9bd14522",
+     "wall_time_s": 0.05
+    },
+    {
+     "mesh": "finer",
+     "cells_per_um": 8,
+     "n_nodes": 13202,
+     "n_tets": 38400,
+     "n_dof": 13202,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       8.333333333334046,
+       -8.333333333333067
+      ],
+      [
+       -8.333333333333067,
+       8.333333333334071
+      ]
+     ],
+     "resistance_ohm": 0.11999999999998974,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.2025237083433994e-13,
+     "max_rel_residual": 6.52450302725685e-15,
+     "mesh_sha256": "4fae6eac2969ef04b0e233483e65732c744985ce7e657e09f1ff8115f2b4dee7",
+     "wall_time_s": 0.17
+    },
+    {
+     "mesh": "finest",
+     "cells_per_um": 16,
+     "n_nodes": 52002,
+     "n_tets": 153600,
+     "n_dof": 52002,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       8.33333333333724,
+       -8.333333333319251
+      ],
+      [
+       -8.333333333319251,
+       8.333333333337329
+      ]
+     ],
+     "resistance_ohm": 0.11999999999994375,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.169348299502286e-12,
+     "max_rel_residual": 7.740597267447773e-15,
+     "mesh_sha256": "68800984152334c8df8bad84186ba3e71ff3ac1accfa5f7efe7a1fbb5944cb06",
+     "wall_time_s": 0.94
+    }
+   ],
+   "check": {
+    "expected_ohm": 0.12,
+    "squares": 4.0,
+    "length_um": 20.0,
+    "width_um": 5.0,
+    "relative_errors": [
+     3.6637359812630166e-15,
+     3.441691376337985e-14,
+     8.326672684688674e-15,
+     8.548717289613705e-14,
+     4.687361609967411e-13
+    ],
+    "tolerance": 1e-09
+   }
+  },
+  {
+   "name": "bend",
+   "description": "a 90 degree bend of legs 60 um long and 10 um wide, outer corner at (60, 0) and inner corner at (50, 10); terminal a is the full-width left end and terminal b the full-width top end",
+   "shape": "bend",
+   "outline": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     60.0,
+     0.0
+    ],
+    [
+     60.0,
+     60.0
+    ],
+    [
+     50.0,
+     60.0
+    ],
+    [
+     50.0,
+     10.0
+    ],
+    [
+     0.0,
+     10.0
+    ]
+   ],
+   "extent": [
+    0.0,
+    0.0,
+    60.0,
+    60.0
+   ],
+   "holes": [],
+   "terminals": [
+    {
+     "name": "a",
+     "segments": [
+      [
+       0.0,
+       0.0,
+       0.0,
+       10.0
+      ]
+     ],
+     "plane": null
+    },
+    {
+     "name": "b",
+     "segments": [
+      [
+       50.0,
+       60.0,
+       60.0,
+       60.0
+      ]
+     ],
+     "plane": null
+    }
+   ],
+   "runs": [
+    {
+     "mesh": "coarse",
+     "cells_per_um": 1,
+     "n_nodes": 2442,
+     "n_tets": 6600,
+     "n_dof": 2442,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.161340817712162,
+       -3.1613408177121527
+      ],
+      [
+       -3.1613408177121527,
+       3.1613408177121647
+      ]
+     ],
+     "resistance_ohm": 0.31632147802516664,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 3.829765333167429e-15,
+     "max_rel_residual": 1.929846183721919e-14,
+     "mesh_sha256": "5ec36fe9e1cfc132812e0259320c9ceaa6fcf0f3bcefe2d0593d45c47870fb16",
+     "wall_time_s": 0.03
+    },
+    {
+     "mesh": "medium",
+     "cells_per_um": 2,
+     "n_nodes": 9282,
+     "n_tets": 26400,
+     "n_dof": 9282,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.1586469779810167,
+       -3.158646977981032
+      ],
+      [
+       -3.158646977981032,
+       3.1586469779809927
+      ]
+     ],
+     "resistance_ohm": 0.31659125156151274,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.238364033921029e-14,
+     "max_rel_residual": 1.3747143899223276e-14,
+     "mesh_sha256": "6f00e4e731ea577170521c6d2e649143b26aa86cfd1a6108a58c3ffad6f7bc5f",
+     "wall_time_s": 0.13
+    },
+    {
+     "mesh": "fine",
+     "cells_per_um": 4,
+     "n_nodes": 36162,
+     "n_tets": 105600,
+     "n_dof": 36162,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.157592247308844,
+       -3.1575922473089753
+      ],
+      [
+       -3.1575922473089753,
+       3.157592247308746
+      ]
+     ],
+     "resistance_ohm": 0.3166970025506875,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 7.255697867597595e-14,
+     "max_rel_residual": 9.285855100123134e-15,
+     "mesh_sha256": "62f07b9dcbd745d39e554246f7ed16828e05accebe0cfe1954b1ce7b37673b68",
+     "wall_time_s": 0.55
+    },
+    {
+     "mesh": "finer",
+     "cells_per_um": 8,
+     "n_nodes": 142722,
+     "n_tets": 422400,
+     "n_dof": 142722,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.157193039635303,
+       -3.1571930396350605
+      ],
+      [
+       -3.1571930396350605,
+       3.1571930396349597
+      ]
+     ],
+     "resistance_ohm": 0.31673704694202454,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 7.669593412887899e-14,
+     "max_rel_residual": 1.5560422541680563e-14,
+     "mesh_sha256": "fc39231334d03cd95ed6b2aaf70858e23ee7beb93d100a8d02ad2256edf2e200",
+     "wall_time_s": 2.64
+    },
+    {
+     "mesh": "finest",
+     "cells_per_um": 16,
+     "n_nodes": 567042,
+     "n_tets": 1689600,
+     "n_dof": 567042,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.157041603689594,
+       -3.157041603689159
+      ],
+      [
+       -3.157041603689159,
+       3.157041603689461
+      ]
+     ],
+     "resistance_ohm": 0.3167522400817629,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.3776430498639424e-13,
+     "max_rel_residual": 1.8549461970580868e-14,
+     "mesh_sha256": "83dd3b2e729b13cb6851bcd3abed7d66da8fa430835c7e814c757fb38543b294",
+     "wall_time_s": 16.62
+    }
+   ]
+  },
+  {
+   "name": "slotted",
+   "description": "a 40 um by 10 um plate with two 20 um by 1 um slots from x = 10 to x = 30, at y in [3, 4] and y in [6, 7]; full-width end contacts a (x = 0) and b (x = 40)",
+   "shape": "rectangle",
+   "extent": [
+    0.0,
+    0.0,
+    40.0,
+    10.0
+   ],
+   "holes": [
+    [
+     10.0,
+     3.0,
+     30.0,
+     4.0
+    ],
+    [
+     10.0,
+     6.0,
+     30.0,
+     7.0
+    ]
+   ],
+   "terminals": [
+    {
+     "name": "a",
+     "segments": [
+      [
+       0.0,
+       0.0,
+       0.0,
+       10.0
+      ]
+     ],
+     "plane": null
+    },
+    {
+     "name": "b",
+     "segments": [
+      [
+       40.0,
+       0.0,
+       40.0,
+       10.0
+      ]
+     ],
+     "plane": null
+    }
+   ],
+   "runs": [
+    {
+     "mesh": "coarse",
+     "cells_per_um": 1,
+     "n_nodes": 902,
+     "n_tets": 2160,
+     "n_dof": 902,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       7.3898084510516995,
+       -7.389808451051715
+      ],
+      [
+       -7.389808451051715,
+       7.3898084510517075
+      ]
+     ],
+     "resistance_ohm": 0.13532150482976082,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.0164475564623003e-15,
+     "max_rel_residual": 1.066441883373656e-14,
+     "mesh_sha256": "0d54e9ccb383eec29b5712a4183a3464e073b401b8713c8ff517c13d7ae28cf9",
+     "wall_time_s": 0.02
+    },
+    {
+     "mesh": "medium",
+     "cells_per_um": 2,
+     "n_nodes": 3246,
+     "n_tets": 8640,
+     "n_dof": 3246,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       7.3779579320685205,
+       -7.377957932068518
+      ],
+      [
+       -7.377957932068518,
+       7.377957932068516
+      ]
+     ],
+     "resistance_ohm": 0.13553885901862756,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 3.7869119742501766e-16,
+     "max_rel_residual": 7.65091000355393e-15,
+     "mesh_sha256": "5ffcbaa25e44a2543455642718c81157237931202d3559b4fb8690c7fd871341",
+     "wall_time_s": 0.1
+    },
+    {
+     "mesh": "fine",
+     "cells_per_um": 4,
+     "n_nodes": 12254,
+     "n_tets": 34560,
+     "n_dof": 12254,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       7.371607905551264,
+       -7.371607905551255
+      ],
+      [
+       -7.371607905551255,
+       7.371607905551255
+      ]
+     ],
+     "resistance_ohm": 0.13565561446193303,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.263391361217322e-15,
+     "max_rel_residual": 5.31149669292138e-15,
+     "mesh_sha256": "422e07f634d60e6bbcd76041a121c715856c1f7bf4367e8868c0ead8564989ca",
+     "wall_time_s": 0.36
+    },
+    {
+     "mesh": "finer",
+     "cells_per_um": 8,
+     "n_nodes": 47550,
+     "n_tets": 138240,
+     "n_dof": 47550,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       7.368817887530216,
+       -7.3688178875304695
+      ],
+      [
+       -7.3688178875304695,
+       7.368817887530308
+      ]
+     ],
+     "resistance_ohm": 0.13570697705696277,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 3.4377256184344995e-14,
+     "max_rel_residual": 9.030019356436902e-15,
+     "mesh_sha256": "093c28637406f153096c63d26347b27593450ee94b5682875ebd6f5e0e8ad3b3",
+     "wall_time_s": 0.97
+    },
+    {
+     "mesh": "finest",
+     "cells_per_um": 16,
+     "n_nodes": 187262,
+     "n_tets": 552960,
+     "n_dof": 187262,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       7.367684900833881,
+       -7.367684900834047
+      ],
+      [
+       -7.367684900834047,
+       7.36768490083394
+      ]
+     ],
+     "resistance_ohm": 0.13572784578325536,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.250034040717357e-14,
+     "max_rel_residual": 1.0686863490523048e-14,
+     "mesh_sha256": "679f2fa373f62b047da966e6ce2e1daf66134a749a6a09703d63ca1838519ee7",
+     "wall_time_s": 5.16
+    }
+   ]
+  },
+  {
+   "name": "via",
+   "description": "two 10 um wide strips, the lower from x = 0 to 40 with terminal a at x = 0 and the upper from x = 20 to 60 with terminal b at x = 60, joined by one via: a 4 um square footprint at (30, 5) held at the landing potential in each strip, and a barrel of height 1 um between the two landings",
+   "footprint": [
+    28.0,
+    3.0,
+    32.0,
+    7.0
+   ],
+   "cut_width_um": 4.0,
+   "cut_height_um": 1.0,
+   "sigma_via_s_m": 625000.0,
+   "cut_resistance_ohm": 0.1,
+   "parts": [
+    {
+     "name": "lower",
+     "description": "the lower strip from terminal a to the landing",
+     "shape": "rectangle",
+     "extent": [
+      0.0,
+      0.0,
+      40.0,
+      10.0
+     ],
+     "holes": [
+      [
+       28.0,
+       3.0,
+       32.0,
+       7.0
+      ]
+     ],
+     "terminals": [
+      {
+       "name": "a",
+       "segments": [
+        [
+         0.0,
+         0.0,
+         0.0,
+         10.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "landing",
+       "segments": [
+        [
+         28.0,
+         3.0,
+         32.0,
+         3.0
+        ],
+        [
+         32.0,
+         3.0,
+         32.0,
+         7.0
+        ],
+        [
+         32.0,
+         7.0,
+         28.0,
+         7.0
+        ],
+        [
+         28.0,
+         7.0,
+         28.0,
+         3.0
+        ]
+       ],
+       "plane": null
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 884,
+       "n_tets": 2304,
+       "n_dof": 884,
+       "terminals": [
+        "a",
+        "landing"
+       ],
+       "g_siemens": [
+        [
+         11.687758410866808,
+         -11.687758410866794
+        ],
+        [
+         -11.687758410866794,
+         11.687758410866802
+        ]
+       ],
+       "resistance_ohm": 0.08555960560155318,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 1.2749374747507748e-15,
+       "max_rel_residual": 9.139612014103771e-15,
+       "mesh_sha256": "c45be735d6f99c0511c5e2fae22f7fb48cf14ac0866e8352eb369fc5d5e96e7c",
+       "wall_time_s": 0.03
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 3304,
+       "n_tets": 9216,
+       "n_dof": 3304,
+       "terminals": [
+        "a",
+        "landing"
+       ],
+       "g_siemens": [
+        [
+         11.664678096003996,
+         -11.664678096004048
+        ],
+        [
+         -11.664678096004048,
+         11.66467809600411
+        ]
+       ],
+       "resistance_ohm": 0.08572889811186243,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 5.26952303516014e-15,
+       "max_rel_residual": 6.802647043951169e-15,
+       "mesh_sha256": "cb7c39ee381805516875de3d413dd7c6a0a9bf9d6aea0b814d56640ec3631c9e",
+       "wall_time_s": 0.26
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 12752,
+       "n_tets": 36864,
+       "n_dof": 12752,
+       "terminals": [
+        "a",
+        "landing"
+       ],
+       "g_siemens": [
+        [
+         11.655071058569611,
+         -11.655071058569716
+        ],
+        [
+         -11.655071058569716,
+         11.655071058569755
+        ]
+       ],
+       "resistance_ohm": 0.08579956269462048,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 8.949591798519243e-15,
+       "max_rel_residual": 5.047681778268138e-15,
+       "mesh_sha256": "3f7f14bb7a92cdfcd338d3ff65c25f35b3e4cd71897a5a30784294af45e753a9",
+       "wall_time_s": 0.23
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 50080,
+       "n_tets": 147456,
+       "n_dof": 50080,
+       "terminals": [
+        "a",
+        "landing"
+       ],
+       "g_siemens": [
+        [
+         11.651174027531074,
+         -11.651174027531175
+        ],
+        [
+         -11.651174027531175,
+         11.65117402753149
+        ]
+       ],
+       "resistance_ohm": 0.08582826053726911,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.7017623243477122e-14,
+       "max_rel_residual": 8.811753553736301e-15,
+       "mesh_sha256": "4be51e570cbb15a767a4b49c32ae6131eb1b5591b9567c7d04714a4df5c495c2",
+       "wall_time_s": 1.13
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 198464,
+       "n_tets": 589824,
+       "n_dof": 198464,
+       "terminals": [
+        "a",
+        "landing"
+       ],
+       "g_siemens": [
+        [
+         11.649610493446655,
+         -11.649610493447014
+        ],
+        [
+         -11.649610493447014,
+         11.649610493447254
+        ]
+       ],
+       "resistance_ohm": 0.08583977984178422,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 3.085858655993706e-14,
+       "max_rel_residual": 1.0689005233882129e-14,
+       "mesh_sha256": "b4ed0fbcd3a53053858dd5c75e844bcfde0e0f5c6f3f467777095b799297665e",
+       "wall_time_s": 5.64
+      }
+     ]
+    },
+    {
+     "name": "barrel",
+     "description": "the barrel between its two equipotential end faces",
+     "shape": "rectangle",
+     "extent": [
+      28.0,
+      3.0,
+      32.0,
+      7.0
+     ],
+     "height": 1.0,
+     "sigma_s_m": 625000.0,
+     "terminals": [
+      {
+       "name": "lower_landing",
+       "segments": [
+        [
+         28.0,
+         3.0,
+         32.0,
+         3.0
+        ],
+        [
+         32.0,
+         3.0,
+         32.0,
+         7.0
+        ],
+        [
+         32.0,
+         7.0,
+         28.0,
+         7.0
+        ],
+        [
+         28.0,
+         7.0,
+         28.0,
+         3.0
+        ]
+       ],
+       "plane": "z0"
+      },
+      {
+       "name": "upper_landing",
+       "segments": [
+        [
+         28.0,
+         3.0,
+         32.0,
+         3.0
+        ],
+        [
+         32.0,
+         3.0,
+         32.0,
+         7.0
+        ],
+        [
+         32.0,
+         7.0,
+         28.0,
+         7.0
+        ],
+        [
+         28.0,
+         7.0,
+         28.0,
+         3.0
+        ]
+       ],
+       "plane": "z1"
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 50,
+       "n_tets": 96,
+       "n_dof": 50,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         10.0,
+         -10.0
+        ],
+        [
+         -10.0,
+         10.0
+        ]
+       ],
+       "resistance_ohm": 0.1,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "7a2e40aa11d36a6440b0f5d4b19fc7e2f3c81b7251d8818c77ae3e86f17f9b0c",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 162,
+       "n_tets": 384,
+       "n_dof": 162,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         10.000000000000002,
+         -10.000000000000002
+        ],
+        [
+         -10.000000000000002,
+         10.000000000000002
+        ]
+       ],
+       "resistance_ohm": 0.09999999999999998,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "9590f2a4cb32218a88920de1c1ed13adf61ff705d37c0c0d5f3957b7478d0700",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 578,
+       "n_tets": 1536,
+       "n_dof": 578,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         10.000000000000005,
+         -10.000000000000005
+        ],
+        [
+         -10.000000000000005,
+         10.000000000000005
+        ]
+       ],
+       "resistance_ohm": 0.09999999999999995,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "8f47b55cbdac9eef795885c7c08cce3838461e420173b2e9306bf4d771d4dbc4",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 2178,
+       "n_tets": 6144,
+       "n_dof": 2178,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         10.000000000000023,
+         -10.000000000000023
+        ],
+        [
+         -10.000000000000023,
+         10.000000000000023
+        ]
+       ],
+       "resistance_ohm": 0.09999999999999977,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "186bb92c770a8ab1df4b4bfaf1cab1e1cbebe1015614b695a144a80c8c1190a9",
+       "wall_time_s": 0.02
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 8450,
+       "n_tets": 24576,
+       "n_dof": 8450,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         10.0000000000001,
+         -10.0000000000001
+        ],
+        [
+         -10.0000000000001,
+         10.0000000000001
+        ]
+       ],
+       "resistance_ohm": 0.099999999999999,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "b530d335a528f52f291992bad21c1b310f57010977e65c9e4423d7a988bef9b5",
+       "wall_time_s": 0.12
+      }
+     ]
+    },
+    {
+     "name": "upper",
+     "description": "the upper strip from the landing to terminal b",
+     "shape": "rectangle",
+     "extent": [
+      20.0,
+      0.0,
+      60.0,
+      10.0
+     ],
+     "holes": [
+      [
+       28.0,
+       3.0,
+       32.0,
+       7.0
+      ]
+     ],
+     "terminals": [
+      {
+       "name": "landing",
+       "segments": [
+        [
+         28.0,
+         3.0,
+         32.0,
+         3.0
+        ],
+        [
+         32.0,
+         3.0,
+         32.0,
+         7.0
+        ],
+        [
+         32.0,
+         7.0,
+         28.0,
+         7.0
+        ],
+        [
+         28.0,
+         7.0,
+         28.0,
+         3.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "b",
+       "segments": [
+        [
+         60.0,
+         0.0,
+         60.0,
+         10.0
+        ]
+       ],
+       "plane": null
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 884,
+       "n_tets": 2304,
+       "n_dof": 884,
+       "terminals": [
+        "landing",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         11.687758410866818,
+         -11.687758410866813
+        ],
+        [
+         -11.687758410866813,
+         11.687758410866788
+        ]
+       ],
+       "resistance_ohm": 0.0855596056015531,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.0717733964700122e-15,
+       "max_rel_residual": 9.34620341844786e-15,
+       "mesh_sha256": "0d8db08406438cca9036e7b56a600015132db176a88bf1ecf3931fba3d787668",
+       "wall_time_s": 0.05
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 3304,
+       "n_tets": 9216,
+       "n_dof": 3304,
+       "terminals": [
+        "landing",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         11.664678096004016,
+         -11.664678096004042
+        ],
+        [
+         -11.664678096004042,
+         11.664678096004078
+        ]
+       ],
+       "resistance_ohm": 0.08572889811186228,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 3.0339678081225133e-15,
+       "max_rel_residual": 6.9813313825329455e-15,
+       "mesh_sha256": "070d0716607ea1a9c35992602b59318c7bbbdc07a5b024420d3b6da8b1b5eb0d",
+       "wall_time_s": 0.08
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 12752,
+       "n_tets": 36864,
+       "n_dof": 12752,
+       "terminals": [
+        "landing",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         11.655071058569755,
+         -11.655071058569728
+        ],
+        [
+         -11.655071058569728,
+         11.655071058569524
+        ]
+       ],
+       "resistance_ohm": 0.08579956269461941,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 1.7579555318520075e-14,
+       "max_rel_residual": 5.197984182953658e-15,
+       "mesh_sha256": "723f2351e817c6fccc1ae0a042be81d47353a27763b64bcdad9747e23d42b12c",
+       "wall_time_s": 0.24
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 50080,
+       "n_tets": 147456,
+       "n_dof": 50080,
+       "terminals": [
+        "landing",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         11.651174027531617,
+         -11.6511740275314
+        ],
+        [
+         -11.6511740275314,
+         11.65117402753133
+        ]
+       ],
+       "resistance_ohm": 0.0858282605372651,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 1.870450839933011e-14,
+       "max_rel_residual": 8.855207737533664e-15,
+       "mesh_sha256": "4f315b219625295d5fb9dc9d4f2c236c0f53e426aeb135ce0aaf51123589c35d",
+       "wall_time_s": 1.16
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 198464,
+       "n_tets": 589824,
+       "n_dof": 198464,
+       "terminals": [
+        "landing",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         11.64961049344759,
+         -11.649610493447033
+        ],
+        [
+         -11.649610493447033,
+         11.649610493446646
+        ]
+       ],
+       "resistance_ohm": 0.08583977984177732,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 4.7806825810468604e-14,
+       "max_rel_residual": 1.0692813434968115e-14,
+       "mesh_sha256": "4f16c6ec10c2205f122cfd57f58f0095913cb5d2cc166a729a628c74d44635c4",
+       "wall_time_s": 5.05
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "via-array",
+   "description": "a lower strip from x = 20 to 36, y = 0 to 10, with terminal a at x = 20, and an upper sheet from x = 22 to 34, y = 0 to 16, with terminal b at y = 16, joined by six cuts in two rows of three: each a 2 um square footprint held at its own landing potential in each sheet, and a barrel of height 1 um between its two landings",
+   "cut_centres": [
+    [
+     24.0,
+     3.0
+    ],
+    [
+     28.0,
+     3.0
+    ],
+    [
+     32.0,
+     3.0
+    ],
+    [
+     24.0,
+     7.0
+    ],
+    [
+     28.0,
+     7.0
+    ],
+    [
+     32.0,
+     7.0
+    ]
+   ],
+   "cut_width_um": 2.0,
+   "cut_height_um": 1.0,
+   "sigma_via_s_m": 5000000.0,
+   "cut_resistance_ohm": 0.05,
+   "parts": [
+    {
+     "name": "lower",
+     "description": "the lower strip: terminal a and the six landings",
+     "shape": "rectangle",
+     "extent": [
+      20.0,
+      0.0,
+      36.0,
+      10.0
+     ],
+     "holes": [
+      [
+       23.0,
+       2.0,
+       25.0,
+       4.0
+      ],
+      [
+       27.0,
+       2.0,
+       29.0,
+       4.0
+      ],
+      [
+       31.0,
+       2.0,
+       33.0,
+       4.0
+      ],
+      [
+       23.0,
+       6.0,
+       25.0,
+       8.0
+      ],
+      [
+       27.0,
+       6.0,
+       29.0,
+       8.0
+      ],
+      [
+       31.0,
+       6.0,
+       33.0,
+       8.0
+      ]
+     ],
+     "terminals": [
+      {
+       "name": "a",
+       "segments": [
+        [
+         20.0,
+         0.0,
+         20.0,
+         10.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l0",
+       "segments": [
+        [
+         23.0,
+         2.0,
+         25.0,
+         2.0
+        ],
+        [
+         25.0,
+         2.0,
+         25.0,
+         4.0
+        ],
+        [
+         25.0,
+         4.0,
+         23.0,
+         4.0
+        ],
+        [
+         23.0,
+         4.0,
+         23.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l1",
+       "segments": [
+        [
+         27.0,
+         2.0,
+         29.0,
+         2.0
+        ],
+        [
+         29.0,
+         2.0,
+         29.0,
+         4.0
+        ],
+        [
+         29.0,
+         4.0,
+         27.0,
+         4.0
+        ],
+        [
+         27.0,
+         4.0,
+         27.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l2",
+       "segments": [
+        [
+         31.0,
+         2.0,
+         33.0,
+         2.0
+        ],
+        [
+         33.0,
+         2.0,
+         33.0,
+         4.0
+        ],
+        [
+         33.0,
+         4.0,
+         31.0,
+         4.0
+        ],
+        [
+         31.0,
+         4.0,
+         31.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l3",
+       "segments": [
+        [
+         23.0,
+         6.0,
+         25.0,
+         6.0
+        ],
+        [
+         25.0,
+         6.0,
+         25.0,
+         8.0
+        ],
+        [
+         25.0,
+         8.0,
+         23.0,
+         8.0
+        ],
+        [
+         23.0,
+         8.0,
+         23.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l4",
+       "segments": [
+        [
+         27.0,
+         6.0,
+         29.0,
+         6.0
+        ],
+        [
+         29.0,
+         6.0,
+         29.0,
+         8.0
+        ],
+        [
+         29.0,
+         8.0,
+         27.0,
+         8.0
+        ],
+        [
+         27.0,
+         8.0,
+         27.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "l5",
+       "segments": [
+        [
+         31.0,
+         6.0,
+         33.0,
+         6.0
+        ],
+        [
+         33.0,
+         6.0,
+         33.0,
+         8.0
+        ],
+        [
+         33.0,
+         8.0,
+         31.0,
+         8.0
+        ],
+        [
+         31.0,
+         8.0,
+         31.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 362,
+       "n_tets": 816,
+       "n_dof": 362,
+       "terminals": [
+        "a",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "l5"
+       ],
+       "g_siemens": [
+        [
+         103.20597388301597,
+         -50.66809758273365,
+         -0.8862399763459471,
+         -0.048649487042034825,
+         -50.668097581140394,
+         -0.8862399476970859,
+         -0.048649308056635365
+        ],
+        [
+         -50.66809758273365,
+         172.4779682097448,
+         -61.44751575290973,
+         -0.9746464301452322,
+         -53.29053739666366,
+         -6.044839938820928,
+         -0.05233110847168971
+        ],
+        [
+         -0.8862399763459471,
+         -61.44751575290973,
+         186.79743426333366,
+         -62.15649270632628,
+         -6.044839944077279,
+         -50.06182024430297,
+         -6.200525639371237
+        ],
+        [
+         -0.048649487042034825,
+         -0.9746464301452322,
+         -62.15649270632628,
+         136.4062091646287,
+         -0.0523331627459243,
+         -6.2005619860725245,
+         -66.97352539229654
+        ],
+        [
+         -50.668097581140394,
+         -53.29053739666366,
+         -6.044839944077279,
+         -0.0523331627459243,
+         172.47796824110065,
+         -61.447515194378695,
+         -0.9746449620946092
+        ],
+        [
+         -0.8862399476970859,
+         -6.044839938820928,
+         -50.06182024430297,
+         -6.2005619860725245,
+         -61.447515194378695,
+         186.79744421148737,
+         -62.15646690021514
+        ],
+        [
+         -0.048649308056635365,
+         -0.05233110847168971,
+         -6.200525639371237,
+         -66.97352539229654,
+         -0.9746449620946092,
+         -62.15646690021514,
+         136.40614331050574
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.1370478360946686e-15,
+       "max_rel_residual": 2.5497643471129026e-15,
+       "mesh_sha256": "59055d57cff18807afea94ead004119765c5d93acd23e421783cad13c3c7c9e9",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 1278,
+       "n_tets": 3264,
+       "n_dof": 1278,
+       "terminals": [
+        "a",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "l5"
+       ],
+       "g_siemens": [
+        [
+         101.29103934575933,
+         -49.602779954916464,
+         -0.9900494863808519,
+         -0.05269025346555673,
+         -49.60277995460846,
+         -0.9900494806750954,
+         -0.0526902157130121
+        ],
+        [
+         -49.602779954916464,
+         162.96479130722548,
+         -56.80908542363557,
+         -1.0751742318630395,
+         -48.34116549646153,
+         -7.074762515201522,
+         -0.0618236851476939
+        ],
+        [
+         -0.9900494863808519,
+         -56.80908542363557,
+         174.9770013715497,
+         -57.58725031541562,
+         -7.074762516567185,
+         -45.255358307211075,
+         -7.260495322339135
+        ],
+        [
+         -0.05269025346555673,
+         -1.0751742318630395,
+         -57.58725031541562,
+         128.27877320493423,
+         -0.0618241225234471,
+         -7.260503262763538,
+         -62.241331018902834
+        ],
+        [
+         -49.60277995460846,
+         -48.34116549646153,
+         -7.074762516567185,
+         -0.0618241225234471,
+         162.96479131339444,
+         -56.80908531064584,
+         -1.0751739125886521
+        ],
+        [
+         -0.9900494806750954,
+         -7.074762515201522,
+         -45.255358307211075,
+         -7.260503262763538,
+         -56.80908531064584,
+         174.9770034405861,
+         -57.58724456408919
+        ],
+        [
+         -0.0526902157130121,
+         -0.0618236851476939,
+         -7.260495322339135,
+         -62.241331018902834,
+         -1.0751739125886521,
+         -57.58724456408919,
+         128.27875871878052
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 4.046127863040826e-15,
+       "max_rel_residual": 2.4461286431528333e-15,
+       "mesh_sha256": "bc0599112ce2c53b74cdeb463737b9899197e16e332c1bb95adc27f3da71277b",
+       "wall_time_s": 0.02
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 4742,
+       "n_tets": 13056,
+       "n_dof": 4742,
+       "terminals": [
+        "a",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "l5"
+       ],
+       "g_siemens": [
+        [
+         100.4415157228037,
+         -49.13340995863634,
+         -1.0318529309102422,
+         -0.05549497689234047,
+         -49.13340995856552,
+         -1.0318529296058705,
+         -0.055494968193760756
+        ],
+        [
+         -49.13340995863634,
+         159.31289590313003,
+         -55.133695455394495,
+         -1.1102967890500022,
+         -46.626702402997445,
+         -7.2430246656408315,
+         -0.06576663141200967
+        ],
+        [
+         -1.0318529309102422,
+         -55.133695455394495,
+         170.45410137264867,
+         -55.939344159687195,
+         -7.243024665971614,
+         -43.66529614757079,
+         -7.440888013115101
+        ],
+        [
+         -0.05549497689234047,
+         -1.1102967890500022,
+         -55.939344159687195,
+         125.15773962974998,
+         -0.0657667301955843,
+         -7.440889786366866,
+         -60.54594718755856
+        ],
+        [
+         -49.13340995856552,
+         -46.626702402997445,
+         -7.243024665971614,
+         -0.0657667301955843,
+         159.3128959045297,
+         -55.13369543006828,
+         -1.1102967167305053
+        ],
+        [
+         -1.0318529296058705,
+         -7.2430246656408315,
+         -43.66529614757079,
+         -7.440889786366866,
+         -55.13369543006828,
+         170.45410183151682,
+         -55.93934287226473
+        ],
+        [
+         -0.055494968193760756,
+         -0.06576663141200967,
+         -7.440888013115101,
+         -60.54594718755856,
+         -1.1102967167305053,
+         -55.93934287226473,
+         125.15773638927458
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 6.99138721432622e-15,
+       "max_rel_residual": 3.0560692603077127e-15,
+       "mesh_sha256": "2cc7a76695d39ea76ee278a0503c7d72a4c9b296017a072677ef3272368d8fb5",
+       "wall_time_s": 0.11
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 18198,
+       "n_tets": 52224,
+       "n_dof": 18198,
+       "terminals": [
+        "a",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "l5"
+       ],
+       "g_siemens": [
+        [
+         100.08988521497842,
+         -48.93812222536566,
+         -1.0498928032745927,
+         -0.056927580076077317,
+         -48.93812222534852,
+         -1.049892802956164,
+         -0.056927577957010936
+        ],
+        [
+         -48.93812222536566,
+         157.8829933739725,
+         -54.4919009765994,
+         -1.12450711321528,
+         -45.985391216889,
+         -7.275194513004386,
+         -0.06787732890287781
+        ],
+        [
+         -1.0498928032745927,
+         -54.4919009765994,
+         168.68698212706295,
+         -55.30932514124628,
+         -7.275194513086808,
+         -43.082353350718364,
+         -7.47831534213688
+        ],
+        [
+         -0.056927580076077317,
+         -1.12450711321528,
+         -55.30932514124628,
+         123.93721522052172,
+         -0.06787735267343341,
+         -7.478315765062596,
+         -59.900262268248
+        ],
+        [
+         -48.93812222534852,
+         -45.985391216889,
+         -7.275194513086808,
+         -0.06787735267343341,
+         157.88299337431675,
+         -54.491900970495664,
+         -1.1245070958226853
+        ],
+        [
+         -1.049892802956164,
+         -7.275194513004386,
+         -43.082353350718364,
+         -7.478315765062596,
+         -54.491900970495664,
+         168.68698223669412,
+         -55.309324834457605
+        ],
+        [
+         -0.056927577957010936,
+         -0.06787732890287781,
+         -7.47831534213688,
+         -59.900262268248,
+         -1.1245070958226853,
+         -55.309324834457605,
+         123.93721444752553
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.605478948949941e-14,
+       "max_rel_residual": 3.571920347820285e-15,
+       "mesh_sha256": "c6681c341bd1b44245fe8dcddde0c146a119f3646d7f8505fecc07d38e8fc6e9",
+       "wall_time_s": 0.36
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 71222,
+       "n_tets": 208896,
+       "n_dof": 71222,
+       "terminals": [
+        "a",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "l5"
+       ],
+       "g_siemens": [
+        [
+         99.94767592239432,
+         -48.85869064663263,
+         -1.0575680060246349,
+         -0.05757930884688665,
+         -48.85869064662779,
+         -1.0575680059449946,
+         -0.05757930831837644
+        ],
+        [
+         -48.85869064663263,
+         157.3189307436876,
+         -54.241016638745926,
+         -1.1303864683159786,
+         -45.73825039950104,
+         -7.281678287241683,
+         -0.06890830325265414
+        ],
+        [
+         -1.0575680060246349,
+         -54.241016638745926,
+         167.99076430707794,
+         -55.06343220640698,
+         -7.281678287262613,
+         -42.86002574241705,
+         -7.487043426223855
+        ],
+        [
+         -0.05757930884688665,
+         -1.1303864683159786,
+         -55.06343220640698,
+         123.45625876349489,
+         -0.06890830914660893,
+         -7.487043530612511,
+         -59.6489089401659
+        ],
+        [
+         -48.85869064662779,
+         -45.73825039950104,
+         -7.281678287262613,
+         -0.06890830914660893,
+         157.3189307437778,
+         -54.24101663723007,
+         -1.1303864640064276
+        ],
+        [
+         -1.0575680059449946,
+         -7.281678287241683,
+         -42.86002574241705,
+         -7.487043530612511,
+         -54.24101663723007,
+         167.99076433419256,
+         -55.06343213074698
+        ],
+        [
+         -0.05757930831837644,
+         -0.06890830325265414,
+         -7.487043426223855,
+         -59.6489089401659,
+         -1.1303864640064276,
+         -55.06343213074698,
+         123.45625857271261
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.0625158298621737e-14,
+       "max_rel_residual": 4.393085016481464e-15,
+       "mesh_sha256": "4b1e531e34ccc1f116a8a1209730fd8d20b8659466c700ba5559c42e8ca3ac93",
+       "wall_time_s": 1.85
+      }
+     ]
+    },
+    {
+     "name": "barrel",
+     "description": "one of the six equal barrels",
+     "shape": "rectangle",
+     "extent": [
+      23.0,
+      2.0,
+      25.0,
+      4.0
+     ],
+     "height": 1.0,
+     "sigma_s_m": 5000000.0,
+     "terminals": [
+      {
+       "name": "lower_landing",
+       "segments": [
+        [
+         23.0,
+         2.0,
+         25.0,
+         2.0
+        ],
+        [
+         25.0,
+         2.0,
+         25.0,
+         4.0
+        ],
+        [
+         25.0,
+         4.0,
+         23.0,
+         4.0
+        ],
+        [
+         23.0,
+         4.0,
+         23.0,
+         2.0
+        ]
+       ],
+       "plane": "z0"
+      },
+      {
+       "name": "upper_landing",
+       "segments": [
+        [
+         23.0,
+         2.0,
+         25.0,
+         2.0
+        ],
+        [
+         25.0,
+         2.0,
+         25.0,
+         4.0
+        ],
+        [
+         25.0,
+         4.0,
+         23.0,
+         4.0
+        ],
+        [
+         23.0,
+         4.0,
+         23.0,
+         2.0
+        ]
+       ],
+       "plane": "z1"
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 18,
+       "n_tets": 24,
+       "n_dof": 18,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         20.0,
+         -20.0
+        ],
+        [
+         -20.0,
+         20.0
+        ]
+       ],
+       "resistance_ohm": 0.05,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "14cc528599e0149d985f1bbfd8b4e8f429f156618d2e2c461a0b949d5162f3eb",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 50,
+       "n_tets": 96,
+       "n_dof": 50,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         20.0,
+         -20.0
+        ],
+        [
+         -20.0,
+         20.0
+        ]
+       ],
+       "resistance_ohm": 0.05,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "d2137c8de611349148e52740fd3ec616e40e098b16da83af0bffb07f4ba2a61e",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 162,
+       "n_tets": 384,
+       "n_dof": 162,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         20.000000000000004,
+         -20.000000000000004
+        ],
+        [
+         -20.000000000000004,
+         20.000000000000004
+        ]
+       ],
+       "resistance_ohm": 0.04999999999999999,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "bd829676070d9e7941c8364458debc71293ad2be556bb825eb4762de8aedd0c7",
+       "wall_time_s": 0.0
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 578,
+       "n_tets": 1536,
+       "n_dof": 578,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         20.00000000000001,
+         -20.00000000000001
+        ],
+        [
+         -20.00000000000001,
+         20.00000000000001
+        ]
+       ],
+       "resistance_ohm": 0.049999999999999975,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "4052483418ae0b275fe1b3aeb91c5a75ef9abfea88312d9a116ee8b19528cc6d",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 2178,
+       "n_tets": 6144,
+       "n_dof": 2178,
+       "terminals": [
+        "lower_landing",
+        "upper_landing"
+       ],
+       "g_siemens": [
+        [
+         20.000000000000046,
+         -20.000000000000046
+        ],
+        [
+         -20.000000000000046,
+         20.000000000000046
+        ]
+       ],
+       "resistance_ohm": 0.049999999999999885,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 0.0,
+       "max_rel_residual": 0.0,
+       "mesh_sha256": "5f4b99acffe0d77fd378a5ff6619d6b50cd1c3c246fb0a3e8be79b3d4c01f3ef",
+       "wall_time_s": 0.03
+      }
+     ]
+    },
+    {
+     "name": "upper",
+     "description": "the upper sheet: the six landings and terminal b",
+     "shape": "rectangle",
+     "extent": [
+      22.0,
+      0.0,
+      34.0,
+      16.0
+     ],
+     "holes": [
+      [
+       23.0,
+       2.0,
+       25.0,
+       4.0
+      ],
+      [
+       27.0,
+       2.0,
+       29.0,
+       4.0
+      ],
+      [
+       31.0,
+       2.0,
+       33.0,
+       4.0
+      ],
+      [
+       23.0,
+       6.0,
+       25.0,
+       8.0
+      ],
+      [
+       27.0,
+       6.0,
+       29.0,
+       8.0
+      ],
+      [
+       31.0,
+       6.0,
+       33.0,
+       8.0
+      ]
+     ],
+     "terminals": [
+      {
+       "name": "u0",
+       "segments": [
+        [
+         23.0,
+         2.0,
+         25.0,
+         2.0
+        ],
+        [
+         25.0,
+         2.0,
+         25.0,
+         4.0
+        ],
+        [
+         25.0,
+         4.0,
+         23.0,
+         4.0
+        ],
+        [
+         23.0,
+         4.0,
+         23.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "u1",
+       "segments": [
+        [
+         27.0,
+         2.0,
+         29.0,
+         2.0
+        ],
+        [
+         29.0,
+         2.0,
+         29.0,
+         4.0
+        ],
+        [
+         29.0,
+         4.0,
+         27.0,
+         4.0
+        ],
+        [
+         27.0,
+         4.0,
+         27.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "u2",
+       "segments": [
+        [
+         31.0,
+         2.0,
+         33.0,
+         2.0
+        ],
+        [
+         33.0,
+         2.0,
+         33.0,
+         4.0
+        ],
+        [
+         33.0,
+         4.0,
+         31.0,
+         4.0
+        ],
+        [
+         31.0,
+         4.0,
+         31.0,
+         2.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "u3",
+       "segments": [
+        [
+         23.0,
+         6.0,
+         25.0,
+         6.0
+        ],
+        [
+         25.0,
+         6.0,
+         25.0,
+         8.0
+        ],
+        [
+         25.0,
+         8.0,
+         23.0,
+         8.0
+        ],
+        [
+         23.0,
+         8.0,
+         23.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "u4",
+       "segments": [
+        [
+         27.0,
+         6.0,
+         29.0,
+         6.0
+        ],
+        [
+         29.0,
+         6.0,
+         29.0,
+         8.0
+        ],
+        [
+         29.0,
+         8.0,
+         27.0,
+         8.0
+        ],
+        [
+         27.0,
+         8.0,
+         27.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "u5",
+       "segments": [
+        [
+         31.0,
+         6.0,
+         33.0,
+         6.0
+        ],
+        [
+         33.0,
+         6.0,
+         33.0,
+         8.0
+        ],
+        [
+         33.0,
+         8.0,
+         31.0,
+         8.0
+        ],
+        [
+         31.0,
+         8.0,
+         31.0,
+         6.0
+        ]
+       ],
+       "plane": null
+      },
+      {
+       "name": "b",
+       "segments": [
+        [
+         22.0,
+         16.0,
+         34.0,
+         16.0
+        ]
+       ],
+       "plane": null
+      }
+     ],
+     "runs": [
+      {
+       "mesh": "coarse",
+       "cells_per_um": 1,
+       "n_nodes": 430,
+       "n_tets": 1008,
+       "n_dof": 430,
+       "terminals": [
+        "u0",
+        "u1",
+        "u2",
+        "u3",
+        "u4",
+        "u5",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         125.46877253888455,
+         -62.258307594813104,
+         -1.0255464724631025,
+         -56.03465305688242,
+         -6.059991393672876,
+         -0.04820072696363775,
+         -0.042073294089654545
+        ],
+        [
+         -62.258307594813104,
+         186.716477187715,
+         -62.25801671919065,
+         -6.059947051158015,
+         -50.038660956217385,
+         -6.059925937341082,
+         -0.04161892899500489
+        ],
+        [
+         -1.0255464724631025,
+         -62.25801671919065,
+         125.46850275226221,
+         -0.048201915159679344,
+         -6.0599904226220715,
+         -56.03467389112975,
+         -0.04207333169692481
+        ],
+        [
+         -56.03465305688242,
+         -6.059947051158015,
+         -0.048201915159679344,
+         141.47064229560138,
+         -60.57398223259353,
+         -2.2862233426138543,
+         -16.467634697193965
+        ],
+        [
+         -6.059991393672876,
+         -50.038660956217385,
+         -6.0599904226220715,
+         -60.57398223259353,
+         199.77598319874542,
+         -60.57398216176135,
+         -16.469376031877825
+        ],
+        [
+         -0.04820072696363775,
+         -6.059925937341082,
+         -56.03467389112975,
+         -2.2862233426138543,
+         -60.57398216176135,
+         141.47064075962166,
+         -16.467634699811683
+        ],
+        [
+         -0.042073294089654545,
+         -0.04161892899500489,
+         -0.04207333169692481,
+         -16.467634697193965,
+         -16.469376031877825,
+         -16.467634699811683,
+         49.530410983665035
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.198772397236166e-15,
+       "max_rel_residual": 4.53844292040825e-15,
+       "mesh_sha256": "9bcdfbd3909fdebb5fb9705f5785727374569eec90c75b80df997afa4b891095",
+       "wall_time_s": 0.01
+      },
+      {
+       "mesh": "medium",
+       "cells_per_um": 2,
+       "n_nodes": 1542,
+       "n_tets": 4032,
+       "n_dof": 1542,
+       "terminals": [
+        "u0",
+        "u1",
+        "u2",
+        "u3",
+        "u4",
+        "u5",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         118.30412554625168,
+         -57.715535626851256,
+         -1.1312676108857602,
+         -52.258636696607965,
+         -7.092626989422237,
+         -0.05682224613565826,
+         -0.04923637634894383
+        ],
+        [
+         -57.715535626851256,
+         174.89330364142862,
+         -57.71546300325126,
+         -7.092607828026181,
+         -45.22806647531417,
+         -7.092604361543818,
+         -0.04902634644234393
+        ],
+        [
+         -1.1312676108857602,
+         -57.71546300325126,
+         118.304056290554,
+         -0.05682242289459437,
+         -7.092626681559152,
+         -52.25864019119619,
+         -0.049236380766593354
+        ],
+        [
+         -52.258636696607965,
+         -7.092607828026181,
+         -0.05682242289459437,
+         133.74734334899088,
+         -55.619541470282904,
+         -2.35868809254577,
+         -16.361046838633094
+        ],
+        [
+         -7.092626989422237,
+         -45.22806647531417,
+         -7.092626681559152,
+         -55.619541470282904,
+         187.01410571168208,
+         -55.61954145551825,
+         -16.361702639586117
+        ],
+        [
+         -0.05682224613565826,
+         -7.092604361543818,
+         -52.25864019119619,
+         -2.35868809254577,
+         -55.61954145551825,
+         133.74734318576733,
+         -16.361046838828088
+        ],
+        [
+         -0.04923637634894383,
+         -0.04902634644234393,
+         -0.049236380766593354,
+         -16.361046838633094,
+         -16.361702639586117,
+         -16.361046838828088,
+         49.23129542060506
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 4.093526279317991e-15,
+       "max_rel_residual": 3.161627298991595e-15,
+       "mesh_sha256": "ff9b7f1ce1cf038903faac845103916f32c32e2911cd696b20371bb4250bffbc",
+       "wall_time_s": 0.03
+      },
+      {
+       "mesh": "fine",
+       "cells_per_um": 4,
+       "n_nodes": 5782,
+       "n_tets": 16128,
+       "n_dof": 5782,
+       "terminals": [
+        "u0",
+        "u1",
+        "u2",
+        "u3",
+        "u4",
+        "u5",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         115.45832925001982,
+         -56.07722238958171,
+         -1.1695660074538439,
+         -50.83674441611337,
+         -7.2622056688732215,
+         -0.06025624941722494,
+         -0.05233451857999892
+        ],
+        [
+         -56.07722238958171,
+         170.36741878756067,
+         -56.07720566432177,
+         -7.26219959635847,
+         -43.63632831536148,
+         -7.262198881619311,
+         -0.05226394031731095
+        ],
+        [
+         -1.1695660074538439,
+         -56.07720566432177,
+         115.45831320843175,
+         -0.06025628516033004,
+         -7.262205592008801,
+         -50.83674514001773,
+         -0.05233451946858381
+        ],
+        [
+         -50.83674441611337,
+         -7.26219959635847,
+         -0.06025628516033004,
+         130.71114636235467,
+         -53.866881667750754,
+         -2.375738845648572,
+         -16.309325551323347
+        ],
+        [
+         -7.2622056688732215,
+         -43.63632831536148,
+         -7.262205592008801,
+         -53.866881667750754,
+         182.2040320287155,
+         -53.86688166445032,
+         -16.30952912026977
+        ],
+        [
+         -0.06025624941722494,
+         -7.262198881619311,
+         -50.83674514001773,
+         -2.375738845648572,
+         -53.86688166445032,
+         130.71114633251165,
+         -16.309325551357905
+        ],
+        [
+         -0.05233451857999892,
+         -0.05226394031731095,
+         -0.05233451946858381,
+         -16.309325551323347,
+         -16.30952912026977,
+         -16.309325551357905,
+         49.085113201317256
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 6.830505320146124e-15,
+       "max_rel_residual": 2.5754505911578876e-15,
+       "mesh_sha256": "8ca7837ba023081086fa5dc43b3a91e3802cba99a35e9f49df5cd1470d9dd3e0",
+       "wall_time_s": 0.1
+      },
+      {
+       "mesh": "finer",
+       "cells_per_um": 8,
+       "n_nodes": 22326,
+       "n_tets": 64512,
+       "n_dof": 22326,
+       "terminals": [
+        "u0",
+        "u1",
+        "u2",
+        "u3",
+        "u4",
+        "u5",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         114.3327636196464,
+         -55.450836442902514,
+         -1.1853300629913268,
+         -50.28508793387571,
+         -7.295220145858823,
+         -0.06216579448082141,
+         -0.05412323953731538
+        ],
+        [
+         -55.450836442902514,
+         168.598648805464,
+         -55.45083243359654,
+         -7.295218506108289,
+         -43.05243942415738,
+         -7.295218337358807,
+         -0.05410366133609974
+        ],
+        [
+         -1.1853300629913268,
+         -55.45083243359654,
+         114.33275977094497,
+         -0.06216580291448147,
+         -7.295220126747659,
+         -50.28508810494355,
+         -0.05412323975022884
+        ],
+        [
+         -50.28508793387571,
+         -7.295218506108289,
+         -0.06216580291448147,
+         129.51396597071033,
+         -53.2033312173616,
+         -2.3813976476926335,
+         -16.286764862758176
+        ],
+        [
+         -7.295220145858823,
+         -43.05243942415738,
+         -7.295220126747659,
+         -53.2033312173616,
+         180.33636209928815,
+         -53.203331216554204,
+         -16.286819968607073
+        ],
+        [
+         -0.06216579448082141,
+         -7.295218337358807,
+         -50.28508810494355,
+         -2.3813976476926335,
+         -53.203331216554204,
+         129.51396596379607,
+         -16.28676486276607
+        ],
+        [
+         -0.05412323953731538,
+         -0.05410366133609974,
+         -0.05412323975022884,
+         -16.286764862758176,
+         -16.286819968607073,
+         -16.28676486276607,
+         49.02269983475512
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.5923590264345972e-14,
+       "max_rel_residual": 4.211019879531652e-15,
+       "mesh_sha256": "841f03bf7d3333a12d2954309ba9f3fc190c8c6497c99c02e19c2e59d0c25322",
+       "wall_time_s": 0.42
+      },
+      {
+       "mesh": "finest",
+       "cells_per_um": 16,
+       "n_nodes": 87670,
+       "n_tets": 258048,
+       "n_dof": 87670,
+       "terminals": [
+        "u0",
+        "u1",
+        "u2",
+        "u3",
+        "u4",
+        "u5",
+        "b"
+       ],
+       "g_siemens": [
+        [
+         113.8871161073632,
+         -55.20634756665863,
+         -1.1919014034467617,
+         -50.06856625356932,
+         -7.302150784035703,
+         -0.06312183369085139,
+         -0.05502826596004937
+        ],
+        [
+         -55.20634756665863,
+         167.90165813144645,
+         -55.20634657675282,
+         -7.302150365674146,
+         -42.82964008276323,
+         -7.302150323938594,
+         -0.05502321566385907
+        ],
+        [
+         -1.1919014034467617,
+         -55.20634657675282,
+         113.8871151571158,
+         -0.06312183578016252,
+         -7.302150779239268,
+         -50.06856629588467,
+         -0.05502826601335285
+        ],
+        [
+         -50.06856625356932,
+         -7.302150365674146,
+         -0.06312183578016252,
+         129.04056743169332,
+         -52.94580279068902,
+         -2.3835723116355068,
+         -16.277353874348037
+        ],
+        [
+         -7.302150784035703,
+         -42.82964008276323,
+         -7.302150779239268,
+         -52.94580279068902,
+         179.6029151861388,
+         -52.94580279048492,
+         -16.2773679589317
+        ],
+        [
+         -0.06312183369085139,
+         -7.302150323938594,
+         -50.06856629588467,
+         -2.3835723116355068,
+         -52.94580279048492,
+         129.04056742998557,
+         -16.277353874350155
+        ],
+        [
+         -0.05502826596004937,
+         -0.05502321566385907,
+         -0.05502826601335285,
+         -16.277353874348037,
+         -16.2773679589317,
+         -16.277353874350155,
+         48.99715545526685
+        ]
+       ],
+       "resistance_ohm": null,
+       "max_rel_asymmetry": 0.0,
+       "max_rel_row_sum": 2.881255094288015e-14,
+       "max_rel_residual": 5.046760185188919e-15,
+       "mesh_sha256": "19df3fccee6558b8a32937cf1010d9b6301996667d95f72eb3c066aa016efc3d",
+       "wall_time_s": 2.18
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "taper",
+   "description": "a trace 24 um long, symmetric about y = 0, widening from 4 um to 10 um, with full-width end contacts a (x = 0) and b (x = 24)",
+   "shape": "band",
+   "lower": [
+    [
+     0.0,
+     -2.0
+    ],
+    [
+     24.0,
+     -5.0
+    ]
+   ],
+   "upper": [
+    [
+     0.0,
+     2.0
+    ],
+    [
+     24.0,
+     5.0
+    ]
+   ],
+   "across_um": 8.0,
+   "extent": [
+    0.0,
+    -5.0,
+    24.0,
+    5.0
+   ],
+   "holes": [],
+   "terminals": [
+    {
+     "name": "a",
+     "segments": [
+      [
+       0.0,
+       -2.0,
+       0.0,
+       2.0
+      ]
+     ],
+     "plane": null
+    },
+    {
+     "name": "b",
+     "segments": [
+      [
+       24.0,
+       -5.0,
+       24.0,
+       5.0
+      ]
+     ],
+     "plane": null
+    }
+   ],
+   "runs": [
+    {
+     "mesh": "coarse",
+     "cells_per_um": 1,
+     "n_nodes": 450,
+     "n_tets": 1152,
+     "n_dof": 450,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       9.053860362599078,
+       -9.053860362599075
+      ],
+      [
+       -9.053860362599075,
+       9.05386036259908
+      ]
+     ],
+     "resistance_ohm": 0.1104501240300697,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 6.171881632697005e-16,
+     "max_rel_residual": 1.1137646165598374e-14,
+     "mesh_sha256": "fffc345dd730174439e4b97291407f8b2d1bb4b1f9e307e3f0588ac4efd7fa0e",
+     "wall_time_s": 0.01
+    },
+    {
+     "mesh": "medium",
+     "cells_per_um": 2,
+     "n_nodes": 1666,
+     "n_tets": 4608,
+     "n_dof": 1666,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       9.051580404167618,
+       -9.05158040416763
+      ],
+      [
+       -9.05158040416763,
+       9.051580404167622
+      ]
+     ],
+     "resistance_ohm": 0.1104779447730001,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.4404684554990393e-15,
+     "max_rel_residual": 1.0145773355311929e-14,
+     "mesh_sha256": "a49aeb1e5e1130dcd406693ff31b98a1e5552b5f5ce4ef4c9277ab9c186a92be",
+     "wall_time_s": 0.03
+    },
+    {
+     "mesh": "fine",
+     "cells_per_um": 4,
+     "n_nodes": 6402,
+     "n_tets": 18432,
+     "n_dof": 6402,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       9.0509264371853,
+       -9.05092643718529
+      ],
+      [
+       -9.05092643718529,
+       9.050926437185275
+      ]
+     ],
+     "resistance_ohm": 0.11048592726282115,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.4405725353206509e-15,
+     "max_rel_residual": 9.428800847612921e-15,
+     "mesh_sha256": "ba655cc0ca4e8e1217126348e4e586accae965830eb3c6bc343210efb24e07bd",
+     "wall_time_s": 0.12
+    },
+    {
+     "mesh": "finer",
+     "cells_per_um": 8,
+     "n_nodes": 25090,
+     "n_tets": 73728,
+     "n_dof": 25090,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       9.050740622124005,
+       -9.050740622124033
+      ],
+      [
+       -9.050740622124033,
+       9.050740622124001
+      ]
+     ],
+     "resistance_ohm": 0.1104881955798798,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 3.4986051262504557e-15,
+     "max_rel_residual": 1.2709588317283998e-14,
+     "mesh_sha256": "4e4efa4e1ecd3b6540b6efe1c781041c92c437eb4bd6d4e0197fc0d8a795e914",
+     "wall_time_s": 0.52
+    },
+    {
+     "mesh": "finest",
+     "cells_per_um": 16,
+     "n_nodes": 99330,
+     "n_tets": 294912,
+     "n_dof": 99330,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       9.050688189488405,
+       -9.050688189488387
+      ],
+      [
+       -9.050688189488387,
+       9.05068818948836
+      ]
+     ],
+     "resistance_ohm": 0.11048883566239902,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.8812209130704286e-15,
+     "max_rel_residual": 1.8036901937762065e-14,
+     "mesh_sha256": "8ceeda644cf0d161352c0876158b3c7477a3627505952e97127846dc387c38f8",
+     "wall_time_s": 2.27
+    }
+   ]
+  },
+  {
+   "name": "oblique",
+   "description": "a trace of two horizontal leads 10 um long and 5 um wide joined by a segment rising 15 um over 20 um, at atan(3/4) = 36.87 degrees, 5 um tall and so 4 um wide, with full-width end contacts a (x = 0) and b (x = 40)",
+   "shape": "band",
+   "lower": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     10.0,
+     0.0
+    ],
+    [
+     30.0,
+     15.0
+    ],
+    [
+     40.0,
+     15.0
+    ]
+   ],
+   "upper": [
+    [
+     0.0,
+     5.0
+    ],
+    [
+     10.0,
+     5.0
+    ],
+    [
+     30.0,
+     20.0
+    ],
+    [
+     40.0,
+     20.0
+    ]
+   ],
+   "across_um": 5.0,
+   "extent": [
+    0.0,
+    0.0,
+    40.0,
+    20.0
+   ],
+   "holes": [],
+   "terminals": [
+    {
+     "name": "a",
+     "segments": [
+      [
+       0.0,
+       0.0,
+       0.0,
+       5.0
+      ]
+     ],
+     "plane": null
+    },
+    {
+     "name": "b",
+     "segments": [
+      [
+       40.0,
+       15.0,
+       40.0,
+       20.0
+      ]
+     ],
+     "plane": null
+    }
+   ],
+   "runs": [
+    {
+     "mesh": "coarse",
+     "cells_per_um": 1,
+     "n_nodes": 492,
+     "n_tets": 1200,
+     "n_dof": 492,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.3084118470806128,
+       -3.3084118470806114
+      ],
+      [
+       -3.3084118470806114,
+       3.3084118470806168
+      ]
+     ],
+     "resistance_ohm": 0.30225982925384987,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 1.5482577131094152e-15,
+     "max_rel_residual": 1.0523301602306283e-14,
+     "mesh_sha256": "4dd98a11b00e1c3ef0dbb081359f87240b86b956c3bb9e148e3372b70b4f5312",
+     "wall_time_s": 0.01
+    },
+    {
+     "mesh": "medium",
+     "cells_per_um": 2,
+     "n_nodes": 1782,
+     "n_tets": 4800,
+     "n_dof": 1782,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.3009939003929136,
+       -3.3009939003929225
+      ],
+      [
+       -3.3009939003929225,
+       3.30099390039293
+      ]
+     ],
+     "resistance_ohm": 0.3029390632563638,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.6802728892634216e-15,
+     "max_rel_residual": 8.898221141965525e-15,
+     "mesh_sha256": "6ce76486198e3ec5a18e75920571f935c1d09c93ceb7b6e35c7eb32564410f5b",
+     "wall_time_s": 0.03
+    },
+    {
+     "mesh": "fine",
+     "cells_per_um": 4,
+     "n_nodes": 6762,
+     "n_tets": 19200,
+     "n_dof": 6762,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.298554702407662,
+       -3.2985547024076483
+      ],
+      [
+       -3.2985547024076483,
+       3.298554702407659
+      ]
+     ],
+     "resistance_ohm": 0.3031630790509813,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 4.235139289651735e-15,
+     "max_rel_residual": 1.1740966099793945e-14,
+     "mesh_sha256": "67a3cf5da4924dce943d8fec941a8a7e5568a57945df9b75f343e7bbd51f9714",
+     "wall_time_s": 0.13
+    },
+    {
+     "mesh": "finer",
+     "cells_per_um": 8,
+     "n_nodes": 26322,
+     "n_tets": 76800,
+     "n_dof": 26322,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.297788933226382,
+       -3.2977889332263612
+      ],
+      [
+       -3.2977889332263612,
+       3.297788933226381
+      ]
+     ],
+     "resistance_ohm": 0.3032334755947079,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 6.3541840770104226e-15,
+     "max_rel_residual": 1.1956011295535135e-14,
+     "mesh_sha256": "991e9eb817c44a9a18f8562811912432d728d9d5293ed6321a1098d5b1a5dd46",
+     "wall_time_s": 0.46
+    },
+    {
+     "mesh": "finest",
+     "cells_per_um": 16,
+     "n_nodes": 103842,
+     "n_tets": 307200,
+     "n_dof": 103842,
+     "terminals": [
+      "a",
+      "b"
+     ],
+     "g_siemens": [
+      [
+       3.297552362019193,
+       -3.297552362019185
+      ],
+      [
+       -3.297552362019185,
+       3.29755236201926
+      ]
+     ],
+     "resistance_ohm": 0.3032552300057092,
+     "max_rel_asymmetry": 0.0,
+     "max_rel_row_sum": 2.2735489546748898e-14,
+     "max_rel_residual": 1.5363460578778792e-14,
+     "mesh_sha256": "42397813a5021f916b57b61d1ec37ef4801bd6ecc5fd1c110c0b9006c5dcfb76",
+     "wall_time_s": 2.13
+    }
+   ]
+  }
+ ]
+}

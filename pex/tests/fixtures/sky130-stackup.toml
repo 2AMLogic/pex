@@ -9,12 +9,19 @@
 #   permittivity of every film: the process stack diagram of "Criteria &
 #   Assumptions" (docs/rules/assumptions.rst, docs/_static/metal_stack.svg),
 #   which labels each level with its bottom elevation in micrometres over the
-#   substrate surface and each dielectric with its K. The elevations agree
-#   with the `height` stanza of the Magic tech file that open_pdks ships,
-#   which klayout-tools' `pdk_stackup_sky130` transcribes.
+#   substrate surface and each dielectric with its K.
 # * GDS layer and datatype: docs/rules/gds_layers.csv.
-# * Sheet resistance and cut resistance: docs/rules/rcx/resistance-values.tsv,
-#   its "mohms/sq" column read as milliohms.
+# * Sheet resistance, and the cut resistance of via to via4:
+#   docs/rules/rcx/resistance-values.tsv, its "mohms/sq" column read as
+#   milliohms.
+# * Cut resistance of mcon: not that table, which gives 152000, but the
+#   typical corner of SkyWater's SPICE models, google/skywater-pdk-libs-sky130_fd_pr
+#   at f62031a1be9aefe902d6d54cddd6f59b57627436 (Apache-2.0),
+#   models/r+c/res_typical__cap_typical.spice: rcl1 = 9.3 ohm (3.91 in
+#   res_low__cap_low, 18.61 in res_high__cap_high). It is the resistance of
+#   one cut: cells such as cap_vpp_06p8x06p1_m1m2m3_shieldl1m4 write an
+#   array of nmcon mcon cuts as r = {rcl1/nmcon}. The same files give the
+#   table's values for via to via4 (rcvia to rcvia4).
 # * Cut width: docs/rules/periphery-rules.rst, rules ct.1, via.1a, via2.1a,
 #   via3.1 and via4.1.
 #
@@ -45,6 +52,11 @@
 # * The substrate is a ground plane at z = 0, not the conducting silicon of
 #   the process; nothing below z = 0 is modelled.
 # * No etch bias is published for any layer; every layer writes 0.0.
+# * met5 is drawn as the diagram has it, across the face between TOPNIT and
+#   TOPOX at 5.7488; every other conductor lies inside one slab. The mesher of
+#   `pex::capacitance` does not cut a wall panel at a face, so the stratified
+#   solve refuses a met5 wire on this stack (`CrossesInterface`). No film is
+#   moved to hide that.
 #
 # The aluminium variant sky130A is transcribed. sky130B moves met2 and above
 # up by 0.295 µm for its ReRAM, and the metal layer met5 is the 1.26 µm one;
@@ -64,7 +76,7 @@
 
 #          layer  bottom  thickness  GDS      sheet     cut
 # li1       67/20   0.9361  0.10       TiN       12.8
-# mcon      67/44   1.1111  0.265      W          152
+# mcon      67/44   1.1111  0.265      W          9.3
 # met1      68/20   1.3761  0.36       Al        0.125
 # via       68/44   1.7361  0.27       W          4.5
 # met2      69/20   2.0061  0.36       Al        0.125
@@ -182,7 +194,7 @@ etch_bias_um = 0.0
 [[vias]]
 lower = "li1"
 upper = "met1"
-resistance_per_cut_ohm = 152.0
+resistance_per_cut_ohm = 9.3
 cut_width_um = 0.17
 
 [[vias]]

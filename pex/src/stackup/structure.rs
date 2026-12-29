@@ -13,7 +13,10 @@
 //! loaded by either loader. The reader checks its conductors and vias by the
 //! loaders' own rules all the same, since a [`Stackup`] can also be built
 //! directly, and refuses a table that writes dielectrics: the stack is
-//! described in one place. What is over the stack and what is under it are
+//! described in one place. The temperature coefficients of its layers and
+//! its reference temperature, if any, are kept as written, for
+//! [`Stackup::at_temperature`](crate::stackup::Stackup::at_temperature) to
+//! apply as from any stackup. What is over the stack and what is under it are
 //! read from nowhere: the permittivity over the stack and the backside stay
 //! arguments of
 //! [`StratifiedMedium::new`](crate::capacitance::stratified::StratifiedMedium::new).
@@ -98,8 +101,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use super::{
-    check_all, checked_conductor, checked_via, index_conductors, ConductorLayer, DielectricLayer,
-    RawConductor, RawVia, Stackup, StackupError, ViaLayer,
+    check_all, checked_conductor, checked_via, index_conductors, DielectricLayer, RawConductor,
+    RawVia, Stackup, StackupError,
 };
 
 /// Metres per micrometre: the unit of every length in a [`Stackup`].
@@ -242,8 +245,9 @@ impl Stackup {
     ///
     /// `process_table` is a stackup document whose `dielectrics` is empty,
     /// loaded by [`Stackup::from_toml`] or [`Stackup::from_json`]; its
-    /// `conductors` and `vias` are kept as they are, checked again by the
-    /// loaders' rules. `cut_off_depth_um` is the depth `d` of R2 in
+    /// `conductors` and `vias` are kept as they are, temperature
+    /// coefficients included, checked again by the loaders' rules, and so
+    /// is its `reference_temperature_c`. `cut_off_depth_um` is the depth `d` of R2 in
     /// micrometres, which the file's open bottom layer, if any, is cut off
     /// at: that layer becomes the lowest slab, from `-d` to `0`. It is
     /// required when the first layer leaves `thickness` out, and ignored
@@ -286,12 +290,11 @@ impl Stackup {
             .ok_or(StructureError::NoLayers)?;
         let (dielectrics, non_conducting_material_layers) =
             dielectrics(layers, length_unit_m, cut_off_depth_um)?;
-        let (conductors, vias) = checked_process_table(process_table)?;
+        let process = checked_process_table(process_table)?;
         Ok(StructureStackup {
             stackup: Stackup {
                 dielectrics,
-                conductors,
-                vias,
+                ..process
             },
             non_conducting_material_layers,
         })
@@ -464,12 +467,10 @@ fn material<'a>(
     }
 }
 
-/// The conductors and vias of the process table, checked by the loaders'
-/// rules as though they had just been read, from a table without
-/// dielectrics.
-fn checked_process_table(
-    table: &Stackup,
-) -> Result<(Vec<ConductorLayer>, Vec<ViaLayer>), StructureError> {
+/// The process table without its dielectrics, checked by the loaders'
+/// rules as though it had just been read: its conductors, its vias and
+/// its reference temperature.
+fn checked_process_table(table: &Stackup) -> Result<Stackup, StructureError> {
     if !table.dielectrics.is_empty() {
         return Err(StructureError::ProcessTableHasDielectrics);
     }
@@ -485,6 +486,8 @@ fn checked_process_table(
                 thickness_um: conductor.thickness_um,
                 sheet_resistance_ohm_per_sq: conductor.sheet_resistance_ohm_per_sq,
                 etch_bias_um: conductor.etch_bias_um,
+                tc1: conductor.tc1_per_k,
+                tc2: conductor.tc2_per_k2,
             })
             .collect(),
         checked_conductor,
@@ -500,12 +503,28 @@ fn checked_process_table(
                 upper: via.upper.clone(),
                 resistance_per_cut_ohm: via.resistance_per_cut_ohm,
                 cut_width_um: via.cut_width_um,
+                tc1: via.tc1_per_k,
+                tc2: via.tc2_per_k2,
             })
             .collect(),
         |index, raw| checked_via(&first_by_name, index, raw),
     )
     .map_err(StructureError::ProcessTable)?;
-    Ok((conductors, vias))
+    let reference_temperature_c = match table.reference_temperature_c {
+        None => None,
+        Some(value) if value.is_finite() => Some(value),
+        Some(value) => {
+            return Err(StructureError::ProcessTable(
+                StackupError::NonFiniteReferenceTemperature(value),
+            ));
+        }
+    };
+    Ok(Stackup {
+        dielectrics: Vec::new(),
+        conductors,
+        vias,
+        reference_temperature_c,
+    })
 }
 
 /// The refusal about the layer of `name`.
@@ -666,7 +685,7 @@ impl std::error::Error for StructureError {}
 mod tests {
     use super::*;
     use crate::capacitance::stratified::{Backside, StratifiedMedium};
-    use crate::stackup::LayerKind;
+    use crate::stackup::{ConductorLayer, LayerKind, ViaLayer};
     use serde_json::json;
 
     /// The example of the design note: silicon of ε_r 11.9 conducting at
@@ -713,6 +732,7 @@ mod tests {
             dielectrics: vec![],
             conductors: vec![],
             vias: vec![],
+            reference_temperature_c: None,
         }
     }
 
@@ -972,17 +992,22 @@ cut_width_um = 0.2
             thickness_um,
             sheet_resistance_ohm_per_sq: 0.1,
             etch_bias_um: 0.0,
+            tc1_per_k: None,
+            tc2_per_k2: None,
         };
         let via = |lower: &str, upper: &str, cut_width_um: f64| ViaLayer {
             lower: lower.to_owned(),
             upper: upper.to_owned(),
             resistance_per_cut_ohm: 5.0,
             cut_width_um,
+            tc1_per_k: None,
+            tc2_per_k2: None,
         };
         let table = |conductors: Vec<ConductorLayer>, vias: Vec<ViaLayer>| Stackup {
             dielectrics: vec![],
             conductors,
             vias,
+            reference_temperature_c: None,
         };
         let cases: [(Stackup, StackupError); 5] = [
             (
@@ -1057,6 +1082,100 @@ cut_width_um = 0.2
             Err(StructureError::Parse { .. })
         ));
         assert!(Stackup::from_structure_file(FILE, &empty_table(), Some(4.0)).is_ok());
+    }
+
+    #[test]
+    fn r3_the_temperature_coefficients_of_the_process_table_are_kept() {
+        // A table with a reference temperature and a coefficient on every
+        // layer, in TOML: kept as written, and scaled from the stackup
+        // read as from the table itself.
+        let table = Stackup::from_toml(
+            r#"
+dielectrics = []
+reference_temperature_c = 25.0
+
+[[conductors]]
+name = "M1"
+gds_layer = 68
+gds_datatype = 20
+z_bottom_um = 1.0
+thickness_um = 0.3
+sheet_resistance_ohm_per_sq = 0.1
+etch_bias_um = -0.01
+tc1 = 0.0033
+tc2 = 0.000001
+
+[[conductors]]
+name = "M2"
+gds_layer = 69
+gds_datatype = 20
+z_bottom_um = 2.0
+thickness_um = 0.4
+sheet_resistance_ohm_per_sq = 0.05
+etch_bias_um = 0.0
+tc2 = -0.000002
+
+[[vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 5.0
+cut_width_um = 0.2
+tc1 = 0.0005
+"#,
+        )
+        .unwrap();
+        let read = Stackup::from_structure_file(FILE, &table, Some(4.0))
+            .unwrap()
+            .stackup;
+        assert_eq!(read.conductors, table.conductors);
+        assert_eq!(read.vias, table.vias);
+        assert_eq!(read.reference_temperature_c, Some(25.0));
+        assert_eq!(read.conductors[0].tc1_per_k, Some(0.0033));
+        assert_eq!(read.vias[0].tc1_per_k, Some(0.0005));
+        let (hot, from_table) = (
+            read.at_temperature(125.0).unwrap(),
+            table.at_temperature(125.0).unwrap(),
+        );
+        assert_eq!(hot.conductors, from_table.conductors);
+        assert_eq!(hot.vias, from_table.vias);
+        assert_eq!(hot.conductors[0].sheet_resistance_ohm_per_sq, 0.1 * 1.34);
+        assert_eq!(hot.vias[0].resistance_per_cut_ohm, 5.25);
+        // A table without them reads without them.
+        assert_eq!(
+            Stackup::from_structure_file(FILE, &process_table(), Some(4.0))
+                .unwrap()
+                .stackup
+                .reference_temperature_c,
+            None
+        );
+        // One built directly is held to the loaders' rules for them too.
+        let nan_reference = Stackup {
+            reference_temperature_c: Some(f64::NAN),
+            ..process_table()
+        };
+        assert!(matches!(
+            Stackup::from_structure_file(FILE, &nan_reference, Some(4.0)),
+            Err(StructureError::ProcessTable(
+                StackupError::NonFiniteReferenceTemperature(value)
+            )) if value.is_nan()
+        ));
+        let mut infinite = process_table();
+        infinite.conductors[0].tc1_per_k = Some(f64::INFINITY);
+        infinite.vias[0].tc2_per_k2 = Some(f64::NEG_INFINITY);
+        assert_eq!(
+            Stackup::from_structure_file(FILE, &infinite, Some(4.0)),
+            Err(StructureError::ProcessTable(StackupError::NonFinite {
+                kind: LayerKind::Conductor,
+                index: 0,
+                field: "tc1",
+                value: f64::INFINITY,
+            }))
+        );
+        let error = Stackup::from_structure_file(FILE, &nan_reference, Some(4.0)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid process table: `reference_temperature_c` must be finite, got NaN"
+        );
     }
 
     #[test]

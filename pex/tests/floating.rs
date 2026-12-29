@@ -27,11 +27,11 @@ use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, solve_windowed, solve_windowed_stratified,
     Backside, Boundary, Geometry, Maxwell, Medium, MeshControl, Panel, PanelMesh, Shape,
     SolveControl, SolveError, StratifiedMedium, Surface, SurfaceConvention, WindowControl,
-    WindowError, EPSILON_0,
+    WindowError, Windowed, EPSILON_0,
 };
 use pex::layout::{Direction, Layout, Pin, PinKind};
 use pex::pipeline::{Code, Dielectric, Options, Solve};
-use pex::rc::{extract, extract_windowed, Net};
+use pex::rc::{extract, extract_windowed, extract_windowed_stratified, Net};
 use pex::resistance::{Conductor, MeshControl as SheetControl, Point, Solver, Terminal};
 use pex::stackup::{DielectricLayer, Stackup};
 use pex::verify;
@@ -202,6 +202,7 @@ fn the_elimination_meets_the_potential_tolerance_or_says_it_does_not() {
     let whole = WindowControl {
         halo_um: f64::INFINITY,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     for (side_um, gap_nm, tolerance) in [
         (400.0, 500.0, 1e-14),
@@ -297,6 +298,7 @@ fn the_elimination_leaves_no_charge_or_says_it_cannot() {
     let whole = WindowControl {
         halo_um: f64::INFINITY,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     match solve_windowed(&panels, &medium, &whole, &control) {
         Ok(windowed) => meets(windowed.matrix[0][0]),
@@ -899,7 +901,8 @@ fn a_floating_conductor_the_mesh_cannot_name_is_refused() {
             &ground(),
             &WindowControl {
                 halo_um: 1.0,
-                section_um: 1.0
+                section_um: 1.0,
+                threads: 1,
             },
             &control()
         )
@@ -920,7 +923,8 @@ fn a_floating_conductor_the_mesh_cannot_name_is_refused() {
             &ground(),
             &WindowControl {
                 halo_um: 1.0,
-                section_um: 1.0
+                section_um: 1.0,
+                threads: 1,
             },
             &control()
         ),
@@ -1011,6 +1015,7 @@ fn hand_mesh(floating: bool) -> (PanelMesh, Stackup) {
         ],
         conductors: vec![],
         vias: vec![],
+        reference_temperature_c: None,
     };
     (mesh, stack)
 }
@@ -1126,6 +1131,7 @@ fn window_errors_name_the_section_owner_and_the_input_excitation() {
     let window = WindowControl {
         halo_um: 1.5,
         section_um: 2.5,
+        threads: 1,
     };
     let strict = SolveControl {
         potential_tolerance: 1e-24,
@@ -1208,10 +1214,12 @@ fn the_windowed_solve_converges_to_the_dense_one_as_the_halo_grows() {
     let whole = |halo_um: f64| WindowControl {
         halo_um,
         section_um: f64::INFINITY,
+        threads: 1,
     };
     let in_sections = |halo_um: f64| WindowControl {
         halo_um,
         section_um: 2.5,
+        threads: 1,
     };
     // Every window whole: the dense matrix within 1e-9, no fill cut.
     for window in [whole(f64::INFINITY), in_sections(f64::INFINITY)] {
@@ -1320,6 +1328,229 @@ fn the_windowed_solve_converges_to_the_dense_one_as_the_halo_grows() {
     assert!(windowed_error(&result.matrix, &dense.matrix) <= WINDOWED_RTOL);
 }
 
+/// `b` is `a` bit for bit, the threads it was solved on apart: every
+/// figure of the solve and every conductor it names.
+fn same_solve(a: &Windowed, b: &Windowed) {
+    assert_eq!(a.conductors, b.conductors);
+    assert_eq!(a.matrix, b.matrix);
+    assert_eq!(a.asymmetry, b.asymmetry);
+    assert_eq!(a.dropped, b.dropped);
+    assert_eq!(a.cut_floating, b.cut_floating);
+    assert_eq!(
+        (a.windows, a.largest_window, a.complete),
+        (b.windows, b.largest_window, b.complete)
+    );
+}
+
+/// The elements of `network` in order, with the exact bits of each value.
+fn bits(network: &pex::reduce::Network) -> Vec<(u64, String, Option<String>)> {
+    network
+        .elements()
+        .iter()
+        .map(|e| (e.kind.value().to_bits(), e.a.clone(), e.b.clone()))
+        .collect()
+}
+
+/// The resistance sheet of wire `id` of the fill pattern, 40 by 0.5 µm
+/// with its bottom edge at `y`, in cells of 0.5 µm with full-width end
+/// contacts `<id>_in` and `<id>_out`.
+fn wire_sheet(id: &str, y: f64) -> pex::resistance::Extraction {
+    pex::resistance::extract(
+        &Conductor {
+            sheet_resistance: 0.1,
+            outline: rect(0.0, y, 40.0, y + 0.5),
+            holes: Vec::new(),
+            terminals: vec![
+                Terminal::edge(
+                    format!("{id}_in"),
+                    Point::new(0, dbu(y)),
+                    Point::new(0, dbu(y + 0.5)),
+                ),
+                Terminal::edge(
+                    format!("{id}_out"),
+                    Point::new(40_000, dbu(y + 0.5)),
+                    Point::new(40_000, dbu(y)),
+                ),
+            ],
+        },
+        &SheetControl {
+            max_cell: 500.0,
+            regions: Vec::new(),
+        },
+        &Solver::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_solve_and_the_network_are_the_same_bits_on_every_thread_count() {
+    // The fill pattern in sections of 2.5 µm at a halo of 1 µm: 32
+    // windows, every square of fill cut by the edge of a window, and the
+    // pair of the wires dropped, 1.5 µm apart; the conductors `a`, `b` and
+    // twenty that float.
+    let panels = fill_pattern(false);
+    let window = |threads| WindowControl {
+        halo_um: 1.0,
+        section_um: 2.5,
+        threads,
+    };
+    let control = control();
+    let one = solve_windowed(&panels, &ground(), &window(1), &control).unwrap();
+    assert_eq!(one.windows, 32);
+    assert!(!one.complete);
+    assert_eq!(one.dropped, [[0, 1]]);
+    assert!(!one.cut_floating.is_empty() && one.cut_floating.is_sorted());
+    eprintln!(
+        "halo 1 µm in sections of 2.5 µm: {} squares cut",
+        one.cut_floating.len()
+    );
+    assert!(one.asymmetry.is_none());
+    // Zero is one; two and eight threads give the same bits.
+    for threads in [0, 2, 8] {
+        let other = solve_windowed(&panels, &ground(), &window(threads), &control).unwrap();
+        same_solve(&other, &one);
+    }
+    // In dielectric slabs too, with the stratified kernel per thread.
+    let stack = Stackup::from_toml(&STACKUP.replace(
+        "thickness_um = 0.5\nepsilon_r = 3.9",
+        "thickness_um = 1.0\nepsilon_r = 3.9",
+    ))
+    .unwrap();
+    let medium = StratifiedMedium::new(&stack, 1.0, Backside::Ground).unwrap();
+    let one = solve_windowed_stratified(&panels, &medium, &window(1), &control).unwrap();
+    assert_eq!(one.windows, 32);
+    assert!(!one.cut_floating.is_empty());
+    for threads in [0, 2, 8] {
+        let other =
+            solve_windowed_stratified(&panels, &medium, &window(threads), &control).unwrap();
+        same_solve(&other, &one);
+    }
+    // The charges given to the RC join, and the network they build, are
+    // the same bits: the join is fed in the order of the sections on the
+    // calling thread, whatever thread solved a window.
+    let sheets = [wire_sheet("a", 0.0), wire_sheet("b", 2.0)];
+    let ids = ["a", "b"];
+    let nets: Vec<Net> = ids
+        .iter()
+        .zip(&sheets)
+        .map(|(id, sheet)| Net {
+            conductor: id,
+            sheet,
+        })
+        .collect();
+    for (name, stratified) in [("homogeneous", false), ("stratified", true)] {
+        let join = |threads: usize| {
+            if stratified {
+                extract_windowed_stratified(
+                    &nets,
+                    &panels,
+                    &medium,
+                    &window(threads),
+                    &control,
+                    DBU_UM,
+                )
+            } else {
+                extract_windowed(
+                    &nets,
+                    &panels,
+                    &ground(),
+                    &window(threads),
+                    &control,
+                    DBU_UM,
+                )
+            }
+            .unwrap()
+        };
+        let one = join(1);
+        assert_eq!(one.extraction.network.nodes().len(), 2 * (80 + 2));
+        for threads in [2, 8] {
+            let other = join(threads);
+            same_solve(&other.solve, &one.solve);
+            assert_eq!(
+                bits(&other.extraction.network),
+                bits(&one.extraction.network),
+                "{name}"
+            );
+            assert_eq!(other.extraction.nets, one.extraction.nets, "{name}");
+        }
+    }
+}
+
+#[test]
+fn every_thread_count_returns_the_error_of_the_first_failing_section() {
+    // A plate of 8 by 8 µm in 0.25 µm cells, 1024 panels, and three
+    // squares of four panels 12, 10 and 10 µm on: four conductors, each
+    // its own section and window, the plate's window hundreds of times
+    // the work of a square's. Under a tolerance no excitation meets, every
+    // window fails: on several threads the squares finish long before the
+    // plate, so an error chosen by order of completion would name a
+    // square. The sections are in order of conductor ID, `a` first.
+    let outline = |id: &str| match id {
+        "a" => rect(0.0, 0.0, 8.0, 8.0),
+        "b" => rect(20.0, 0.0, 20.5, 0.5),
+        "c" => rect(30.0, 0.0, 30.5, 0.5),
+        _ => rect(40.0, 0.0, 40.5, 0.5),
+    };
+    let ids = ["a", "b", "c", "d"];
+    let panels = cut(
+        &geometry(
+            stackup(),
+            SurfaceConvention::ThinSheet,
+            ids.iter().map(|id| shape("M1", id, outline(id))).collect(),
+            &[],
+        ),
+        &cells(0.25, 0),
+    );
+    assert_eq!(panels.panels.len(), 1036);
+    assert_eq!(panels.conductors, ids);
+    let strict = SolveControl {
+        potential_tolerance: 1e-24,
+        max_refinements: 0,
+        ..control()
+    };
+    let window = |threads| WindowControl {
+        halo_um: 1.0,
+        section_um: f64::INFINITY,
+        threads,
+    };
+    // Each conductor alone fails its excitation under the same control,
+    // so each of the four windows fails, naming its own conductor.
+    for id in ids {
+        let alone = cut(
+            &geometry(
+                stackup(),
+                SurfaceConvention::ThinSheet,
+                vec![shape("M1", id, outline(id))],
+                &[],
+            ),
+            &cells(0.25, 0),
+        );
+        assert!(matches!(
+            solve(&alone, &ground(), &strict).unwrap_err(),
+            SolveError::NotConverged { conductor: 0, .. }
+        ));
+    }
+    // Every thread count: the fault of the first section in order.
+    for threads in [1, 2, 4, usize::MAX] {
+        let started = std::time::Instant::now();
+        let error = solve_windowed(&panels, &ground(), &window(threads), &strict).unwrap_err();
+        eprintln!(
+            "{threads} threads: {error} after {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
+        assert!(
+            matches!(
+                error,
+                WindowError::Solve {
+                    conductor: Some(ref owner),
+                    error: SolveError::NotConverged { conductor: 0, .. }
+                } if owner == "a"
+            ),
+            "{threads} threads: {error}"
+        );
+    }
+}
+
 #[test]
 fn a_net_cannot_name_a_floating_conductor_and_the_network_is_the_reduced_matrix() {
     // A 10 by 1 µm sheet of 0.1 ohm per square in four cells, a floating
@@ -1407,6 +1638,7 @@ fn a_net_cannot_name_a_floating_conductor_and_the_network_is_the_reduced_matrix(
         &WindowControl {
             halo_um: f64::INFINITY,
             section_um: 5.0,
+            threads: 1,
         },
         &control(),
         DBU_UM,
@@ -1438,6 +1670,7 @@ fn a_net_cannot_name_a_floating_conductor_and_the_network_is_the_reduced_matrix(
         &WindowControl {
             halo_um: 3.0,
             section_um: 5.0,
+            threads: 1,
         },
         &control(),
         DBU_UM,
@@ -1515,6 +1748,7 @@ fn options(windowed: bool) -> Options {
         windows: WindowControl {
             halo_um: f64::INFINITY,
             section_um: 2.5,
+            threads: 1,
         },
         ..Options::default()
     }
@@ -1689,6 +1923,58 @@ fn the_pipeline_extracts_fill_as_floating_metal() {
 }
 
 #[test]
+fn the_files_are_the_same_bytes_on_every_thread_count() {
+    // The layout with its fill floating, by the windowed path in sections
+    // of 2.5 µm at a halo of 0.6 µm: eight windows that cut the fill, in
+    // one dielectric and in the slabs of the stackup. Two and eight
+    // threads give the SPEF, SPICE and JSON files byte for byte.
+    let layout = layout(true);
+    let options = |threads| Options {
+        windows: WindowControl {
+            halo_um: 0.6,
+            section_um: 2.5,
+            threads,
+        },
+        ..options(true)
+    };
+    let slabs = StratifiedMedium::new(stackup(), 1.0, Backside::Ground).unwrap();
+    for dielectric in [
+        Dielectric::Homogeneous(ground()),
+        Dielectric::Stratified(slabs),
+    ] {
+        let run = |threads| {
+            pex::pipeline::extract(&layout, stackup(), &dielectric, &options(threads))
+                .unwrap_or_else(|error| panic!("expected an extraction, got {error}"))
+        };
+        let one = run(1);
+        let Solve::Windowed(windows) = &one.summary.solve else {
+            panic!("the windowed path");
+        };
+        assert_eq!(windows.windows, 8);
+        assert!(!windows.cut_floating.is_empty());
+        assert_eq!(one.summary.floating.conductors, 3);
+        for threads in [0, 2, 8] {
+            let other = run(threads);
+            assert_eq!(
+                other.network, one.network,
+                "{dielectric:?} on {threads} threads"
+            );
+            assert_eq!(
+                other.summary, one.summary,
+                "{dielectric:?} on {threads} threads"
+            );
+            for which in ["spef", "spice", "json"] {
+                assert_eq!(
+                    file(&other, which),
+                    file(&one, which),
+                    "{which} on {threads} threads"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
     // Unmarked, the fill is three derived nets held at zero volts: the
     // same warning as before, no `floating` member, and the three files
@@ -1697,13 +1983,17 @@ fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
     let extraction = extract_layout(&layout(false), &options(false));
     assert_eq!(extraction.summary.floating, Default::default());
     assert!(!file(&extraction, "json").contains("floating"));
+    let nets: Vec<(Code, &str)> = extraction
+        .summary
+        .warnings
+        .iter()
+        .map(|warning| match warning {
+            pex::pipeline::Warning::TooFewPins { net, .. } => (warning.code(), net.as_str()),
+            other => panic!("{other}"),
+        })
+        .collect();
     assert_eq!(
-        extraction
-            .summary
-            .warnings
-            .iter()
-            .map(|w| (w.code, w.net.as_str()))
-            .collect::<Vec<_>>(),
+        nets,
         [
             (Code::TooFewPins, "net0"),
             (Code::TooFewPins, "net1"),
@@ -1745,6 +2035,7 @@ fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
             windows: WindowControl {
                 halo_um: 1.5,
                 section_um: 2.5,
+                threads: 1,
             },
             ..Options::default()
         };

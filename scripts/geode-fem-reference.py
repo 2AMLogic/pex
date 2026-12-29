@@ -11,7 +11,9 @@ nor a mesher; run this only to regenerate the fixture:
 
 Each case is solved on three meshes in two boxes, once with the outer walls
 of the box grounded and once with them left natural.  Lengths are
-micrometres, capacitances farads.  `--oracle-check` refuses a `geode` that
+micrometres, capacitances farads.  The `sky130` cases are meshed twice: by
+`geode mesh`, then by `gmsh` from the script it wrote, with another 2D
+algorithm (`SKY130_ALGORITHM`).  `--oracle-check` refuses a `geode` that
 is not the commit the fixture was made with; `--cases`, `--only` and
 `--keep` serve a partial run and are not used for the committed fixture.
 
@@ -89,21 +91,34 @@ def sky130():
     return layers, dielectrics
 
 
-# The boxes and meshes of the sky130 cases.  Their wires are 1 um wide and
-# 0.36 thick, so a mesh needs to be twice as fine as on the 1 um thick wires
-# above to resolve the same fraction of a width, and their wires are 3 um
-# long to keep the finest mesh near the count of degrees of freedom of the
-# committed ones.  The stack reaches 11.8834 um and must stay below the top
-# wall, so the near box is taller.
+# The boxes and meshes of the sky130 cases: the stack reaches 11.8834 um and
+# must stay below the top wall, so the near box is taller than that of
+# `BOXES`.  The meshes halve the size from 0.2 um, their wires being thinner
+# than the others'.  The size is held for `near_distance` and graded to
+# `size_max` only at 10 um: graded as for the other cases (1 um and 3 um),
+# the two met1 wires side by side come out about 1.4 % higher at 0.1 um, and
+# with the default 2D algorithm far higher (`SKY130_ALGORITHM`, issue #162).
 SKY130_BOXES = [
     {"name": "near", "margin": 5.0, "top": 13.0},
     {"name": "far", "margin": 20.0, "top": 20.0},
 ]
 SKY130_MESHES = [
-    {"name": "coarse", "size": 0.2, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
-    {"name": "medium", "size": 0.1, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
-    {"name": "fine", "size": 0.05, "size_max": 4.0, "near_distance": 1.0, "far_distance": 3.0},
+    {"name": "coarse", "size": 0.2, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
+    {"name": "medium", "size": 0.1, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
+    {"name": "fine", "size": 0.05, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
 ]
+
+# The Gmsh 2D algorithm of the sky130 cases, Delaunay (5), in place of the
+# Frontal-Delaunay (6) that `geode mesh` writes into its script.  With 6 and
+# the size field of the other cases, the matrices of the sky130 stack are
+# erratic under refinement and a symmetric pair comes out up to 11 %
+# asymmetric.  The mesher leaves most of the asked refinement out: two met1
+# wires side by side at 0.1 um have 15 000 degrees of freedom with 6 and
+# 41 000 with 5.  Grading to 10 um alone mends that pair, but leaves the
+# coupling of the outer wires of `sky130-neighbours-met1` converging at order
+# 0.89 with natural walls; with 5 as well every series is above order one
+# (issue #162).
+SKY130_ALGORITHM = 5
 
 
 def sky130_cases():
@@ -119,7 +134,8 @@ def sky130_cases():
                 bottom, bottom + layers[layer]["thickness_um"]]
 
     common = {"stackup": STACKUP, "dielectrics": dielectrics,
-              "boxes": SKY130_BOXES, "meshes": SKY130_MESHES}
+              "boxes": SKY130_BOXES, "meshes": SKY130_MESHES,
+              "mesh_algorithm": SKY130_ALGORITHM}
     return [
         dict(common,
              name="sky130-parallel-met1",
@@ -233,6 +249,20 @@ def layout(case, box, mesh, walls):
     }
 
 
+def remesh(gmsh, msh, algorithm):
+    """Mesh again the script `geode mesh` left next to `msh`, with another
+    Gmsh 2D algorithm, over `msh`."""
+    script = os.path.splitext(msh)[0] + ".geo"
+    with open(script) as handle:
+        text = handle.read()
+    pinned = "Mesh.Algorithm = 6;\n"
+    if text.count(pinned) != 1:
+        sys.exit(f"{script}: expected one `{pinned.strip()}`")
+    with open(script, "w") as handle:
+        handle.write(text.replace(pinned, f"Mesh.Algorithm = {algorithm};\n"))
+    return run([gmsh, script, "-3", "-o", msh])
+
+
 def solve_case(case, geode, gmsh, work, threads, only=None, keep=False):
     """Every run of one case: box, walls and mesh."""
     runs = []
@@ -262,6 +292,8 @@ def solve_case(case, geode, gmsh, work, threads, only=None, keep=False):
                     started["capacitance"]["ground"] = spec_layout["ground"]
                     with open(spec, "w") as handle:
                         json.dump(started, handle, indent=1)
+                if "mesh_algorithm" in case:
+                    meshed += remesh(gmsh, msh, case["mesh_algorithm"])
                 os.remove(report)
                 cap = os.path.join(directory, "capacitance.json")
                 solved = run([geode, "capacitance", spec, "-o", cap, "--threads", str(threads)])
@@ -344,6 +376,8 @@ ORACLE = {
     "commit": "2241f4cb74928870b27a9a9a250b68a7da042fc1",
     "commands": [
         "geode mesh <layout.json> --analysis capacitance --mesh-out <mesh.msh> --spec-out <spec.json>",
+        "gmsh <mesh.geo> -3 -o <mesh.msh>  (cases with `mesh_algorithm`, "
+        "after setting `Mesh.Algorithm` in the script to it)",
         "geode capacitance <spec.json> --threads 2 -o <report.json>",
     ],
     "command": "scripts/geode-fem-reference.py --geode geode --gmsh gmsh --work <dir> "

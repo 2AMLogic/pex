@@ -39,15 +39,29 @@
 //! returns [`SolveError::IntegralNotConverged`]. A uniform medium uses the
 //! original image or free-space solve directly.
 //!
-//! For horizontal sheets the smooth inverse is interpolated in lateral
-//! distance by degree-seven polynomials. For two axis-aligned rectangles
-//! the double panel average reduces to the product of the overlap lengths
-//! in x and y, integrated by eight-point Gauss rules split at trapezoid
-//! corners and at distances d, 2d, 4d, … from zero. This resolves the
-//! near field of a thin slab below a wide panel. Other facets use tensor
-//! Gauss rules of increasing order up to 16 and require consecutive
-//! estimates to agree within [`SolveControl::integral_tolerance`] times
+//! At fixed heights the smooth inverse is interpolated in lateral
+//! distance by degree-seven polynomials. A facet is an *aligned rectangle*
+//! when it is horizontal or vertical with its edges along the x, y and z
+//! axes: the faces, side walls and end caps of a wire drawn along an axis.
+//! For two of them the double average in x, and likewise in y, reduces to
+//! one integral over the difference of coordinates, taken by eight-point
+//! Gauss rules split at the corners of its weight and at distances
+//! d, 2d, 4d, … from zero. This resolves the near field of a thin slab
+//! below or beside a panel many times longer than d. The heights on
+//! vertical rectangles are integrated by Gauss rules of increasing order.
+//! Every other pair uses tensor Gauss rules of increasing order over both
+//! facets. In both cases the order goes up to 16, and consecutive
+//! estimates must agree within [`SolveControl::integral_tolerance`] times
 //! the sum of the magnitudes of the image and remainder integrals.
+//!
+//! The tensor rule over whole facets can fail this, as
+//! [`SolveError::IntegralNotConverged`], for a pair with a facet that is
+//! not horizontal and a facet that is not an aligned rectangle, when a
+//! panel is many times longer
+//! than d. A wire at 45° is such a case: [`mesh`](crate::capacitance::mesh)
+//! cuts it into parallelograms. A smaller
+//! [`MeshControl::max_edge_um`](crate::capacitance::MeshControl::max_edge_um)
+//! shortens the panels.
 //!
 //! # Verification
 //!
@@ -648,27 +662,58 @@ fn flat_z(f: &Facet) -> Option<f64> {
     f.corners.iter().all(|p| p[2] == z).then_some(z)
 }
 
-fn rect_xy(f: &Facet) -> Option<[[f64; 2]; 2]> {
-    if f.count != 4 || flat_z(f).is_none() {
+/// The intervals in (x, y, z) of a horizontal or vertical rectangle with
+/// its edges along the axes; one of them has zero width. `None` for any
+/// other facet.
+fn aligned(f: &Facet) -> Option<[[f64; 2]; 3]> {
+    if f.count != 4 {
         return None;
     }
-    for i in 0..4 {
-        let (a, b) = (f.corners[i], f.corners[(i + 1) % 4]);
-        if a[0] != b[0] && a[1] != b[1] {
+    let sides: [[f64; 2]; 3] = std::array::from_fn(|i| {
+        let values = f.corners.map(|p| p[i]);
+        [
+            values.into_iter().fold(f64::INFINITY, f64::min),
+            values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        ]
+    });
+    // Each edge of such a rectangle changes exactly one coordinate, from
+    // one end of its interval to the other.
+    for k in 0..4 {
+        let (p, q) = (f.corners[k], f.corners[(k + 1) % 4]);
+        let mut changed = 0;
+        for (i, [lo, hi]) in sides.into_iter().enumerate() {
+            if p[i] != lo && p[i] != hi {
+                return None;
+            }
+            changed += usize::from(p[i] != q[i]);
+        }
+        if changed != 1 {
             return None;
         }
     }
-    Some(std::array::from_fn(|i| {
-        let a = f.corners[0][i];
-        let b = f.corners[2][i];
-        [a.min(b), a.max(b)]
-    }))
+    Some(sides)
 }
 
-// The distribution of x-x' for two uniform intervals is a trapezoid.
+/// Gauss nodes and weights over an interval of heights; a horizontal facet
+/// is the single node of unit weight.
+fn height_rule([lo, hi]: [f64; 2], rule: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if lo == hi {
+        return vec![(lo, 1.0)];
+    }
+    rule.iter()
+        .map(|&(t, w)| (lo + t * (hi - lo), w * (hi - lo)))
+        .collect()
+}
+
+// The distribution of x-x' for two uniform intervals is a trapezoid; for an
+// interval and a point it is uniform, and for two points a single value.
 // Split at its corners and at geometric distances from zero so a thin
 // slab is resolved even when the rectangle is much wider than the slab.
 fn overlap_rule(a: [f64; 2], b: [f64; 2], length: f64, rule: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let point = |s: [f64; 2]| s[0] == s[1];
+    if point(a) && point(b) {
+        return vec![(a[0] - b[0], 1.0)];
+    }
     let mut cuts = vec![a[0] - b[1], a[0] - b[0], a[1] - b[0], a[1] - b[1]];
     let (min, max) = (cuts[0], cuts[2]);
     if min < 0.0 && max > 0.0 {
@@ -690,7 +735,11 @@ fn overlap_rule(a: [f64; 2], b: [f64; 2], length: f64, rule: &[(f64, f64)]) -> V
             rule.iter().map(move |&(t, w)| {
                 let dx = ab[1] - ab[0];
                 let x = ab[0] + t * dx;
-                let overlap = a[1].min(b[1] + x) - a[0].max(b[0] + x);
+                let overlap = if point(a) || point(b) {
+                    1.0
+                } else {
+                    a[1].min(b[1] + x) - a[0].max(b[0] + x)
+                };
                 (x, w * dx * overlap.max(0.0))
             })
         })
@@ -792,31 +841,49 @@ impl<'a, T: Scalar> Kernel<'a, T> {
         if spec.nodes.is_empty() {
             return Ok(result);
         }
-        let horizontal = flat_z(a).zip(flat_z(b));
-        let table = horizontal.map(|(za, zb)| {
-            let key = (lo, hi, za.to_bits(), zb.to_bits());
-            if self.tables.len() >= 256 && !self.tables.contains_key(&key) {
-                self.tables.clear();
-            }
-            &*self.tables.entry(key).or_insert_with(|| {
-                RadialTable::new(&spec.at_heights(za, zb), self.length, self.lateral_span)
-            })
-        });
-        if let (Some(table), Some(ra), Some(rb)) = (table, rect_xy(a), rect_xy(b)) {
+        if let Some((ra, rb)) = aligned(a).zip(aligned(b)) {
             let xs = overlap_rule(ra[0], rb[0], self.length, &self.radial_rule);
             let ys = overlap_rule(ra[1], rb[1], self.length, &self.radial_rule);
-            for (x, wx) in xs {
-                let column = ys
-                    .iter()
-                    .fold(T::ZERO, |sum, &(y, wy)| sum + table.at(x.hypot(y)) * wy);
-                result = result + column * wx;
+            let tables = &mut self.tables;
+            let (length, reach) = (self.length, self.lateral_span);
+            // The lateral average at one height on each facet.
+            let mut lateral = |za: f64, zb: f64| {
+                let table = radial_table(tables, spec, (lo, hi), (za, zb), length, reach);
+                xs.iter().fold(T::ZERO, |sum, &(x, wx)| {
+                    let column = ys
+                        .iter()
+                        .fold(T::ZERO, |sum, &(y, wy)| sum + table.at(x.hypot(y)) * wy);
+                    sum + column * wx
+                })
+            };
+            let mut heights = |rule: &[(f64, f64)]| {
+                let bs = height_rule(rb[2], rule);
+                height_rule(ra[2], rule)
+                    .into_iter()
+                    .fold(T::ZERO, |sum, (za, wa)| {
+                        bs.iter()
+                            .fold(sum, |sum, &(zb, wb)| sum + lateral(za, zb) * (wa * wb))
+                    })
+            };
+            if ra[2][0] == ra[2][1] && rb[2][0] == rb[2][1] {
+                return Ok(result + heights(&[]));
             }
-            return Ok(result);
+            return converged(result, control, |order| heights(&gauss_legendre(order)));
         }
-        // Smooth remainder on general facets. Increase both tensor rules
+        // Smooth remainder on any other pair. Increase both tensor rules
         // together; a near-singular correction that the rules cannot
         // resolve is an integral error, never a silently accepted self term.
-        let spatial = |order| {
+        let table = flat_z(a).zip(flat_z(b)).map(|heights| {
+            radial_table(
+                &mut self.tables,
+                spec,
+                (lo, hi),
+                heights,
+                self.length,
+                self.lateral_span,
+            )
+        });
+        converged(result, control, |order| {
             let rule = gauss_legendre(order);
             a.integrate(&rule, |p| {
                 b.integrate(&rule, |q| match table {
@@ -824,19 +891,46 @@ impl<'a, T: Scalar> Kernel<'a, T> {
                     None => spec.correction(p, q),
                 })
             })
-        };
-        let mut previous = spatial(2);
-        for order in [4, 6, 8, 12, 16] {
-            let next = spatial(order);
-            if (previous - next).modulus()
-                <= control.integral_tolerance * (result.modulus() + next.modulus())
-            {
-                return Ok(result + next);
-            }
-            previous = next;
-        }
-        Err(())
+        })
     }
+}
+
+/// The table of the smooth remainder between heights `za` and `zb`.
+fn radial_table<'t, T: Scalar>(
+    tables: &'t mut BTreeMap<(usize, usize, u64, u64), RadialTable<T>>,
+    spec: &Spectrum<T>,
+    (lo, hi): (usize, usize),
+    (za, zb): (f64, f64),
+    length: f64,
+    reach: f64,
+) -> &'t RadialTable<T> {
+    let key = (lo, hi, za.to_bits(), zb.to_bits());
+    if tables.len() >= 256 && !tables.contains_key(&key) {
+        tables.clear();
+    }
+    tables
+        .entry(key)
+        .or_insert_with(|| RadialTable::new(&spec.at_heights(za, zb), length, reach))
+}
+
+/// `image` plus the remainder that `estimate` returns at increasing
+/// quadrature order, once consecutive estimates agree.
+fn converged<T: Scalar>(
+    image: T,
+    control: &SolveControl,
+    mut estimate: impl FnMut(usize) -> T,
+) -> Result<T, ()> {
+    let mut previous = estimate(2);
+    for order in [4, 6, 8, 12, 16] {
+        let next = estimate(order);
+        if (previous - next).modulus()
+            <= control.integral_tolerance * (image.modulus() + next.modulus())
+        {
+            return Ok(image + next);
+        }
+        previous = next;
+    }
+    Err(())
 }
 
 #[cfg(test)]
@@ -981,6 +1075,82 @@ mod tests {
         close(value, expected, 1e-5);
     }
 
+    // The remainder is additive over pieces of the panels, and on pieces no
+    // longer than the slab depth the tensor rule over the point kernel, with
+    // no table or overlap weights, resolves it.
+    #[test]
+    fn long_aligned_rectangles_match_sums_over_short_pieces() {
+        let m = medium(vec![1., 1.4], vec![3.9, 4.2, 1.], Some(0.));
+        let (x, y, z) = (4.0, 0.2, [1.0, 1.2]);
+        // The top face, a side wall, an end cap and a face in the upper region.
+        let face = |[x0, x1]: [f64; 2], z: f64| {
+            Facet::new(&[[x0, 0., z], [x1, 0., z], [x1, y, z], [x0, y, z]]).unwrap()
+        };
+        let wall = |[x0, x1]: [f64; 2]| {
+            Facet::new(&[
+                [x0, 0., z[0]],
+                [x1, 0., z[0]],
+                [x1, 0., z[1]],
+                [x0, 0., z[1]],
+            ])
+            .unwrap()
+        };
+        let cap =
+            Facet::new(&[[0., 0., z[0]], [0., y, z[0]], [0., y, z[1]], [0., 0., z[1]]]).unwrap();
+        let pieces: Vec<[f64; 2]> = (0..8)
+            .map(|i| [f64::from(i), f64::from(i + 1)].map(|n| n * x / 8.))
+            .collect();
+        let tops: Vec<_> = pieces.iter().map(|&p| face(p, z[1])).collect();
+        let walls: Vec<_> = pieces.iter().map(|&p| wall(p)).collect();
+        let uppers: Vec<_> = pieces.iter().map(|&p| face(p, 1.6)).collect();
+        let cases = [
+            (face([0., x], z[1]), tops, wall([0., x]), walls.clone()),
+            (wall([0., x]), walls.clone(), wall([0., x]), walls.clone()),
+            (cap.clone(), vec![cap], wall([0., x]), walls.clone()),
+            (wall([0., x]), walls, face([0., x], 1.6), uppers),
+        ];
+        let rules = Rules::new();
+        let control = SolveControl::default();
+        let rule = gauss_legendre(6);
+        for (case, (a, a_pieces, b, b_pieces)) in cases.into_iter().enumerate() {
+            let all = [a.clone(), b.clone()];
+            let mut kernel = Kernel::lossless(&m, &all);
+            let value = kernel.integral(&a, &b, &rules, &control).unwrap();
+            let (a, b) = if a.centroid[2] <= b.centroid[2] {
+                ((a, a_pieces), (b, b_pieces))
+            } else {
+                ((b, b_pieces), (a, a_pieces))
+            };
+            let spec = &kernel.spectra[&(m.region(a.0.centroid[2]), m.region(b.0.centroid[2]))];
+            let images: f64 = spec
+                .paths
+                .iter()
+                .map(|p| {
+                    let lo = m.region(a.0.centroid[2]);
+                    let weight = if lo == m.region(b.0.centroid[2]) && p.channel == 0 {
+                        1. / m.eps[lo]
+                    } else {
+                        spec.constant[p.channel]
+                    };
+                    weight * p.integral(&a.0, &b.0, &rules, &control, true).unwrap()
+                })
+                .sum();
+            let expected: f64 = a
+                .1
+                .iter()
+                .flat_map(|a| b.1.iter().map(move |b| (a, b)))
+                .map(|(a, b)| a.integrate(&rule, |p| b.integrate(&rule, |q| spec.correction(p, q))))
+                .sum();
+            let remainder = value - images;
+            // The remainder must matter for the comparison to test it.
+            assert!(remainder.abs() > 1e-3 * value, "case {case}: {remainder:e}");
+            assert!(
+                (remainder - expected).abs() < 1e-7 * value,
+                "case {case}: {remainder:e} vs {expected:e} of {value:e}"
+            );
+        }
+    }
+
     #[test]
     fn point_kernel_matches_half_spaces_and_grounded_film() {
         let m = medium(vec![0.], vec![8., 2.], None);
@@ -1075,6 +1245,7 @@ mod tests {
                 .collect(),
             conductors: vec![],
             vias: vec![],
+            reference_temperature_c: None,
         };
         // Bulk and epi silicon under an oxide, written out of order.
         let epi_on_bulk = stack(&[(3., 2., 11.9, 10.), (5., 1., 3.9, 0.), (0., 3., 11.9, 1e4)]);
