@@ -1220,6 +1220,44 @@ fn an_unresolved_pin_is_refused_by_name() {
 }
 
 #[test]
+fn routed_wire_endpoints_obey_the_coordinate_limit() {
+    let stackup = stackup();
+    let wire = |(x0, y0): (i64, i64), (x1, y1): (i64, i64)| {
+        format!(
+            "VERSION 5.8 ;\nDESIGN bounds ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+             NETS 1 ;\n  - a + ROUTED m1 ( {x0} {y0} 0 ) ( {x1} {y1} 0 ) ;\nEND NETS\nEND DESIGN\n"
+        )
+    };
+    let limit = 1_i64 << 40;
+    let read = read_with(&wire((-limit, 0), (limit, 0)), LEF, CELLS, &stackup).unwrap();
+    assert_eq!(
+        rectangles(&read.layout, "a", "m1"),
+        [(-limit, -70, limit, 70)]
+    );
+
+    let left = (i64::MIN, 0);
+    let top = (0, i64::MAX);
+    let outside = (limit + 1, 0);
+    for (from, to, at, value) in [
+        (left, (1, 0), left, -i128::from(i64::MIN)),
+        ((0, -1), top, top, i128::from(i64::MAX)),
+        ((0, 0), outside, outside, i128::from(limit + 1)),
+    ] {
+        assert_eq!(
+            read_with(&wire(from, to), LEF, CELLS, &stackup).unwrap_err(),
+            Error::Coordinate {
+                value,
+                at: Place::Wire {
+                    net: "a".to_owned(),
+                    layer: "m1".to_owned(),
+                    at,
+                },
+            }
+        );
+    }
+}
+
+#[test]
 fn geometry_the_grid_cannot_hold_is_refused_by_name() {
     // A width odd in database units: 0.071 µm is 71 units.
     let lef = with(

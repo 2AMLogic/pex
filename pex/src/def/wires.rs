@@ -5,7 +5,7 @@ use ariadne_pnr::def::{Net, RoutePoint, RouteSegment, RuleLayer, Taper};
 use ariadne_pnr::lef::LayerKind;
 
 use super::vias;
-use super::{Error, Place, Reader, Rect};
+use super::{checked, Error, Place, Reader, Rect};
 
 /// Reads every route of the net: each wire, the vias at its points and
 /// its patches.
@@ -19,8 +19,15 @@ pub(super) fn route(reader: &mut Reader, net: &Net, special: bool) -> Result<(),
         // The direction of the stroke before, in the run since the last via.
         let mut incoming: Option<(i64, i64)> = None;
         for point in &segment.points {
+            let (x, y) = point.location;
+            let at = Place::Wire {
+                net: net.name.clone(),
+                layer: layer.to_owned(),
+                at: (x, y),
+            };
+            checked((i128::from(x), i128::from(y)), &at)?;
             if let Some(from) = previous {
-                let (width, extension) = width(reader, net, segment, special, layer, point)?;
+                let (width, extension) = width(reader, net, segment, special, layer, &at)?;
                 stroke(
                     reader,
                     &net.name,
@@ -39,7 +46,6 @@ pub(super) fn route(reader: &mut Reader, net: &Net, special: bool) -> Result<(),
                 incoming = None;
             }
             for patch in &point.patches {
-                let (x, y) = point.location;
                 let [dx1, dy1, dx2, dy2] = *patch;
                 let at = Place::Wire {
                     net: net.name.clone(),
@@ -72,13 +78,8 @@ fn width(
     segment: &RouteSegment,
     special: bool,
     layer: &str,
-    to: &RoutePoint,
+    at: &Place,
 ) -> Result<(i64, Option<i64>), Error> {
-    let at = Place::Wire {
-        net: net.name.clone(),
-        layer: layer.to_owned(),
-        at: to.location,
-    };
     let (width, extension) = if special {
         let width = segment.width.ok_or_else(|| Error::Unsupported {
             what: "a special wire that states no width",

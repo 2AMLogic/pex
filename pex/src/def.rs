@@ -228,7 +228,7 @@ impl fmt::Display for Warning {
 /// Where in the design a construct is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    /// A wire of the net on the layer, at its first point.
+    /// A wire of the net on the layer, at a route point.
     Wire {
         /// The net.
         net: String,
