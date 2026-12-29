@@ -1124,26 +1124,26 @@ impl Band {
 
     /// Columns of no more than `edge` database units across the slab and
     /// the most rows any column is cut into.
-    fn cuts(&self, edge: f64, grading: u32) -> Result<(usize, usize), ()> {
+    fn cuts(&self, edge: f64, grading: u32, split: usize) -> Result<(usize, usize), ()> {
         let [h0, h1] = self.heights()?;
         Ok((
             graded_parts(
-                parts((self.x1 - self.x0) as f64, edge),
+                split_parts((self.x1 - self.x0) as f64, edge, split),
                 grading,
                 self.edges[0],
                 self.edges[1],
             ),
-            graded_parts(parts(h0.max(h1), edge), grading, true, true),
+            graded_parts(split_parts(h0.max(h1), edge, split), grading, true, true),
         ))
     }
 
     /// Panels of the band in database units, columns left to right and
     /// rows bottom to top.
-    fn panels(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, ()> {
+    fn panels(&self, edge: f64, grading: u32, split: usize) -> Result<Vec<Vec<[f64; 2]>>, ()> {
         let [h0, h1] = self.heights()?;
         let (x0, x1) = (self.x0 as f64, self.x1 as f64);
         let (l0, l1) = (self.lower[0].to_f64(), self.lower[1].to_f64());
-        let cells = parts(x1 - x0, edge);
+        let cells = split_parts(x1 - x0, edge, split);
         let columns = self.columns(cells, grading);
         let mut panels = Vec::new();
         for column in columns.windows(2) {
@@ -1151,7 +1151,7 @@ impl Band {
             let (xa, xb) = (x0 + (x1 - x0) * ta, x0 + (x1 - x0) * tb);
             let (la, lb) = (l0 + (l1 - l0) * ta, l0 + (l1 - l0) * tb);
             let (ha, hb) = (h0 + (h1 - h0) * ta, h0 + (h1 - h0) * tb);
-            let height = parts(ha.max(hb), edge);
+            let height = split_parts(ha.max(hb), edge, split);
             let rows = graded(height, grading, true, true);
             for row in rows.windows(2) {
                 let (fa, fb) = (row[0] / height as f64, row[1] / height as f64);
@@ -1285,12 +1285,14 @@ impl Prepared {
     }
 
     /// An upper bound on the panels of one face of the shape.
-    fn face_bound(&self, edge: f64, grading: u32) -> Result<usize, Error> {
+    fn face_bound(&self, edge: f64, grading: u32, split: usize) -> Result<usize, Error> {
         let xs = self.slabs();
         let mut bound = 0usize;
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                let (columns, rows) = band.cuts(edge, grading).map_err(|()| self.overflow())?;
+                let (columns, rows) = band
+                    .cuts(edge, grading, split)
+                    .map_err(|()| self.overflow())?;
                 bound = bound.saturating_add(columns.saturating_mul(rows));
             }
         }
@@ -1299,13 +1301,14 @@ impl Prepared {
 
     /// The number of wall panels of the shape, for edges no longer than
     /// `edge_dbu` database units and no taller than `edge_um` micrometres.
-    fn wall_count(&self, edge_dbu: f64, edge_um: f64, grading: u32) -> usize {
-        let up = graded_parts(parts(self.thickness_um, edge_um), grading, true, true);
+    fn wall_count(&self, edge_dbu: f64, edge_um: f64, grading: u32, split: usize) -> usize {
+        let rows = split_parts(self.thickness_um, edge_um, split);
+        let up = graded_parts(rows, grading, true, true);
         self.rings()
             .flat_map(corners)
             .map(|(segment, turns)| {
                 let along = graded_parts(
-                    parts(length_dbu(&segment), edge_dbu),
+                    split_parts(length_dbu(&segment), edge_dbu, split),
                     grading,
                     turns[0],
                     turns[1],
@@ -1318,12 +1321,18 @@ impl Prepared {
     /// Footprint panels in database units: convex counter-clockwise
     /// triangles and quadrilaterals, slabs left to right, bands bottom to
     /// top, columns left to right, rows bottom to top.
-    fn footprint(&self, edge: f64, grading: u32) -> Result<Vec<Vec<[f64; 2]>>, Error> {
+    fn footprint(
+        &self,
+        edge: f64,
+        grading: u32,
+        split: usize,
+    ) -> Result<Vec<Vec<[f64; 2]>>, Error> {
         let xs = self.slabs();
         let mut panels = Vec::new();
         for slab in xs.windows(2) {
             for band in self.bands(slab[0], slab[1]) {
-                panels.extend(band.panels(edge, grading).map_err(|()| self.overflow())?);
+                let band = band.panels(edge, grading, split);
+                panels.extend(band.map_err(|()| self.overflow())?);
             }
         }
         Ok(panels)
@@ -1396,6 +1405,11 @@ fn parts(span: f64, edge: f64) -> usize {
         return usize::MAX;
     }
     (ratio - 1e-9 * ratio.max(1.0)).ceil().max(1.0) as usize
+}
+
+/// [`parts`], each cut into `split` equal parts more.
+fn split_parts(span: f64, edge: f64, split: usize) -> usize {
+    parts(span, edge).saturating_mul(split)
 }
 
 /// The cuts that grade `cells` equal cells `levels` times, in cells from
@@ -1548,6 +1562,9 @@ struct Meshing {
     edge_um: f64,
     /// Times the cells next to a conductor edge are halved.
     grading: u32,
+    /// Parts each even cell is cut into along each axis, as [`mesh_split`]
+    /// says.
+    split: usize,
     /// Metres per database unit.
     dbu_m: f64,
     /// Panels the whole mesh may hold.
@@ -1559,12 +1576,12 @@ impl Meshing {
     /// the one sheet of a thin sheet, the two faces and the walls of a
     /// finite thickness.
     fn bound(&self, shape: &Prepared) -> Result<usize, Error> {
-        let faces = shape.face_bound(self.edge_dbu, self.grading)?;
+        let faces = shape.face_bound(self.edge_dbu, self.grading, self.split)?;
         Ok(match self.convention {
             SurfaceConvention::ThinSheet => faces,
-            SurfaceConvention::FiniteThickness => faces
-                .saturating_mul(2)
-                .saturating_add(shape.wall_count(self.edge_dbu, self.edge_um, self.grading)),
+            SurfaceConvention::FiniteThickness => faces.saturating_mul(2).saturating_add(
+                shape.wall_count(self.edge_dbu, self.edge_um, self.grading, self.split),
+            ),
         })
     }
 
@@ -1585,7 +1602,7 @@ impl Meshing {
     }
 
     fn shape(&self, shape: &Prepared, panels: &mut Vec<Panel>) -> Result<(), Error> {
-        let footprint = shape.footprint(self.edge_dbu, self.grading)?;
+        let footprint = shape.footprint(self.edge_dbu, self.grading, self.split)?;
         self.faces(shape, &footprint, panels)?;
         self.walls(shape, panels)
     }
@@ -1651,10 +1668,10 @@ impl Meshing {
         let to_m = |um: f64| um * MICROMETRE;
         let low = to_m(shape.z_bottom_um);
         let top = to_m(shape.z_bottom_um + shape.thickness_um);
-        let rows = parts(shape.thickness_um, self.edge_um);
+        let rows = split_parts(shape.thickness_um, self.edge_um, self.split);
         let up = graded(rows, self.grading, true, true);
         for (segment, turns) in shape.rings().flat_map(corners) {
-            let length = parts(length_dbu(&segment), self.edge_dbu);
+            let length = split_parts(length_dbu(&segment), self.edge_dbu, self.split);
             let along = graded(length, self.grading, turns[0], turns[1]);
             let at = |t: f64| {
                 [
@@ -1749,10 +1766,31 @@ pub fn mesh(geometry: &Geometry<'_>, control: &MeshControl) -> Result<PanelMesh,
     mesh_within(geometry, control, MAX_PANELS)
 }
 
+/// [`mesh`] with every even cell of `control` cut into `split` equal cells
+/// along each of its two axes, before the grading towards the edges: each
+/// `split` above one is a strictly finer mesh, whatever `max_edge_um` is,
+/// and one is [`mesh`] itself.
+pub(crate) fn mesh_split(
+    geometry: &Geometry<'_>,
+    control: &MeshControl,
+    split: usize,
+) -> Result<PanelMesh, Error> {
+    mesh_split_within(geometry, control, split, MAX_PANELS)
+}
+
 /// [`mesh`] under a panel limit of `max_panels` in place of [`MAX_PANELS`].
 fn mesh_within(
     geometry: &Geometry<'_>,
     control: &MeshControl,
+    max_panels: usize,
+) -> Result<PanelMesh, Error> {
+    mesh_split_within(geometry, control, 1, max_panels)
+}
+
+fn mesh_split_within(
+    geometry: &Geometry<'_>,
+    control: &MeshControl,
+    split: usize,
     max_panels: usize,
 ) -> Result<PanelMesh, Error> {
     if !(geometry.dbu_um.is_finite() && geometry.dbu_um > 0.0) {
@@ -1834,6 +1872,7 @@ fn mesh_within(
         edge_dbu: control.max_edge_um / geometry.dbu_um,
         edge_um: control.max_edge_um,
         grading: control.edge_grading,
+        split,
         dbu_m: geometry.dbu_um * MICROMETRE,
         max_panels,
     };

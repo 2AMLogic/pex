@@ -235,6 +235,9 @@
 //! gives the same bytes whatever the order of its shapes, cuts and pins,
 //! on either path.
 //!
+//! `refinement` is written only by [`refine`], as
+//! [Refinement](#refinement) says.
+//!
 //! `floating` is written only when a conductor floats: how many did
 //! ([`Floating::conductors`]), and which a window cut
 //! ([`Floating::cut`]). The JSON of a layout without floating shapes is
@@ -245,6 +248,79 @@
 //! says, and the files without one are those of a stackup without
 //! coefficients, byte for byte: `cargo test --test pipeline
 //! a_stackup_with_coefficients` holds the golden files to it.
+//!
+//! # Refinement
+//!
+//! [`refine`] tells whether a mesh is fine enough by solving finer ones. It
+//! extracts at the mesh of [`Options`] and again with every cell of the panel
+//! mesh and of the sheet mesh cut in two along each axis
+//! ([`Options::halvings`]), once for each step: [`Goal::Meshes`] asks for a
+//! number of steps, [`Goal::Target`] steps until the largest change is no
+//! more than the target. The extraction returned, its network, summary and
+//! files, is that of the finest mesh, and is what [`extract`] gives at its
+//! `halvings`. The cells are cut rather than the limits halved, because a
+//! limit above a length cuts nothing when halved, as the unlimited default
+//! does, and two equal meshes would report a change of zero. The cells graded
+//! towards an edge are cut with the rest, `edge_grading` unchanged. Both
+//! meshes are cut alike; a mesh the join refuses (a negative share) is an
+//! error, [`Error::FinerMesh`] for a finer one. Each step has about four
+//! times the panels and cells of the one before.
+//!
+//! The [`RefinementReport`] holds, between the two finest meshes, each net's
+//! capacitance to ground, couplings and resistances between pins on both and
+//! `|fine − coarse| / |fine|`, and the worst net for each. A coupling below
+//! [`Refinement::small_coupling`] ([`DEFAULT_SMALL_COUPLING`], 1 %) of its
+//! net's total capacitance on the finest mesh, on both meshes, is not judged
+//! by its own size: the net's small couplings are summed, and their change is
+//! the largest `|fine − coarse|` of one of them over that total. A coupling
+//! one mesh lacks, dropped by the halo, is zero there. A net with one pin has
+//! no resistance, and the substrate conductances of a
+//! [narrowband](#narrowband) solve are not compared, so such a solve is
+//! [`Error::RefinementNarrowband`].
+//!
+//! When a finer mesh passes the dense limit and is windowed, the mesh before
+//! it is solved windowed too, so that a change is never that of the path. The
+//! error of the halo is not in any change, as a finer mesh does not reduce
+//! it; the report says the halo apart (`halo`). The halo cuts between panels,
+//! so a finer mesh may move what a window holds.
+//!
+//! A target that the next mesh, of more than `max_panels` panels, would be
+//! needed for is [`Error::NotConverged`]; the limit is checked on the mesh
+//! before it is solved. It does not bound the sheet cells, whose own limit is
+//! an [`Error::Resistance`] in [`Error::FinerMesh`].
+//!
+//! ## What a change says of the error
+//!
+//! A change is the distance between two meshes, not a bound on the distance
+//! to the answer, and a met target is a target on the change alone. On the
+//! two analytic benchmarks, `cargo test --test refinement benchmarks_ --
+//! --nocapture` prints the change of the benchmark's quantity beside the
+//! error of the finer mesh against its reference, with one step (`--refine
+//! 1`) unless two are named. Thin sheets; `change` is that of the quantity
+//! itself, `reported` the largest change of the report:
+//!
+//! | case and quantity | `--max-edge`, `--edge-grading` | panels | reported | change | error |
+//! |---|---|---|---|---|---|
+//! | plates, differential | 6, 0 | 20, 80 | 3.0 % | 0.070 % | 1.53 % |
+//! | plates, `--refine 2` | 6, 0 | 80, 320 | 1.7 % | 0.10 % | 1.43 % |
+//! | plates, differential | 6, 4 | 260, 432 | 0.28 % | 0.19 % | 0.93 % |
+//! | plates, `--refine 2` | 6, 4 | 432, 896 | 0.15 % | 0.15 % | 0.78 % |
+//! | strips, self | 250, 0 | 128, 512 | 10.9 % | 3.4 % | 3.6 % |
+//! | strips, mutual | 250, 0 | 128, 512 | 10.9 % | 10.8 % | 10.6 % |
+//! | strips, self | 250, 2 | 432, 1088 | 2.7 % | 0.91 % | 1.0 % |
+//! | strips, mutual | 250, 2 | 432, 1088 | 2.7 % | 2.7 % | 3.0 % |
+//!
+//! `parallel-plates` is 12 by 30 µm, 0.25 µm apart in 3.9, open; its error
+//! is against Palmer's approximation. `coupled-strips` is two strips 500 µm
+//! wide and 250 µm apart on 500 µm of ε_r 10 over ground, stratified, per
+//! length as the difference of strips of 8 and 16 widths (panels are those of
+//! the longer), against the published line. **The change of a quantity is
+//! below its error in every row but one, by up to twenty times for the
+//! plates**, whose capacitance moves little under even cuts although it is
+//! 1.5 % off. The reported largest change is that of the worst entry, which
+//! for the plates is a small capacitance to ground and not the quantity of the
+//! benchmark. References are approximations themselves, so an error below
+//! about 1 % is not resolved by them.
 //!
 //! # Errors
 //!
@@ -345,6 +421,14 @@ use std::fmt;
 
 use serde::Serialize;
 
+pub use refinement::{
+    refine, CouplingChange, Goal, GroundChange, GroupedChange, HaloLine, Level, NetChange,
+    Refinement, RefinementReport, ResistanceChange, SmallCouplings, ValueChange, Worst,
+    WorstResistance, DEFAULT_MAX_PANELS, DEFAULT_SMALL_COUPLING,
+};
+
+mod refinement;
+
 use crate::capacitance::{
     self, Maxwell, Medium, SolveError, StratifiedMedium, SurfaceConvention, WindowError, Windowed,
 };
@@ -412,6 +496,12 @@ pub struct Options {
     /// The frequency of a [narrowband](#narrowband) extraction in hertz.
     /// `None` and zero are the electrostatic extraction.
     pub frequency_hz: Option<f64>,
+    /// How many times every cell of the panel mesh and of the sheet mesh is
+    /// cut in two along each of its axes, over what `panels` and `sheets`
+    /// say: zero, the default, is their mesh. Each step is strictly finer,
+    /// whatever their limits are, and is what [`refine`] takes: see
+    /// [Refinement](#refinement).
+    pub halvings: u32,
 }
 
 impl Default for Options {
@@ -434,6 +524,7 @@ impl Default for Options {
             temperature_c: None,
             corner: None,
             frequency_hz: None,
+            halvings: 0,
         }
     }
 }
@@ -514,6 +605,7 @@ impl Extraction {
             narrowband: summary.narrowband.as_ref(),
             temperature: summary.temperature.as_ref(),
             floating: (summary.floating.conductors > 0).then_some(&summary.floating),
+            refinement: summary.refinement.as_ref(),
             warnings: summary.warnings.iter().map(WarningJson::of).collect(),
         };
         let mut text = serde_json::to_string_pretty(&report)?;
@@ -554,6 +646,10 @@ pub struct Summary {
     /// Omitted nets, layers without temperature coefficients, and any
     /// material warnings from the CLI's structure reader, bottom to top.
     pub warnings: Vec<Warning>,
+    /// The sheet cells of the resistance meshes of every extracted net.
+    pub cells: usize,
+    /// What [`refine`] found between its meshes: `None` from [`extract`].
+    pub refinement: Option<RefinementReport>,
 }
 
 /// The [`conductance_stage`](Narrowband::conductance_stage) of the substrate
@@ -908,6 +1004,8 @@ struct Report<'a> {
     temperature: Option<&'a Temperature>,
     #[serde(skip_serializing_if = "Option::is_none")]
     floating: Option<&'a Floating>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refinement: Option<&'a RefinementReport>,
     warnings: Vec<WarningJson<'a>>,
 }
 
@@ -994,6 +1092,25 @@ pub enum Error {
     Join(rc::Error),
     /// The network could not be reduced.
     Reduce(reduce::Error),
+    /// [`refine`] with a positive frequency over a conducting slab: the
+    /// changes of substrate conductances are not measured.
+    RefinementNarrowband,
+    /// [`Refinement`] asks for no finer mesh, or for a target or a small
+    /// coupling fraction that is not finite and positive.
+    InvalidRefinement,
+    /// A finer mesh of [`refine`], with `halvings` halvings over that of the
+    /// options, could not be extracted.
+    FinerMesh { halvings: u32, error: Box<Error> },
+    /// The target of [`refine`] was not met within its limit of panels: the
+    /// next mesh, of `panels` panels, is above `max_panels`. `change` is the
+    /// largest change between the two finest meshes solved, `None` when
+    /// fewer than two were.
+    NotConverged {
+        target: f64,
+        change: Option<f64>,
+        panels: usize,
+        max_panels: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -1042,6 +1159,41 @@ impl fmt::Display for Error {
             Self::Resistance(error) => write!(f, "{error}"),
             Self::Join(error) => write!(f, "{error}"),
             Self::Reduce(error) => write!(f, "{error}"),
+            Self::RefinementNarrowband => write!(
+                f,
+                "mesh refinement does not measure substrate conductances: give no positive \
+                 frequency over a conducting slab with it"
+            ),
+            Self::InvalidRefinement => write!(
+                f,
+                "a refinement needs one finer mesh or more, or a finite positive target, and a \
+                 finite, not negative small coupling fraction"
+            ),
+            Self::FinerMesh { halvings, error } => write!(
+                f,
+                "the mesh refined by {halvings} halving{} cannot be extracted: {error}",
+                if *halvings == 1 { "" } else { "s" }
+            ),
+            Self::NotConverged {
+                target,
+                change,
+                panels,
+                max_panels,
+            } => {
+                write!(f, "the refinement target {target} was not met: ")?;
+                match change {
+                    Some(change) => write!(
+                        f,
+                        "the largest change between the two finest meshes solved is {change:.3e}"
+                    )?,
+                    None => write!(f, "fewer than two meshes could be compared")?,
+                }
+                write!(
+                    f,
+                    ", and the next mesh holds {panels} panels, above the limit of {max_panels}. \
+                     Nothing is written"
+                )
+            }
         }
     }
 }
@@ -1060,19 +1212,47 @@ pub fn extract(
     dielectric: &Dielectric,
     options: &Options,
 ) -> Result<Extraction, Error> {
+    match extract_within(layout, stackup, dielectric, options, None) {
+        Ok(extraction) => Ok(extraction),
+        Err(Stopped::Failed(error)) => Err(error),
+        Err(Stopped::OverLimit(_)) => unreachable!("there is no limit"),
+    }
+}
+
+/// Why [`extract_within`] gave no extraction.
+enum Stopped {
+    Failed(Error),
+    /// The panels of the mesh, above the limit: nothing was solved.
+    OverLimit(usize),
+}
+
+impl From<Error> for Stopped {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// [`extract`], solving no mesh of more than `max_panels` panels.
+fn extract_within(
+    layout: &Layout,
+    stackup: &Stackup,
+    dielectric: &Dielectric,
+    options: &Options,
+    max_panels: Option<usize>,
+) -> Result<Extraction, Stopped> {
     if let Some(hertz) = options.frequency_hz {
         if !(hertz.is_finite() && hertz >= 0.0) {
-            return Err(Error::InvalidFrequency(hertz));
+            return Err(Error::InvalidFrequency(hertz).into());
         }
         if matches!(dielectric, Dielectric::Homogeneous(_)) {
-            return Err(Error::HomogeneousFrequency);
+            return Err(Error::HomogeneousFrequency.into());
         }
     }
     // The frequency of a complex solve, when this extraction has one.
     let conducting = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
     let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && conducting);
     if frequency.is_some() && options.windowed {
-        return Err(Error::WindowedNarrowband);
+        return Err(Error::WindowedNarrowband.into());
     }
     // The stackup at the temperature, before anything reads a resistance.
     let scaled = options
@@ -1104,7 +1284,11 @@ pub fn extract(
             geometry.floating.insert(net.name.clone());
         }
     }
-    let panels = capacitance::mesh(&geometry, &options.panels).map_err(Error::Mesh)?;
+    let split = 1usize.checked_shl(options.halvings).unwrap_or(usize::MAX);
+    let panels = capacitance::mesh_split(&geometry, &options.panels, split).map_err(Error::Mesh)?;
+    if max_panels.is_some_and(|limit| panels.panels.len() > limit) {
+        return Err(Stopped::OverLimit(panels.panels.len()));
+    }
     let sheets = extracted
         .iter()
         .map(|&net| nets.conductors(net, true).map_err(Error::Layout))
@@ -1112,11 +1296,12 @@ pub fn extract(
     let extractions = sheets
         .iter()
         .map(|sheet| {
-            resistance::extract_multilayer_mesh(
+            resistance::extract_multilayer_mesh_split(
                 &layers(sheet),
                 &sheet.cuts,
                 nets.dbu_um(),
                 &options.sheets,
+                split,
                 &options.solver,
             )
             .map_err(Error::Resistance)
@@ -1533,6 +1718,11 @@ fn summary(
         net_count: summaries.len(),
         port_count,
         nets: summaries,
+        cells: extractions
+            .iter()
+            .map(|extraction| extraction.network.diagnostics.cells)
+            .sum(),
+        refinement: None,
         reduction: reduction.report.clone(),
         floating,
         temperature: None,

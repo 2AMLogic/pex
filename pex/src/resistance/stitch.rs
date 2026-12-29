@@ -62,7 +62,7 @@ pub fn extract_multilayer(
     mesh: &MeshControl,
     solver: &Solver,
 ) -> Result<TerminalNetwork, Error> {
-    let assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 2)?;
+    let assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 1, 2)?;
     reduce(
         &assembled.circuit,
         assembled.names,
@@ -183,7 +183,20 @@ pub fn extract_multilayer_mesh(
     mesh: &MeshControl,
     solver: &Solver,
 ) -> Result<MultilayerExtraction, Error> {
-    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 1)?;
+    extract_multilayer_mesh_split(layers, cuts, dbu_um, mesh, 1, solver)
+}
+
+/// [`extract_multilayer_mesh`] with every cell of `mesh` cut into `split`
+/// along each axis.
+pub(crate) fn extract_multilayer_mesh_split(
+    layers: &[(&str, &Conductor)],
+    cuts: &[ViaCut<'_>],
+    dbu_um: f64,
+    mesh: &MeshControl,
+    split: usize,
+    solver: &Solver,
+) -> Result<MultilayerExtraction, Error> {
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, split, 1)?;
     check_joined(&mut assembled)?;
     let network = if assembled.ports == 1 {
         one_terminal(
@@ -325,7 +338,7 @@ pub fn solve_multilayer_field(
     solver: &Solver,
     terminal_voltages: &[f64],
 ) -> Result<MultilayerField, Error> {
-    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 2)?;
+    let mut assembled = assemble_multilayer(layers, cuts, dbu_um, mesh, 1, 2)?;
     let ports = assembled.ports;
     assert_eq!(
         terminal_voltages.len(),
@@ -404,6 +417,7 @@ fn assemble_multilayer(
     cuts: &[ViaCut<'_>],
     dbu_um: f64,
     mesh: &MeshControl,
+    split: usize,
     minimum_terminals: usize,
 ) -> Result<AssembledMultilayer, Error> {
     if !dbu_um.is_finite() || dbu_um <= 0.0 {
@@ -452,7 +466,7 @@ fn assemble_multilayer(
                 nodes: Vec::new(),
             })
             .collect();
-        let layer = layer_mesh(conductor, mesh, &mut landings)?;
+        let layer = layer_mesh(conductor, mesh, split, &mut landings)?;
         cells += layer.cells;
         if cells > MAX_CELLS {
             return Err(Error::MeshTooLarge(cells));
