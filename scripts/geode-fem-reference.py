@@ -93,19 +93,13 @@ def sky130():
 
 # The boxes and meshes of the sky130 cases: the stack reaches 11.8834 um and
 # must stay below the top wall, so the near box is taller than that of
-# `BOXES`.  The meshes halve the size from 0.2 um, their wires being thinner
-# than the others'.  The size is held for `near_distance` and graded to
+# `BOXES`.  The size is held for `near_distance` and graded to
 # `size_max` only at 10 um: graded as for the other cases (1 um and 3 um),
 # the two met1 wires side by side come out about 1.4 % higher at 0.1 um, and
 # with the default 2D algorithm far higher (`SKY130_ALGORITHM`, issue #162).
 SKY130_BOXES = [
     {"name": "near", "margin": 5.0, "top": 13.0},
     {"name": "far", "margin": 20.0, "top": 20.0},
-]
-SKY130_MESHES = [
-    {"name": "coarse", "size": 0.2, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
-    {"name": "medium", "size": 0.1, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
-    {"name": "fine", "size": 0.05, "size_max": 4.0, "near_distance": 0.5, "far_distance": 10.0},
 ]
 
 # The Gmsh 2D algorithm of the sky130 cases, Delaunay (5), in place of the
@@ -121,6 +115,15 @@ SKY130_MESHES = [
 SKY130_ALGORITHM = 5
 
 
+def sky130_meshes(coarse_um):
+    """Halve the conductor mesh size at each Richardson refinement."""
+    return [
+        {"name": name, "size": coarse_um / divisor, "size_max": 4.0,
+         "near_distance": 0.5, "far_distance": 10.0}
+        for name, divisor in (("coarse", 1), ("medium", 2), ("fine", 4))
+    ]
+
+
 def sky130_cases():
     """Three cases drawn on the conductor layers of the stackup file, each
     wire taking its heights from its layer: two met1 wires side by side, a
@@ -134,19 +137,21 @@ def sky130_cases():
                 bottom, bottom + layers[layer]["thickness_um"]]
 
     common = {"stackup": STACKUP, "dielectrics": dielectrics,
-              "boxes": SKY130_BOXES, "meshes": SKY130_MESHES,
-              "mesh_algorithm": SKY130_ALGORITHM}
+              "boxes": SKY130_BOXES, "mesh_algorithm": SKY130_ALGORITHM}
     return [
         dict(common,
              name="sky130-parallel-met1",
+             meshes=sky130_meshes(0.2),
              description="two met1 wires 1 um wide, 1 um apart and 3 um long on the SKY130 stack",
              wires={"left": wire("met1", 0, 0, 3, 1), "right": wire("met1", 0, 2, 3, 3)}),
         dict(common,
              name="sky130-crossing-met1-met2",
+             meshes=sky130_meshes(0.15),
              description="a met1 wire and a met2 wire, 1 um wide and 3 um long, crossing at right angles",
              wires={"along_x": wire("met1", 0, 2, 3, 3), "along_y": wire("met2", 1, 0, 2, 3)}),
         dict(common,
              name="sky130-neighbours-met1",
+             meshes=sky130_meshes(0.15),
              description="a met1 wire between two met1 neighbours, 1 um wide, 1 um apart and 3 um long",
              wires={"left": wire("met1", 0, 0, 3, 1), "middle": wire("met1", 0, 2, 3, 3),
                     "right": wire("met1", 0, 4, 3, 5)}),
