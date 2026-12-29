@@ -341,7 +341,7 @@ fn series(case: &str) -> Vec<MeshControl> {
     match case {
         "parallel" | "crossing" => vec![graded(0.5, 1), graded(0.5, 2), graded(0.5, 3)],
         "parallel-dielectric" => vec![graded(2.0, 0), graded(1.0, 0)],
-        _ if sky130(case).is_some() => vec![graded(1.5, 0), graded(1.0, 0)],
+        _ if sky130(case).is_some() => vec![graded(0.5, 1), graded(0.5, 2)],
         _ => panic!("no case {case}"),
     }
 }
@@ -415,51 +415,6 @@ fn panel_errors(runs: &[(usize, Maxwell)]) -> Vec<Vec<f64>> {
         .map(|i| {
             (0..last.len())
                 .map(|j| PANEL_SAFETY * (last[i][j] - before[i][j]).abs())
-                .collect()
-        })
-        .collect()
-}
-
-/// The panel error of a SKY130 case that its two even meshes do not show.
-/// Even cells stay far from the charge crowded at the conductor edges, so
-/// two of them can differ by little and both be short of the limit: the
-/// outer coupling of the three wires changes by 0.6% between them and is
-/// 6% short. A graded series is out of reach on the stack, so it is solved
-/// in one dielectric on the same conductors, where it takes seconds: the
-/// error of each entry is what the last even mesh lacks of the finest
-/// graded one, plus what that one may still lack, [`PANEL_SAFETY`] times
-/// its last change, relative to the value on the even mesh.
-fn graded_panel_errors(case: &str, pex: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let stackup = stackup(case, false);
-    let homogeneous = |control: MeshControl| {
-        let panels = mesh(&geometry(&stackup, case), &control).unwrap();
-        solve(
-            &panels,
-            &Medium {
-                epsilon_r: OXIDE,
-                boundary: Boundary::GroundPlane { z_um: 0.0 },
-            },
-            &SolveControl::default(),
-        )
-        .unwrap()
-        .matrix
-    };
-    let graded = |edge_grading| {
-        homogeneous(MeshControl {
-            max_edge_um: 0.5,
-            edge_grading,
-        })
-    };
-    let even = homogeneous(series(case).pop().unwrap());
-    let (before, finest) = (graded(2), graded(3));
-    (0..pex.len())
-        .map(|i| {
-            (0..pex.len())
-                .map(|j| {
-                    let short = (finest[i][j] - even[i][j]).abs()
-                        + PANEL_SAFETY * (finest[i][j] - before[i][j]).abs();
-                    short / even[i][j].abs() * pex[i][j].abs()
-                })
                 .collect()
         })
         .collect()
@@ -733,18 +688,7 @@ fn measure(case: &str) -> Measured {
         }
     }
     let last = &runs[runs.len() - 1].1.matrix;
-    let mut panel_error = panel_errors(&runs);
-    if sky130(case).is_some() {
-        // The larger of the two estimates, entry by entry.
-        for (row, graded) in panel_error
-            .iter_mut()
-            .zip(graded_panel_errors(case, last))
-        {
-            for (error, graded) in row.iter_mut().zip(graded) {
-                *error = error.max(graded);
-            }
-        }
-    }
+    let panel_error = panel_errors(&runs);
     let rows = compare(last, &panel_error, &reference);
     let panels: Vec<String> = runs.iter().map(|(count, _)| count.to_string()).collect();
     eprintln!(

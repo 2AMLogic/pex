@@ -9,9 +9,7 @@
 #   permittivity of every film: the process stack diagram of "Criteria &
 #   Assumptions" (docs/rules/assumptions.rst, docs/_static/metal_stack.svg),
 #   which labels each level with its bottom elevation in micrometres over the
-#   substrate surface and each dielectric with its K. The elevations agree
-#   with the `height` stanza of the Magic tech file that open_pdks ships,
-#   which klayout-tools' `pdk_stackup_sky130` transcribes.
+#   substrate surface and each dielectric with its K.
 # * GDS layer and datatype: docs/rules/gds_layers.csv.
 # * Sheet resistance and cut resistance: docs/rules/rcx/resistance-values.tsv,
 #   its "mohms/sq" column read as milliohms.

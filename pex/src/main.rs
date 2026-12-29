@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+//!     [--corners <corners.json|toml> --corner <name>]
 //!     [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
 //!     [--spef <file>] [--spice <file>] [--json <file>]
 //!     (--epsilon-r <f> [--ground-plane <z um>]
@@ -49,6 +50,15 @@
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
+//!
+//! `--corners` names a [corner file](pex::stackup::corner) and `--corner`
+//! the corner of it to extract at: the stackup is taken to the corner before
+//! the stream is read, the slabs are made a medium and anything is meshed,
+//! and `--temperature` then scales the resistances of the corner. The JSON
+//! summary and the SPEF file name the corner. The two options go together.
+//! Under `--epsilon-r` a corner with a `dielectrics` entry is refused, as
+//! the run reads no slab. Without `--corner` the files are as before, byte
+//! for byte.
 //!
 //! A stackup may give its conductor and via layers temperature
 //! coefficients `tc1` and `tc2` and a reference temperature
@@ -98,6 +108,7 @@ use pex::oasis;
 use pex::pipeline::{self, Dielectric, Options};
 use pex::spef;
 use pex::spice;
+use pex::stackup::corner::{Corner, CornerError, Corners};
 use pex::stackup::{Stackup, StackupError};
 
 const USAGE: &str = "\
@@ -105,6 +116,7 @@ pex: a layout model and a stackup to a SPEF file, a SPICE subcircuit and a JSON 
 
 USAGE:
     pex --layout <layout.json|gds|oas> --stackup <stackup.json|toml>
+        [--corners <corners.json|toml> --corner <name>]
         [--layer-map <map.json|toml>] [--cell <name>] [--window <x0,y0,x1,y1>]
         [--spef <file>] [--spice <file>] [--json <file>]
         (--epsilon-r <f> [--ground-plane <z um>] |
@@ -117,6 +129,9 @@ USAGE:
 OPTIONS:
     --layout <file>        OASIS (signature, any name), GDSII (.gds), or a JSON layout model
     --stackup <file>       A stackup document, JSON or TOML by its extension
+    --corners <file>       A corner file, JSON or TOML by its extension; with --corner
+    --corner <name>        Extract at this corner of the corner file (the stackup as
+                           written by default)
     --layer-map <file>     The layer map of a GDSII or OASIS stream: via layers, label layers, pins, JSON or TOML
     --cell <name>          The cell of the stream to read; without it, the only cell no other references
     --window <x0,y0,x1,y1> Keep a GDSII or OASIS stream to the window, in micrometres; whole shapes
@@ -174,6 +189,8 @@ fn main() -> ExitCode {
 struct Args {
     layout: Option<PathBuf>,
     stackup: Option<PathBuf>,
+    corners: Option<PathBuf>,
+    corner: Option<String>,
     layer_map: Option<PathBuf>,
     cell: Option<String>,
     window: Option<String>,
@@ -253,7 +270,8 @@ impl Reader {
     }
 }
 
-fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
+/// Parses the options. `None` is a request for help.
+fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
     let mut parsed = Args::default();
     let mut reader = Reader::new(args);
     while let Some(arg) = reader.next() {
@@ -262,8 +280,11 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             .ok_or_else(|| Fault::Usage("an option is not UTF-8".to_owned()))?
             .to_owned();
         match flag.as_str() {
+            "-h" | "--help" => return Ok(None),
             "--layout" => parsed.layout = Some(reader.path(&flag)?),
             "--stackup" => parsed.stackup = Some(reader.path(&flag)?),
+            "--corners" => parsed.corners = Some(reader.path(&flag)?),
+            "--corner" => parsed.corner = Some(reader.value(&flag)?),
             "--layer-map" => parsed.layer_map = Some(reader.path(&flag)?),
             "--cell" => parsed.cell = Some(reader.value(&flag)?),
             "--window" => parsed.window = Some(reader.value(&flag)?),
@@ -299,7 +320,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, Fault> {
             _ => return Err(Fault::Usage(format!("unknown option {flag:?}"))),
         }
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Why the command did not write its files.
@@ -311,6 +332,9 @@ enum Fault {
         source: io::Error,
     },
     Stackup(StackupError),
+    Corner(CornerError),
+    /// `--epsilon-r` with a corner that changes slabs it does not read.
+    CornerDielectrics(String),
     Layout(serde_json::Error),
     Stream(&'static str, gds::Error),
     Oasis(oasis::Error),
@@ -339,6 +363,12 @@ impl fmt::Display for Fault {
             Self::Usage(message) => write!(f, "{message}"),
             Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Stackup(error) => write!(f, "{error}"),
+            Self::Corner(error) => write!(f, "{error}"),
+            Self::CornerDielectrics(corner) => write!(
+                f,
+                "corner `{corner}` has a `dielectrics` entry and --epsilon-r reads no slab of \
+                 the stackup: use --stratified"
+            ),
             Self::Layout(error) => write!(f, "the layout is not in its JSON form: {error}"),
             Self::Stream(format, error) => write!(f, "the {format} stream cannot be read: {error}"),
             Self::Oasis(error) => write!(f, "the OASIS stream cannot be read: {error}"),
@@ -381,6 +411,33 @@ fn stackup(path: &Path) -> Result<Stackup, Fault> {
         }
     }
     .map_err(Fault::Stackup)
+}
+
+/// The corner `--corner` picks of the file `--corners` names, when they are
+/// given.
+fn corner(args: &Args) -> Result<Option<Corner>, Fault> {
+    let (path, name) = match (&args.corners, &args.corner) {
+        (None, None) => return Ok(None),
+        (Some(path), Some(name)) => (path, name),
+        (Some(_), None) => return Err(Fault::Usage("--corners needs --corner".to_owned())),
+        (None, Some(_)) => return Err(Fault::Usage("--corner needs --corners".to_owned())),
+    };
+    let load = match path.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => Corners::from_json,
+        Some("toml") => Corners::from_toml,
+        _ => {
+            return Err(Fault::Usage(format!(
+                "the corner file {} is neither a .json nor a .toml file",
+                path.display()
+            )));
+        }
+    };
+    let corners = load(&read(path)?).map_err(Fault::Corner)?;
+    let corner = corners.get(name).map_err(Fault::Corner)?;
+    if args.epsilon_r.is_some() && !args.stratified && corner.changes_dielectrics() {
+        return Err(Fault::CornerDielectrics(name.clone()));
+    }
+    Ok(Some(corner.clone()))
 }
 
 /// Open the layout once. Sniff its signature before applying filename rules.
@@ -575,6 +632,7 @@ fn options(args: &Args) -> Options {
         options.threshold_s = threshold_s;
     }
     options.temperature_c = args.temperature_c;
+    options.corner = args.corner.clone();
     options.windowed = args.windowed;
     if let Some(halo_um) = args.halo {
         options.windows.halo_um = halo_um;
@@ -590,11 +648,10 @@ fn options(args: &Args) -> Options {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Fault> {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let Some(args) = parse(args)? else {
         println!("{USAGE}");
         return Ok(());
-    }
-    let args = parse(args)?;
+    };
     let missing = |flag: &str| Fault::Usage(format!("{flag} is needed"));
     let layout_path = args.layout.clone().ok_or_else(|| missing("--layout"))?;
     let stackup_path = args.stackup.clone().ok_or_else(|| missing("--stackup"))?;
@@ -612,6 +669,9 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         ("--layout", resolved_path(&layout_path)),
         ("--stackup", resolved_path(&stackup_path)),
     ];
+    if let Some(path) = &args.corners {
+        named.push(("--corners", resolved_path(path)));
+    }
     let map = args.layer_map.as_deref().map(|path| ("--layer-map", path));
     let outputs = outputs
         .into_iter()
@@ -626,7 +686,10 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         }
         named.push((flag, resolved));
     }
-    let stackup = stackup(&stackup_path)?;
+    let mut stackup = stackup(&stackup_path)?;
+    if let Some(corner) = corner(&args)? {
+        stackup = corner.apply(&stackup).map_err(Fault::Corner)?;
+    }
     let (layout, stream_warnings) = layout(
         &layout_path,
         &stackup,

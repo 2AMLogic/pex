@@ -50,7 +50,8 @@ pex --layout top.gds --stackup stackup.toml --layer-map layers.json \
     --epsilon-r 3.9 --ground-plane 0 --max-edge 1 --max-cell 1000
 ```
 
-`pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
+`--corners <file> --corner <name>` extracts at a process corner: see
+[Process corners](#process-corners). `pex --help` lists the options. [`pex::layout`](pex/src/layout.rs) documents
 the JSON layout format. [`pex::oasis`](pex/src/oasis.rs) recognizes an OASIS
 1.0 file by its 13-byte signature, including when its filename ends in
 `.gds`. Other `.gds` files use [`pex::gds`](pex/src/gds.rs). Other inputs
@@ -100,6 +101,50 @@ keeps its resistance and is named in a warning, and a coefficient with no
 reference temperature is refused. The JSON summary records the
 temperature under `temperature` and the SPEF file carries it as a
 comment. Without `--temperature` the files are byte for byte as before.
+
+### Process corners
+
+A corner file, TOML or JSON, names corners and, per layer, replaces or
+scales thickness, sheet resistance, resistance per cut and permittivity of
+one stackup. Conductors are referred to by name, vias by `lower` and
+`upper`, and dielectrics, which have no name, by their position in
+`dielectrics`, from 0:
+
+```toml
+[[corners]]
+name = "cworst"
+
+[[corners.dielectrics]]
+index = 0
+thickness_scale = 0.9
+epsilon_r_scale = 1.05
+
+[[corners.conductors]]
+layer = "M1"
+thickness_scale = 1.1
+sheet_resistance_scale = 0.9
+
+[[corners.vias]]
+lower = "M1"
+upper = "M2"
+resistance_per_cut_ohm = 4.0
+```
+
+```sh
+pex --layout layout.json --stackup stackup.toml \
+    --corners corners.toml --corner cworst \
+    --stratified --spef cworst.spef --json cworst.json --max-edge 1 --max-cell 1000
+```
+
+A dielectric whose thickness changes moves every height at or above its top
+face by the difference, keeps heights below its bottom face and keeps the
+fraction of a height inside it. A conductor whose thickness changes keeps
+its bottom face and moves nothing. `--temperature` scales the resistances
+the corner gives. Under `--epsilon-r`, which reads no slab, a corner with a
+`dielectrics` entry is refused. The JSON summary and the SPEF file name the
+corner; without `--corner` the files are byte for byte as before. The rules
+are in [`pex::stackup::corner`](pex/src/stackup/corner.rs), and
+`cargo test --test corner` checks them.
 
 ## Why build this
 
@@ -176,6 +221,7 @@ geometries, solver settings, references, and results are in the
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
+One layout has been compared with Magic, below.
 
 `cargo test --test geode_fem -- --nocapture` compares the capacitance solve
 with `geode-fem` field solutions for conductors of finite thickness, the
@@ -193,8 +239,27 @@ controls, one uniform dielectric for the stratified pair and the layers'
 heights exchanged for the crossing wires, are refused. The table and how
 each error is derived are in the documentation of
 [`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates, the stackups of a real process, and Magic
-reference runs.
+solver: conductive substrates and the stackups of a real process.
+
+`cargo test --test magic -- --nocapture` holds one whole extraction, from a
+GDSII file of eight nets on li1, met1 and met2 to the capacitance between
+nets and the resistance of each, to a committed run beside Magic 8.3.683
+with the sky130A technology file of open_pdks `f6eeac7`. The stack is
+`pex/tests/fixtures/sky130-stackup.toml`, which cites the public source of
+every value, and `pex` takes its dielectric slabs with thin sheets.
+`scripts/magic-reference.py` draws the layout, runs both tools and records
+their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
+`python3 scripts/magic-reference.py table` prints every entry. The test
+calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
+1.7 % lower except on the net with vias, 71 % higher (the mcon value,
+#180), and total capacitances 5 to 36 % lower, mostly because thin sheets
+have no side walls. The coupling of two parallel lines is 23 % lower and
+that of a crossing 92 % higher, which no stated model difference accounts
+for (#179); couplings below 10 aF, several of which Magic does not report,
+differ by up to two orders of magnitude. Magic uses fitted rules, so this
+is a plausibility check and not an accuracy figure. A second test raises
+met1 by 0.1 µm, which the recorded values catch and the wide bounds
+against Magic do not.
 
 `cargo test --test geode_conduction -- --nocapture` compares the
 two-terminal resistance of `pex::resistance`, on one sheet and through via
