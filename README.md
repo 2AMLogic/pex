@@ -251,8 +251,7 @@ every value, and `pex` takes its dielectric slabs with thin sheets.
 their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
 `python3 scripts/magic-reference.py table` prints every entry. The test
 calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
-1.7 % lower except on the net with vias, 71 % higher (the mcon value,
-#180), and total capacitances 5 to 36 % lower, mostly because thin sheets
+1.7 % lower except on the net with vias, 4.1 % lower, and total capacitances 5 to 36 % lower, mostly because thin sheets
 have no side walls. The coupling of two parallel lines is 23 % lower and
 that of a crossing 92 % higher, which no stated model difference accounts
 for (#179); couplings below 10 aF, several of which Magic does not report,
