@@ -8,6 +8,7 @@
   "commit": "2241f4cb74928870b27a9a9a250b68a7da042fc1",
   "commands": [
    "geode mesh <layout.json> --analysis capacitance --mesh-out <mesh.msh> --spec-out <spec.json>",
+   "gmsh <mesh.geo> -3 -o <mesh.msh>  (cases with `mesh_algorithm`, after setting `Mesh.Algorithm` in the script to it)",
    "geode capacitance <spec.json> --threads 2 -o <report.json>"
   ],
   "command": "scripts/geode-fem-reference.py --geode geode --gmsh gmsh --work <dir> --output pex/tests/fixtures/geode-fem.json",
@@ -18,41 +19,6 @@
   "length": "um",
   "capacitance": "F"
  },
- "boxes": [
-  {
-   "name": "near",
-   "margin": 5.0,
-   "top": 5.0
-  },
-  {
-   "name": "far",
-   "margin": 20.0,
-   "top": 20.0
-  }
- ],
- "meshes": [
-  {
-   "name": "coarse",
-   "size": 0.4,
-   "size_max": 4.0,
-   "near_distance": 1.0,
-   "far_distance": 3.0
-  },
-  {
-   "name": "medium",
-   "size": 0.2,
-   "size_max": 4.0,
-   "near_distance": 1.0,
-   "far_distance": 3.0
-  },
-  {
-   "name": "fine",
-   "size": 0.1,
-   "size_max": 4.0,
-   "near_distance": 1.0,
-   "far_distance": 3.0
-  }
- ],
  "natural_walls": {
   "under": 0.5,
   "gap": 0.5
@@ -86,6 +52,41 @@
      3.9
     ]
    ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 5.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.4,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "medium",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "fine",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    }
+   ],
    "runs": [
     {
      "box": "near",
@@ -110,7 +111,7 @@
        2.425244387760634e-15
       ]
      ],
-     "wall_time_s": 0.27
+     "wall_time_s": 0.28
     },
     {
      "box": "near",
@@ -135,7 +136,7 @@
        2.205739752796328e-15
       ]
      ],
-     "wall_time_s": 1.42
+     "wall_time_s": 2.02
     },
     {
      "box": "near",
@@ -160,7 +161,7 @@
        2.129027690081303e-15
       ]
      ],
-     "wall_time_s": 17.13
+     "wall_time_s": 42.79
     },
     {
      "box": "near",
@@ -185,7 +186,7 @@
        2.3663807762620487e-15
       ]
      ],
-     "wall_time_s": 0.4
+     "wall_time_s": 0.91
     },
     {
      "box": "near",
@@ -210,7 +211,7 @@
        2.1552279759423568e-15
       ]
      ],
-     "wall_time_s": 1.99
+     "wall_time_s": 5.39
     },
     {
      "box": "near",
@@ -235,7 +236,7 @@
        2.0835003316907486e-15
       ]
      ],
-     "wall_time_s": 21.0
+     "wall_time_s": 58.61
     },
     {
      "box": "far",
@@ -260,7 +261,7 @@
        2.4034412965044303e-15
       ]
      ],
-     "wall_time_s": 0.3
+     "wall_time_s": 0.72
     },
     {
      "box": "far",
@@ -285,7 +286,7 @@
        2.184586274398603e-15
       ]
      ],
-     "wall_time_s": 1.51
+     "wall_time_s": 4.11
     },
     {
      "box": "far",
@@ -310,7 +311,7 @@
        2.1095894410268856e-15
       ]
      ],
-     "wall_time_s": 16.73
+     "wall_time_s": 53.79
     },
     {
      "box": "far",
@@ -335,7 +336,7 @@
        2.418144925558119e-15
       ]
      ],
-     "wall_time_s": 0.43
+     "wall_time_s": 1.01
     },
     {
      "box": "far",
@@ -360,7 +361,7 @@
        2.1849269331587126e-15
       ]
      ],
-     "wall_time_s": 1.48
+     "wall_time_s": 3.99
     },
     {
      "box": "far",
@@ -385,7 +386,7 @@
        2.1074553333236873e-15
       ]
      ],
-     "wall_time_s": 17.54
+     "wall_time_s": 54.11
     }
    ]
   },
@@ -422,6 +423,41 @@
      1.0
     ]
    ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 5.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.4,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "medium",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "fine",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    }
+   ],
    "runs": [
     {
      "box": "near",
@@ -446,7 +482,7 @@
        1.972017600779611e-15
       ]
      ],
-     "wall_time_s": 0.27
+     "wall_time_s": 0.64
     },
     {
      "box": "near",
@@ -471,7 +507,7 @@
        1.793808512662611e-15
       ]
      ],
-     "wall_time_s": 1.45
+     "wall_time_s": 3.77
     },
     {
      "box": "near",
@@ -496,7 +532,7 @@
        1.7392930160188335e-15
       ]
      ],
-     "wall_time_s": 16.8
+     "wall_time_s": 48.21
     },
     {
      "box": "near",
@@ -521,7 +557,7 @@
        1.9581100508115014e-15
       ]
      ],
-     "wall_time_s": 0.44
+     "wall_time_s": 1.0
     },
     {
      "box": "near",
@@ -546,7 +582,7 @@
        1.7891085543258658e-15
       ]
      ],
-     "wall_time_s": 1.99
+     "wall_time_s": 5.64
     },
     {
      "box": "near",
@@ -571,7 +607,7 @@
        1.7315707172513924e-15
       ]
      ],
-     "wall_time_s": 21.08
+     "wall_time_s": 63.07
     },
     {
      "box": "far",
@@ -596,7 +632,7 @@
        1.9717684668280266e-15
       ]
      ],
-     "wall_time_s": 0.66
+     "wall_time_s": 0.85
     },
     {
      "box": "far",
@@ -621,7 +657,7 @@
        1.7918454768539215e-15
       ]
      ],
-     "wall_time_s": 2.32
+     "wall_time_s": 4.31
     },
     {
      "box": "far",
@@ -646,7 +682,7 @@
        1.7345775789011062e-15
       ]
      ],
-     "wall_time_s": 17.98
+     "wall_time_s": 53.63
     },
     {
      "box": "far",
@@ -671,7 +707,7 @@
        1.9743451742856974e-15
       ]
      ],
-     "wall_time_s": 0.68
+     "wall_time_s": 1.28
     },
     {
      "box": "far",
@@ -696,7 +732,7 @@
        1.794409201381828e-15
       ]
      ],
-     "wall_time_s": 1.36
+     "wall_time_s": 4.1
     },
     {
      "box": "far",
@@ -721,7 +757,7 @@
        1.7340156040765692e-15
       ]
      ],
-     "wall_time_s": 19.54
+     "wall_time_s": 53.58
     }
    ]
   },
@@ -753,6 +789,41 @@
      3.9
     ]
    ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 5.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.4,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "medium",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    },
+    {
+     "name": "fine",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 1.0,
+     "far_distance": 3.0
+    }
+   ],
    "runs": [
     {
      "box": "near",
@@ -777,7 +848,7 @@
        1.4525795740135672e-15
       ]
      ],
-     "wall_time_s": 0.3
+     "wall_time_s": 0.6
     },
     {
      "box": "near",
@@ -802,7 +873,7 @@
        1.3224489133661437e-15
       ]
      ],
-     "wall_time_s": 1.22
+     "wall_time_s": 2.62
     },
     {
      "box": "near",
@@ -827,7 +898,7 @@
        1.2745390211902077e-15
       ]
      ],
-     "wall_time_s": 14.63
+     "wall_time_s": 39.51
     },
     {
      "box": "near",
@@ -852,7 +923,7 @@
        1.3670226964269371e-15
       ]
      ],
-     "wall_time_s": 0.29
+     "wall_time_s": 0.79
     },
     {
      "box": "near",
@@ -877,7 +948,7 @@
        1.2396089256143407e-15
       ]
      ],
-     "wall_time_s": 1.38
+     "wall_time_s": 3.68
     },
     {
      "box": "near",
@@ -902,7 +973,7 @@
        1.194123922205984e-15
       ]
      ],
-     "wall_time_s": 13.51
+     "wall_time_s": 44.33
     },
     {
      "box": "far",
@@ -927,7 +998,7 @@
        1.3987488021640822e-15
       ]
      ],
-     "wall_time_s": 0.31
+     "wall_time_s": 0.96
     },
     {
      "box": "far",
@@ -952,7 +1023,7 @@
        1.2813094616562283e-15
       ]
      ],
-     "wall_time_s": 1.31
+     "wall_time_s": 4.71
     },
     {
      "box": "far",
@@ -977,7 +1048,7 @@
        1.2339438976176868e-15
       ]
      ],
-     "wall_time_s": 13.56
+     "wall_time_s": 38.8
     },
     {
      "box": "far",
@@ -1002,7 +1073,7 @@
        1.3919364007075956e-15
       ]
      ],
-     "wall_time_s": 0.48
+     "wall_time_s": 1.0
     },
     {
      "box": "far",
@@ -1027,7 +1098,7 @@
        1.278896315508721e-15
       ]
      ],
-     "wall_time_s": 1.79
+     "wall_time_s": 4.51
     },
     {
      "box": "far",
@@ -1052,7 +1123,1365 @@
        1.230812553153977e-15
       ]
      ],
-     "wall_time_s": 18.33
+     "wall_time_s": 52.4
+    }
+   ]
+  },
+  {
+   "stackup": "pex/tests/fixtures/sky130-stackup.toml",
+   "dielectrics": [
+    [
+     0.0,
+     0.9361,
+     3.9
+    ],
+    [
+     0.9361,
+     1.1111,
+     7.3
+    ],
+    [
+     1.1111,
+     1.3761,
+     4.05
+    ],
+    [
+     1.3761,
+     2.0061,
+     4.5
+    ],
+    [
+     2.0061,
+     2.7861000000000002,
+     4.2
+    ],
+    [
+     2.7861,
+     4.0211,
+     4.1
+    ],
+    [
+     4.0211,
+     5.3711,
+     4.0
+    ],
+    [
+     5.3711,
+     5.7488,
+     7.5
+    ],
+    [
+     5.7488,
+     7.2611,
+     3.9
+    ],
+    [
+     7.2611,
+     11.8834,
+     2.94
+    ],
+    [
+     11.8834,
+     null,
+     1.0
+    ]
+   ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 13.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "medium",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "fine",
+     "size": 0.05,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    }
+   ],
+   "mesh_algorithm": 5,
+   "name": "sky130-parallel-met1",
+   "description": "two met1 wires 1 um wide, 1 um apart and 3 um long on the SKY130 stack",
+   "wires": {
+    "left": [
+     0.0,
+     0.0,
+     3.0,
+     1.0,
+     1.3761,
+     1.7361
+    ],
+    "right": [
+     0.0,
+     2.0,
+     3.0,
+     3.0,
+     1.3761,
+     1.7361
+    ]
+   },
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 5643,
+     "n_tets": 31148,
+     "n_dof": 5643,
+     "layout_sha256": "6cbd3c7668f64882d748f13ae2373fabe388b146b69a7842716c08ae96ff3d1d",
+     "mesh_sha256": "a71df20de887c3c7d314c7fd3d1f079565998db858b09018d7ef18fda32338da",
+     "c_farad": [
+      [
+       6.281696117110977e-16,
+       -1.4357174243227098e-16
+      ],
+      [
+       -1.4357174243227098e-16,
+       6.276994566921857e-16
+      ]
+     ],
+     "wall_time_s": 3.53
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 22645,
+     "n_tets": 130442,
+     "n_dof": 22645,
+     "layout_sha256": "80cb6beda371daf6bdeec7240e23ae3d5ac0729da8c14789a85a11cadd908422",
+     "mesh_sha256": "c612a1d43eb4cd398fb10f02a2f3177a32c9d2bab2d60a986020ca6ac8381ae4",
+     "c_farad": [
+      [
+       6.014533227227401e-16,
+       -1.32460037613252e-16
+      ],
+      [
+       -1.32460037613252e-16,
+       6.013169377039978e-16
+      ]
+     ],
+     "wall_time_s": 13.06
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 133424,
+     "n_tets": 798906,
+     "n_dof": 133424,
+     "layout_sha256": "ee2af6fad4d9a95d195947482e732ac10b59ad1a5754ade73716ed65fab24c10",
+     "mesh_sha256": "2408e6e58945a09051370651d74a47c6912300b6c672a2deec37a1f6592f9c6e",
+     "c_farad": [
+      [
+       5.904111580038901e-16,
+       -1.2805893681994296e-16
+      ],
+      [
+       -1.2805893681994296e-16,
+       5.903506498940338e-16
+      ]
+     ],
+     "wall_time_s": 220.18
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 5830,
+     "n_tets": 32396,
+     "n_dof": 5830,
+     "layout_sha256": "51a2284b7bba41fa28cfeb5065de87bb08c9b804b43ef30785281dd1cb557503",
+     "mesh_sha256": "1c338c0bf0af4a955eb74ee8d4141e7a4f5e2395e47e3d120b4f244386bfdc9b",
+     "c_farad": [
+      [
+       6.152129650362759e-16,
+       -1.553335242721325e-16
+      ],
+      [
+       -1.553335242721325e-16,
+       6.152777255935546e-16
+      ]
+     ],
+     "wall_time_s": 3.64
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 22793,
+     "n_tets": 131546,
+     "n_dof": 22793,
+     "layout_sha256": "3a4791ea8e8d8c5e9af22f0d250055d77a65699988191f089fc8f34fc772c038",
+     "mesh_sha256": "979786449a0e6da4c598c6e7a2a4264ca7366478db848642a5192fd77908db79",
+     "c_farad": [
+      [
+       5.892544353242747e-16,
+       -1.4335370685296958e-16
+      ],
+      [
+       -1.4335370685296958e-16,
+       5.889174139439403e-16
+      ]
+     ],
+     "wall_time_s": 15.07
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 133651,
+     "n_tets": 800941,
+     "n_dof": 133651,
+     "layout_sha256": "8739887eb3789ebbe7120a5d683d0b54b56752781efd42ef1532df770b989a6b",
+     "mesh_sha256": "be951fea1b4613bcd346d58795aa8179b143c23e68bd6057e31718b561fdb5e2",
+     "c_farad": [
+      [
+       5.781860379812156e-16,
+       -1.3845773681093946e-16
+      ],
+      [
+       -1.3845773681093946e-16,
+       5.781525336008894e-16
+      ]
+     ],
+     "wall_time_s": 231.61
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 7713,
+     "n_tets": 42017,
+     "n_dof": 7713,
+     "layout_sha256": "9c69be3876cdab5dc089d968044ee11303cc983c0a881f0950643c0d764ad97e",
+     "mesh_sha256": "d35ff9cfe0556755920463defb808c1e747cfdd2fb25777af20fe6f37e868303",
+     "c_farad": [
+      [
+       6.234446660382492e-16,
+       -1.4628098667501062e-16
+      ],
+      [
+       -1.4628098667501062e-16,
+       6.234524295349992e-16
+      ]
+     ],
+     "wall_time_s": 6.25
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 24572,
+     "n_tets": 140362,
+     "n_dof": 24572,
+     "layout_sha256": "8b4075b41f0d8e3188e748d9cf97f6992e19a041cdd1345865aaf3df051979e1",
+     "mesh_sha256": "9de0993db14f0afbf9578ceecb5ab0ba625fb2e7c96f5312efac87dbe510cbc0",
+     "c_farad": [
+      [
+       5.982351234537344e-16,
+       -1.353474881490832e-16
+      ],
+      [
+       -1.353474881490832e-16,
+       5.981555419322487e-16
+      ]
+     ],
+     "wall_time_s": 15.87
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 134889,
+     "n_tets": 806395,
+     "n_dof": 134889,
+     "layout_sha256": "bfba0a7f8e0d7c962b8aa58af0ad57da29e9e6e7a227f87c6424e33b3b43c19d",
+     "mesh_sha256": "b8cae4bb3b7871dafabeeeccee73db7d2157857c927b254b303b4ada13ee5c95",
+     "c_farad": [
+      [
+       5.871876016070427e-16,
+       -1.3073878166147587e-16
+      ],
+      [
+       -1.3073878166147587e-16,
+       5.870303843147701e-16
+      ]
+     ],
+     "wall_time_s": 179.48
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 8052,
+     "n_tets": 44201,
+     "n_dof": 8052,
+     "layout_sha256": "fdbce7ce4cad7887dff1720fd178c2eeb2718cbc6ce0736e1907924b4a89cb66",
+     "mesh_sha256": "511dd246afc525f0561103bcf4904400a05b889006140255e663030e5cac6dbd",
+     "c_farad": [
+      [
+       6.230879410995685e-16,
+       -1.462148416831973e-16
+      ],
+      [
+       -1.462148416831973e-16,
+       6.224458728790621e-16
+      ]
+     ],
+     "wall_time_s": 4.93
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 25010,
+     "n_tets": 143056,
+     "n_dof": 25010,
+     "layout_sha256": "730fc8eebeda6ab9747366d77e0226b1e73f0b4906346fec6b02e7192010421b",
+     "mesh_sha256": "5d10e6c800c1627b17e32a1d91aae62297dcdad5c499b6190125c9c5fae6a4c8",
+     "c_farad": [
+      [
+       5.978680453976566e-16,
+       -1.355721405581113e-16
+      ],
+      [
+       -1.355721405581113e-16,
+       5.979157509932822e-16
+      ]
+     ],
+     "wall_time_s": 14.69
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "right"
+     ],
+     "n_nodes": 135242,
+     "n_tets": 808637,
+     "n_dof": 135242,
+     "layout_sha256": "c8d6c54583e0ca2361d37716d1b7901a79fa21a7f9a883130dd9ceafa51dc9b4",
+     "mesh_sha256": "c17ef20975d2c48dcdcb92330f782c4c21edbea66f8e1271d1f3517ff2241120",
+     "c_farad": [
+      [
+       5.869172293018374e-16,
+       -1.3089958901284361e-16
+      ],
+      [
+       -1.3089958901284361e-16,
+       5.868732737993714e-16
+      ]
+     ],
+     "wall_time_s": 181.69
+    }
+   ]
+  },
+  {
+   "stackup": "pex/tests/fixtures/sky130-stackup.toml",
+   "dielectrics": [
+    [
+     0.0,
+     0.9361,
+     3.9
+    ],
+    [
+     0.9361,
+     1.1111,
+     7.3
+    ],
+    [
+     1.1111,
+     1.3761,
+     4.05
+    ],
+    [
+     1.3761,
+     2.0061,
+     4.5
+    ],
+    [
+     2.0061,
+     2.7861000000000002,
+     4.2
+    ],
+    [
+     2.7861,
+     4.0211,
+     4.1
+    ],
+    [
+     4.0211,
+     5.3711,
+     4.0
+    ],
+    [
+     5.3711,
+     5.7488,
+     7.5
+    ],
+    [
+     5.7488,
+     7.2611,
+     3.9
+    ],
+    [
+     7.2611,
+     11.8834,
+     2.94
+    ],
+    [
+     11.8834,
+     null,
+     1.0
+    ]
+   ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 13.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "medium",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "fine",
+     "size": 0.05,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    }
+   ],
+   "mesh_algorithm": 5,
+   "name": "sky130-crossing-met1-met2",
+   "description": "a met1 wire and a met2 wire, 1 um wide and 3 um long, crossing at right angles",
+   "wires": {
+    "along_x": [
+     0.0,
+     2.0,
+     3.0,
+     3.0,
+     1.3761,
+     1.7361
+    ],
+    "along_y": [
+     1.0,
+     0.0,
+     2.0,
+     3.0,
+     2.0061,
+     2.3661
+    ]
+   },
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 4986,
+     "n_tets": 27311,
+     "n_dof": 4986,
+     "layout_sha256": "06f7ffde47b40eafa348377fd9f459419cf966bd2fcf64454263b868e22662ef",
+     "mesh_sha256": "192d428b10415d4b9a7d0d282a0574ec53d2e4624458b98fb6f2f4d26c960195",
+     "c_farad": [
+      [
+       8.954035919700705e-16,
+       -4.479629773104117e-16
+      ],
+      [
+       -4.479629773104117e-16,
+       8.098284244320347e-16
+      ]
+     ],
+     "wall_time_s": 3.23
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 19761,
+     "n_tets": 113285,
+     "n_dof": 19761,
+     "layout_sha256": "8f0db0642c0fee5319ba66768ea3d34067e45b6de64d96934ab973ef3ec2e760",
+     "mesh_sha256": "b4653cbe9504a855bea64d8a88868206fc4cf2ae7cfd8343ccded51358a39a2b",
+     "c_farad": [
+      [
+       8.412815741410698e-16,
+       -4.085640099240293e-16
+      ],
+      [
+       -4.085640099240293e-16,
+       7.595977290614699e-16
+      ]
+     ],
+     "wall_time_s": 10.48
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 113454,
+     "n_tets": 675840,
+     "n_dof": 113454,
+     "layout_sha256": "a0088c5527199e90b5f626124495ad91e9847cebb542d3dae3139f6eaf1930cf",
+     "mesh_sha256": "fb327e025ef0f18d2e340f7caf10a2fe196450009c4f792abe11e4ccff299f1a",
+     "c_farad": [
+      [
+       8.20178924103868e-16,
+       -3.9415050763190717e-16
+      ],
+      [
+       -3.9415050763190717e-16,
+       7.408106397902557e-16
+      ]
+     ],
+     "wall_time_s": 145.6
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 5158,
+     "n_tets": 28470,
+     "n_dof": 5158,
+     "layout_sha256": "bb0e328f809f49c72c92990c093561e33ec27af2446af89bb067b6a61bbccaf4",
+     "mesh_sha256": "5a06e8cf8f63e9ff9c19dbae3fb7bfbed76719a42bf102688adf3a6d28ecfcc4",
+     "c_farad": [
+      [
+       8.860317168440848e-16,
+       -4.566024348799874e-16
+      ],
+      [
+       -4.566024348799874e-16,
+       7.891699579860287e-16
+      ]
+     ],
+     "wall_time_s": 3.61
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 19957,
+     "n_tets": 114558,
+     "n_dof": 19957,
+     "layout_sha256": "04930b01375dcf018a245dd58ba5a24196bc7e7a5733f84ef93fd27725e23c0d",
+     "mesh_sha256": "4254c073e412ab60b2a92d54772cddcf0fe3071bc895447008e0722ea970b998",
+     "c_farad": [
+      [
+       8.350255882143954e-16,
+       -4.184951642789408e-16
+      ],
+      [
+       -4.184951642789408e-16,
+       7.42392932780654e-16
+      ]
+     ],
+     "wall_time_s": 12.0
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 113595,
+     "n_tets": 676952,
+     "n_dof": 113595,
+     "layout_sha256": "ca166ba393ee7e88e8972c9bce151f77462a0e3db4f07bc4f68d7463ccb978ca",
+     "mesh_sha256": "a2bb630d29e8b6a99019d477f8e86cfae590c97ce0880f6ef82ee8113b0b3197",
+     "c_farad": [
+      [
+       8.140210215692605e-16,
+       -4.0380690555823063e-16
+      ],
+      [
+       -4.0380690555823063e-16,
+       7.239658136904373e-16
+      ]
+     ],
+     "wall_time_s": 140.14
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 7017,
+     "n_tets": 37816,
+     "n_dof": 7017,
+     "layout_sha256": "f75eaffe490acb894054422883e19eb2e2afda36f50c5b03927c00b7f722b233",
+     "mesh_sha256": "3d2d2f5c3ee1675024cbbd5399fd798a4986b43a6a8fada1629d8f5f43869956",
+     "c_farad": [
+      [
+       8.939790808933563e-16,
+       -4.498898385303283e-16
+      ],
+      [
+       -4.498898385303283e-16,
+       8.02999052541464e-16
+      ]
+     ],
+     "wall_time_s": 3.91
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 21786,
+     "n_tets": 123763,
+     "n_dof": 21786,
+     "layout_sha256": "615eee01552ca252363ab246b88aac30baa9f43b3019fc0eb2580bd2011a757c",
+     "mesh_sha256": "4616f20e404581825fc2b780a683b1f190c416bb8688a0b0c1c369eda92dba4f",
+     "c_farad": [
+      [
+       8.398196892852686e-16,
+       -4.113204797007192e-16
+      ],
+      [
+       -4.113204797007192e-16,
+       7.556869543103865e-16
+      ]
+     ],
+     "wall_time_s": 13.34
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 115645,
+     "n_tets": 687511,
+     "n_dof": 115645,
+     "layout_sha256": "fd8b4795788a04c44c4b1d9990cfa67eaabc4f9a3290dc2899bff4338db06068",
+     "mesh_sha256": "bdf66635f92b9329dac697412e2c14d86318a60fac9f8edf153b08155ced069c",
+     "c_farad": [
+      [
+       8.182213589974058e-16,
+       -3.9658590229446693e-16
+      ],
+      [
+       -3.9658590229446693e-16,
+       7.36298151782005e-16
+      ]
+     ],
+     "wall_time_s": 125.95
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 7380,
+     "n_tets": 40055,
+     "n_dof": 7380,
+     "layout_sha256": "7a93d872df2d2dd0debeda41aaf45358f29c085d692adb56d5a4daad015bd64f",
+     "mesh_sha256": "3e84531380b183edf9f6b2e247097580a8023deb6b6d960b36ac2041aee067a9",
+     "c_farad": [
+      [
+       8.932226537258493e-16,
+       -4.495940699116385e-16
+      ],
+      [
+       -4.495940699116385e-16,
+       8.029386360893464e-16
+      ]
+     ],
+     "wall_time_s": 4.99
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 22188,
+     "n_tets": 126270,
+     "n_dof": 22188,
+     "layout_sha256": "5128814ea0f9746f27ab4f5cd48f92ebc3c414e5746783faaf28d740a90cbc6a",
+     "mesh_sha256": "e3b4db0595c81a47d02572ab2d865fd4dc0fd9c3a6acdc128749a68b809ef266",
+     "c_farad": [
+      [
+       8.3938289191821145e-16,
+       -4.109607209289402e-16
+      ],
+      [
+       -4.109607209289402e-16,
+       7.543765756784346e-16
+      ]
+     ],
+     "wall_time_s": 13.08
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "along_x",
+      "along_y"
+     ],
+     "n_nodes": 116368,
+     "n_tets": 691880,
+     "n_dof": 116368,
+     "layout_sha256": "bfb30df43d9290f44406717c3ee7dbc7fe0564048e2184bcc25c92b8e4f1bedf",
+     "mesh_sha256": "9c9cec8bf7a0f47a01ea75ac07a4d47d34ab7b8c0487dd817104c72c20946f75",
+     "c_farad": [
+      [
+       8.182502461518189e-16,
+       -3.9683735862555324e-16
+      ],
+      [
+       -3.9683735862555324e-16,
+       7.360522571922245e-16
+      ]
+     ],
+     "wall_time_s": 141.22
+    }
+   ]
+  },
+  {
+   "stackup": "pex/tests/fixtures/sky130-stackup.toml",
+   "dielectrics": [
+    [
+     0.0,
+     0.9361,
+     3.9
+    ],
+    [
+     0.9361,
+     1.1111,
+     7.3
+    ],
+    [
+     1.1111,
+     1.3761,
+     4.05
+    ],
+    [
+     1.3761,
+     2.0061,
+     4.5
+    ],
+    [
+     2.0061,
+     2.7861000000000002,
+     4.2
+    ],
+    [
+     2.7861,
+     4.0211,
+     4.1
+    ],
+    [
+     4.0211,
+     5.3711,
+     4.0
+    ],
+    [
+     5.3711,
+     5.7488,
+     7.5
+    ],
+    [
+     5.7488,
+     7.2611,
+     3.9
+    ],
+    [
+     7.2611,
+     11.8834,
+     2.94
+    ],
+    [
+     11.8834,
+     null,
+     1.0
+    ]
+   ],
+   "boxes": [
+    {
+     "name": "near",
+     "margin": 5.0,
+     "top": 13.0
+    },
+    {
+     "name": "far",
+     "margin": 20.0,
+     "top": 20.0
+    }
+   ],
+   "meshes": [
+    {
+     "name": "coarse",
+     "size": 0.2,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "medium",
+     "size": 0.1,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    },
+    {
+     "name": "fine",
+     "size": 0.05,
+     "size_max": 4.0,
+     "near_distance": 0.5,
+     "far_distance": 10.0
+    }
+   ],
+   "mesh_algorithm": 5,
+   "name": "sky130-neighbours-met1",
+   "description": "a met1 wire between two met1 neighbours, 1 um wide, 1 um apart and 3 um long",
+   "wires": {
+    "left": [
+     0.0,
+     0.0,
+     3.0,
+     1.0,
+     1.3761,
+     1.7361
+    ],
+    "middle": [
+     0.0,
+     2.0,
+     3.0,
+     3.0,
+     1.3761,
+     1.7361
+    ],
+    "right": [
+     0.0,
+     4.0,
+     3.0,
+     5.0,
+     1.3761,
+     1.7361
+    ]
+   },
+   "runs": [
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 7748,
+     "n_tets": 43142,
+     "n_dof": 7748,
+     "layout_sha256": "b6bdc404010d91be0276122b303bc0a79f06bc8e52fd9f6d7a360ef658be2f58",
+     "mesh_sha256": "0b2c0c9cfa4fe1dddb96c4f12dc4e02b3c3b04c3e15990fcd3b1e8628a84d205",
+     "c_farad": [
+      [
+       6.269415275138155e-16,
+       -1.409597894584638e-16,
+       -1.1291625460780329e-17
+      ],
+      [
+       -1.409597894584638e-16,
+       6.649434697335802e-16,
+       -1.4109211244331776e-16
+      ],
+      [
+       -1.1291625460780329e-17,
+       -1.4109211244331776e-16,
+       6.27106144368243e-16
+      ]
+     ],
+     "wall_time_s": 4.42
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 32763,
+     "n_tets": 189121,
+     "n_dof": 32763,
+     "layout_sha256": "64fbe73b93b3e276b00b22718e3de2e71f240a523227b6087bb8759a565abcfd",
+     "mesh_sha256": "1e4daf5c64b1e33774cd499becdb8979584b8501df0792f1e465f38c02a4eb61",
+     "c_farad": [
+      [
+       6.012005503314558e-16,
+       -1.3030319816211485e-16,
+       -1.0819375795439148e-17
+      ],
+      [
+       -1.3030319816211485e-16,
+       6.345960563702799e-16,
+       -1.3028513200812756e-16
+      ],
+      [
+       -1.0819375795439148e-17,
+       -1.3028513200812756e-16,
+       6.01389882438399e-16
+      ]
+     ],
+     "wall_time_s": 19.55
+    },
+    {
+     "box": "near",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 196818,
+     "n_tets": 1179577,
+     "n_dof": 196818,
+     "layout_sha256": "36f1a96beef59d1ffd7944c715b8b5a215ad54ef1022c4acf3043b85ae038de6",
+     "mesh_sha256": "e7bf2471425d5ff925b071c5f5ee04bf81d7d6821b17bb4a9aa8a9074b816bf0",
+     "c_farad": [
+      [
+       5.904396706472565e-16,
+       -1.2586626719160594e-16,
+       -1.0610339284720609e-17
+      ],
+      [
+       -1.2586626719160594e-16,
+       6.216706969548741e-16,
+       -1.2594253715839845e-16
+      ],
+      [
+       -1.0610339284720609e-17,
+       -1.2594253715839845e-16,
+       5.904383152817206e-16
+      ]
+     ],
+     "wall_time_s": 298.72
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 7919,
+     "n_tets": 44367,
+     "n_dof": 7919,
+     "layout_sha256": "76b77b3f13c10196a1addaa2880dd0012ff73f713c5bb34dfb663ee60695bdd2",
+     "mesh_sha256": "68aba97ca03dcd58ba965d36cad801c495520db6a2e07cbcf1e95705f6f1ab33",
+     "c_farad": [
+      [
+       6.145843242684974e-16,
+       -1.4859550392273728e-16,
+       -1.9500929773941685e-17
+      ],
+      [
+       -1.4859550392273728e-16,
+       6.600515419079772e-16,
+       -1.494105048129502e-16
+      ],
+      [
+       -1.9500929773941685e-17,
+       -1.494105048129502e-16,
+       6.166589793253294e-16
+      ]
+     ],
+     "wall_time_s": 4.45
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 32972,
+     "n_tets": 190636,
+     "n_dof": 32972,
+     "layout_sha256": "24cc56566c63d48047c0458610b4f671bd1d4790fe63e1ba39a3ab8448fabf5c",
+     "mesh_sha256": "b18d535b044938ee834581d2c2cce05b6a45c4bdafecc4f271d03b6cab712d07",
+     "c_farad": [
+      [
+       5.903901897398635e-16,
+       -1.3758470163842298e-16,
+       -1.8539159431969376e-17
+      ],
+      [
+       -1.3758470163842298e-16,
+       6.28971581944897e-16,
+       -1.3756727657340409e-16
+      ],
+      [
+       -1.8539159431969376e-17,
+       -1.3756727657340409e-16,
+       5.902588047114854e-16
+      ]
+     ],
+     "wall_time_s": 19.49
+    },
+    {
+     "box": "near",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 197463,
+     "n_tets": 1183529,
+     "n_dof": 197463,
+     "layout_sha256": "f4e1d0f5db0db6bdd97aadecd7e42ba5beaa59cc38f5dcfa6b6cd6b2eb6d2aaa",
+     "mesh_sha256": "7682e3e3454692d36845f67d029513e32bbfa67bc5285dae0e2df57c94df5add",
+     "c_farad": [
+      [
+       5.7965032404587185e-16,
+       -1.3297708552189356e-16,
+       -1.814415173248056e-17
+      ],
+      [
+       -1.3297708552189356e-16,
+       6.16085063017367e-16,
+       -1.330082178803172e-16
+      ],
+      [
+       -1.814415173248056e-17,
+       -1.330082178803172e-16,
+       5.795590012478338e-16
+      ]
+     ],
+     "wall_time_s": 435.42
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 9836,
+     "n_tets": 53820,
+     "n_dof": 9836,
+     "layout_sha256": "c26c77c8ba4eea5a660a7fa544140cc0b9ef3d7741b18ec163481ab50485d485",
+     "mesh_sha256": "76aaef7135adfa0d5e7759d38acc67f7d2f6b0e6b14b1885c32cf6cff1e5f24a",
+     "c_farad": [
+      [
+       6.236301255159896e-16,
+       -1.4275202760464862e-16,
+       -1.3425160758998306e-17
+      ],
+      [
+       -1.4275202760464862e-16,
+       6.614749068379396e-16,
+       -1.4284567920155042e-16
+      ],
+      [
+       -1.3425160758998306e-17,
+       -1.4284567920155042e-16,
+       6.232776433111155e-16
+      ]
+     ],
+     "wall_time_s": 6.52
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 34837,
+     "n_tets": 199788,
+     "n_dof": 34837,
+     "layout_sha256": "c4b65a7a3ac0b30ea92b2e6abc96e46b8a3d6d473f05e8de6b5a062022d31f01",
+     "mesh_sha256": "7b004c652a0bda06026ccf60d85c5379f6b80172bf7fd4ad76c32fa7e4da8609",
+     "c_farad": [
+      [
+       5.985843174236187e-16,
+       -1.323421737800721e-16,
+       -1.2830552463445271e-17
+      ],
+      [
+       -1.323421737800721e-16,
+       6.329234829515028e-16,
+       -1.3228667533687655e-16
+      ],
+      [
+       -1.2830552463445271e-17,
+       -1.3228667533687655e-16,
+       5.982942109025312e-16
+      ]
+     ],
+     "wall_time_s": 24.81
+    },
+    {
+     "box": "far",
+     "walls": "grounded",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 198666,
+     "n_tets": 1189049,
+     "n_dof": 198666,
+     "layout_sha256": "5bb6b0c537c59f4894f966d52e15140c98389a8f0b7baa0bb2415963748c388c",
+     "mesh_sha256": "3de28ca53485bb5f299eede8c96a9d7892dae2357573cdbb6930959636bb0b01",
+     "c_farad": [
+      [
+       5.873425926076554e-16,
+       -1.2785880558156053e-16,
+       -1.2538694207549243e-17
+      ],
+      [
+       -1.2785880558156053e-16,
+       6.20327239393583e-16,
+       -1.2787110471046563e-16
+      ],
+      [
+       -1.2538694207549243e-17,
+       -1.2787110471046563e-16,
+       5.873465077784252e-16
+      ]
+     ],
+     "wall_time_s": 414.13
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "coarse",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 10237,
+     "n_tets": 56433,
+     "n_dof": 10237,
+     "layout_sha256": "120a0c8428c7e76f50de3025a7d79a3d3420ba68ed6effe5caa655291d44e66f",
+     "mesh_sha256": "deb91d5a99848e5383f17fd8a62ac040cacdd47d34c4c8e2d7bcfeefd0db656d",
+     "c_farad": [
+      [
+       6.235652563786778e-16,
+       -1.431662811352278e-16,
+       -1.3613802647365385e-17
+      ],
+      [
+       -1.431662811352278e-16,
+       6.62399537596301e-16,
+       -1.4312386537593205e-16
+      ],
+      [
+       -1.3613802647365385e-17,
+       -1.4312386537593205e-16,
+       6.241544135739328e-16
+      ]
+     ],
+     "wall_time_s": 7.06
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "medium",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 35295,
+     "n_tets": 202767,
+     "n_dof": 35295,
+     "layout_sha256": "dbaeb150a1203b22e561e6709927edd0605fda956082f04b901918ed6b91b722",
+     "mesh_sha256": "8715c4fa7553451165a5612cebc097e47d25cc687c1c3e0215fa575972bba755",
+     "c_farad": [
+      [
+       5.979366473418587e-16,
+       -1.3243417125398641e-16,
+       -1.3009014221887833e-17
+      ],
+      [
+       -1.3243417125398641e-16,
+       6.329826135830038e-16,
+       -1.325204696781486e-16
+      ],
+      [
+       -1.3009014221887833e-17,
+       -1.325204696781486e-16,
+       5.979249200539106e-16
+      ]
+     ],
+     "wall_time_s": 22.41
+    },
+    {
+     "box": "far",
+     "walls": "natural",
+     "mesh": "fine",
+     "terminals": [
+      "left",
+      "middle",
+      "right"
+     ],
+     "n_nodes": 199290,
+     "n_tets": 1192919,
+     "n_dof": 199290,
+     "layout_sha256": "101d95ed6f062994c45faf1fb6a25b08947354031ebccf450cd00aef2ad8ec80",
+     "mesh_sha256": "bcb4687c14a44591cae83203e8210b7ba55483a114a9b00a661492ffa08623a3",
+     "c_farad": [
+      [
+       5.871152759313296e-16,
+       -1.2800147711736202e-16,
+       -1.2736566762850297e-17
+      ],
+      [
+       -1.2800147711736202e-16,
+       6.202019319812405e-16,
+       -1.2797473478031542e-16
+      ],
+      [
+       -1.2736566762850297e-17,
+       -1.2797473478031542e-16,
+       5.871045818522819e-16
+      ]
+     ],
+     "wall_time_s": 281.02
     }
    ]
   }
