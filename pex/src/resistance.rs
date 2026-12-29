@@ -1501,11 +1501,11 @@ fn check_terminals<'a>(
 mod cut_cells;
 mod stitch;
 pub(crate) use cut_cells::footprint_reaches;
-pub(crate) use stitch::LayerLocator;
 pub use stitch::{
     extract_multilayer, extract_multilayer_mesh, solve_multilayer_field, MultilayerExtraction,
     MultilayerField, MultilayerFieldSample, ViaCut,
 };
+pub(crate) use stitch::{extract_multilayer_mesh_split, LayerLocator};
 
 struct Converged {
     x: Vec<f64>,
@@ -1696,7 +1696,7 @@ pub fn extract(
 ) -> Result<Extraction, Error> {
     check_mesh_control(mesh)?;
     check_terminals(conductor.terminals.iter(), 2)?;
-    let mesh = layer_mesh(conductor, mesh, &mut [])?;
+    let mesh = layer_mesh(conductor, mesh, 1, &mut [])?;
     let names = conductor.terminals.iter().map(|t| t.name.clone()).collect();
     let network = reduce(&mesh, names, mesh.cells, conductor.sheet_resistance, solver)?;
     Ok(Extraction {
@@ -1714,6 +1714,7 @@ pub fn extract(
 fn layer_mesh(
     conductor: &Conductor,
     control: &MeshControl,
+    split: usize,
     landings: &mut [cut_cells::Landing],
 ) -> Result<Mesh, Error> {
     let (outline, holes) = validate_conductor(conductor)?;
@@ -1721,7 +1722,7 @@ fn layer_mesh(
         .into_iter()
         .chain(holes.into_iter().flatten())
         .collect();
-    cut_cells::build_mesh(conductor, &boundaries, control, landings)
+    cut_cells::build_mesh(conductor, &boundaries, control, split, landings)
 }
 
 /// Reduced terminal network of a coupled extraction, in physical units.

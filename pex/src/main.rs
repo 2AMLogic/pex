@@ -13,6 +13,7 @@
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
 //!     [--max-cell <units>] [--threshold <s>] [--temperature <C>] [--frequency <Hz>]
+//!     [--refine <n> | --refine-target <fraction> [--max-panels <n>]]
 //!     [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
 //!     [--design <name>] [--subckt <name>]
 //! ```
@@ -60,6 +61,16 @@
 //! network is reduced at a time constant below `--threshold` seconds, not
 //! at all by default. The SPEF file is the design `--design` (`top`) and
 //! the subcircuit is `--subckt` (`extracted_rc`).
+//!
+//! `--refine <n>` extracts at the mesh asked for and at `n` finer ones, each
+//! with every cell cut in two along each axis, and writes under `refinement`
+//! in the JSON summary, which it needs, the change of every net's
+//! capacitances and resistances between the two finest.
+//! `--refine-target <fraction>` refines until the largest of those changes is
+//! no more than the fraction, and fails, writing nothing, before a mesh of
+//! more than `--max-panels` panels (32768) is solved. The SPEF and SPICE files
+//! are those of the finest mesh. [Refinement](pex::pipeline#refinement) has
+//! the rules, and what a change does and does not say of the error.
 //!
 //! `--corners` names a [corner file](pex::stackup::corner) and `--corner`
 //! the corner of it to extract at: the stackup is taken to the corner before
@@ -115,7 +126,7 @@ use pex::capacitance::{
 use pex::gds::{self, LayerMap, Library};
 use pex::layout::Layout;
 use pex::oasis;
-use pex::pipeline::{self, Dielectric, Options};
+use pex::pipeline::{self, Dielectric, Goal, Options, Refinement, DEFAULT_MAX_PANELS};
 use pex::spef;
 use pex::spice;
 use pex::stackup::corner::{Corner, CornerError, Corners};
@@ -134,6 +145,7 @@ USAGE:
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
         [--max-cell <units>] [--threshold <s>] [--temperature <C>] [--frequency <Hz>]
+        [--refine <n> | --refine-target <fraction> [--max-panels <n>]]
         [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
         [--design <name>] [--subckt <name>]
 
@@ -172,6 +184,12 @@ OPTIONS:
                            frequency, one complex dense solve of at most 5792 panels; the
                            SPICE and JSON outputs carry the substrate conductances, which
                            --spef refuses. 0 is electrostatic, as without it
+    --refine <n>           Also extract at n finer meshes, each with every cell cut in two along
+                           each axis, and write the changes to --json, which it needs; the
+                           files are of the finest
+    --refine-target <f>    Refine until the largest change between the two finest meshes is no
+                           more than the fraction f, or fail and write nothing
+    --max-panels <n>       ... before a mesh of more than n panels is solved (default 32768)
     --windowed             Solve the capacitance window by window below 8192 panels too;
                            above them it is windowed whatever is given
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
@@ -192,7 +210,7 @@ EXAMPLE:
 EXIT STATUS:
     0  the files are written
     1  an input is refused, a window is above the dense panel limit, the solve fails or
-       a file cannot be written
+       a file cannot be written, or a refinement target is not met
     2  the command line is wrong";
 
 fn main() -> ExitCode {
@@ -238,6 +256,9 @@ struct Args {
     threshold: Option<f64>,
     temperature_c: Option<f64>,
     frequency_hz: Option<f64>,
+    refine: Option<usize>,
+    refine_target: Option<f64>,
+    max_panels: Option<usize>,
     windowed: bool,
     halo: Option<f64>,
     section: Option<f64>,
@@ -342,6 +363,9 @@ fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
             "--threshold" => parsed.threshold = Some(reader.number(&flag)?),
             "--temperature" => parsed.temperature_c = Some(reader.number(&flag)?),
             "--frequency" => parsed.frequency_hz = Some(reader.number(&flag)?),
+            "--refine" => parsed.refine = Some(reader.count(&flag)?),
+            "--refine-target" => parsed.refine_target = Some(reader.number(&flag)?),
+            "--max-panels" => parsed.max_panels = Some(reader.count(&flag)?),
             "--windowed" => parsed.windowed = true,
             "--halo" => parsed.halo = Some(reader.number(&flag)?),
             "--section" => parsed.section = Some(reader.number(&flag)?),
@@ -695,6 +719,34 @@ fn options(args: &Args) -> Options {
     options
 }
 
+/// The refinement the command line asks for, when it asks for one.
+fn refinement(args: &Args) -> Result<Option<Refinement>, Fault> {
+    let wrong = |message: &str| Err(Fault::Usage(message.to_owned()));
+    if args.max_panels.is_some() && args.refine_target.is_none() {
+        return wrong("--max-panels goes with --refine-target");
+    }
+    let goal = match (args.refine, args.refine_target) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return wrong("--refine and --refine-target: one of them"),
+        (Some(meshes), None) => {
+            if args.json.is_none() {
+                return wrong("--refine needs --json, where its changes are written");
+            }
+            Goal::Meshes(u32::try_from(meshes).unwrap_or(u32::MAX))
+        }
+        (None, Some(change)) => {
+            if !(change.is_finite() && change > 0.0) {
+                return wrong("--refine-target needs a finite positive fraction");
+            }
+            Goal::Target {
+                change,
+                max_panels: args.max_panels.unwrap_or(DEFAULT_MAX_PANELS),
+            }
+        }
+    };
+    Ok(Some(Refinement::new(goal)))
+}
+
 fn run(args: Vec<OsString>) -> Result<(), Fault> {
     let Some(args) = parse(args)? else {
         println!("{USAGE}");
@@ -742,6 +794,7 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         }
         named.push((flag, resolved));
     }
+    let refinement = refinement(&args)?;
     let native = stackup(&stackup_path)?;
     let (mut stackup, material_layers) = match &args.structure {
         Some(path) => {
@@ -763,8 +816,12 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
         args.window.as_deref(),
     )?;
     let dielectric = dielectric(&args, &stackup)?;
-    let mut extraction = pipeline::extract(&layout, &stackup, &dielectric, &options(&args))
-        .map_err(Fault::Extract)?;
+    let options = options(&args);
+    let mut extraction = match &refinement {
+        Some(refinement) => pipeline::refine(&layout, &stackup, &dielectric, &options, refinement),
+        None => pipeline::extract(&layout, &stackup, &dielectric, &options),
+    }
+    .map_err(Fault::Extract)?;
     extraction.summary.warnings.extend(
         material_layers
             .into_iter()
