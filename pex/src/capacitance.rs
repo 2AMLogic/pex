@@ -612,9 +612,22 @@
 //! | Neighbours | middle, right | -0.124454 | -0.125913 | +1.159 | 1.835 | 2.248 |
 //! | Neighbours | right, right | 0.573550 | 0.581934 | -1.441 | 0.964 | 1.188 |
 //!
-//! Field-solver comparisons remain open for conductive substrates and thin
-//! sheets. The thin-sheet checks use the closed forms and published strip
-//! values above.
+//! Thin sheets have not been compared with a field solver. Their checks use
+//! the closed forms and published strip values above.
+//!
+//! ## Conductive substrates
+//!
+//! `cargo test --test geode_admittance --
+//! --nocapture` holds `G` and `C_eff` of [`solve_admittance`] to `geode eqs`
+//! solutions for thick wires over conductive silicon, at 0.01, 1 and 100
+//! times the substrate's pole; each entry is within its panel, mesh and box
+//! error. The full table and the derivation are in [`admittance`].
+//!
+//! | Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+//! |------|-------------------------------|---------|-----------------|-------------------------------|
+//! | One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+//! | Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+//! | Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
 //!
 //! # Example
 //!

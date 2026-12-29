@@ -298,8 +298,26 @@ which includes li1 through met5. The reference's mesh and box errors sum to
 Every entry agrees within its reference error plus its panel error. The
 largest difference is 1.78 % on the coupling between the two outer wires.
 The tables, solver settings and per-entry error estimates are in
-[`pex::capacitance`](pex/src/capacitance.rs). Field-solver validation of
-conductive substrates remains open.
+[`pex::capacitance`](pex/src/capacitance.rs).
+
+`cargo test --test geode_admittance -- --nocapture` compares the conductance
+and effective capacitance of `solve_admittance` with `geode eqs` solutions
+for thick wires over conductive silicon, at 0.01, 1 and 100 times the pole of
+the substrate under the wires: one 10 by 1 by 0.5 µm trace (100 S/m,
+grounded backside), and a pair 1 µm apart (10 S/m, backside grounded and
+open). The committed fixture is `pex/tests/fixtures/geode-admittance.json`,
+from `scripts/geode-admittance-reference.py`. Every self and mutual entry of
+both matrices is within the sum of `pex`'s panel error and the reference's
+mesh and box error:
+
+| Case | `G`, `pex` against `geode-fem` | `C_eff` | Reference error | Largest fraction of the bound |
+|------|-------------------------------|---------|-----------------|-------------------------------|
+| One trace, grounded backside | −2.6 to −2.1 % | −0.9 to −0.1 % | 4.4 to 9.7 % | 0.31 |
+| Pair, grounded backside | −4.4 to −4.0 % | −2.4 to +4.4 % | 5.4 to 20.1 % | 0.47 |
+| Pair, open backside | −3.0 to +8.2 % | −1.1 to +2.8 % | 1.9 to 24.3 % | 0.49 |
+
+The per-entry table is in the documentation of
+[`pex::capacitance::admittance`](pex/src/capacitance/admittance.rs).
 
 `cargo test --test magic -- --nocapture` holds one whole extraction, from a
 GDSII file of eight nets on li1, met1 and met2 to the capacitance between

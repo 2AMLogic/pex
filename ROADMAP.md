@@ -67,8 +67,14 @@ Not yet on `main`, although the README names them:
   solutions of `geode-fem` for an L bend, a slotted plate, a taper, an
   oblique jog, one via and a 2 by 3 via array (with its cut currents) are a
   committed reference the resistance solve is held to (#156, #167, `pex/tests/fixtures/geode-conduction.json`): -0.53 to
-  +0.76 % from the reference, within the sum of the two refinement errors.
-  Conductive substrates still need a field-solver comparison.
+  +0.76 % from the reference, within the sum of the two refinement errors. The
+  `geode eqs` solutions for thick wires over conductive silicon, one trace
+  and a pair with the backside grounded and open, are a committed reference
+  the complex admittance is held to (#186,
+  `cargo test --test geode_admittance`,
+  `pex/tests/fixtures/geode-admittance.json`): every entry of `G` and `C_eff`
+  is within the panel, mesh and box errors, `G` from -4.4 to +8.2 % and
+  `C_eff` from -2.4 to +4.4 % of the reference.
 - [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
   `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
   not exist. Nothing has needed the spec route so far.
@@ -111,10 +117,9 @@ from a file.
 - **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
   fill is extracted (#147): fill generation is not.
 - **Field-calibrated validation**: further comparisons with `geode-fem`
-  electrostatic solves (conductive substrates and a finer reference mesh
-  for the three synthetic cases of #91), further
-  Magic / ngspice reference runs, plus passivity, conservation, reciprocity and
-  mesh-refinement convergence for every kernel
+  electrostatic solves (finer reference meshes than those of #91 and #186),
+  further Magic / ngspice reference runs, plus passivity, conservation,
+  reciprocity and mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
 - **Remaining resistance work.** Plan item 3 is still marked partially
   implemented; the README's kernel list includes via arrays, and no open

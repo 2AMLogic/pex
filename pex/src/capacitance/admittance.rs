@@ -207,6 +207,95 @@
 //! Every solve in the table also passes the passivity checks above. The
 //! figures at 1.5 THz test the formulas far above relaxation; the
 //! quasi-static model itself does not hold for a real wafer there.
+//!
+//! # Field-solver reference
+//!
+//! `cargo test --test geode_admittance -- --nocapture` compares `G` and
+//! `C_eff` with `geode-fem` field solutions for thick conductors, which
+//! the plate fixtures above do not cover: fringing and lateral coupling
+//! through the substrate. The reference is
+//! `pex/tests/fixtures/geode-admittance.json`, solved with `geode eqs`
+//! 0.10.0 (`2241f4cb7492`, complex block, direct LU) on Gmsh 5.0.0
+//! tetrahedral meshes by `scripts/geode-admittance-reference.py`; the test
+//! calls neither program.
+//!
+//! *Cases.* Wires 10 by 1 by 0.5 µm, their bottom faces 0.5 µm above
+//! 4 µm of silicon (`ε_r` 11.9), in oxide (`ε_r` 3.9). *Trace:* one wire,
+//! 100 S/m, grounded backside. *Pair:* two wires 1 µm apart, 10 S/m, over
+//! a grounded backside and over an open one with air below the silicon.
+//! Each at 0.01, 1 and 100 times `f_p = σ / (2π (ε_si + ε_ox d_si / d_ox))`
+//! with `d_ox` 0.5 µm, the pole of (5): 41.7 GHz at 100 S/m and 4.17 GHz at
+//! 10 S/m.
+//!
+//! *Meshes and boxes.* Element sizes on the conductors of 0.4, 0.2 and
+//! 0.1 µm (trace) and 0.5, 0.25 and 0.125 µm (pair), every other size in
+//! proportion. Grounded backside: side and top walls 8 and 12 µm from the
+//! wires, grounded and natural, the backside contact at zero. Open
+//! backside: every wall grounded, at 200 µm, 2 mm, 20 mm and 200 mm, the
+//! element size growing with distance; the lowest frequency needs
+//! millimetres. *Panels:* cells of at most 2 µm graded once and twice
+//! towards every edge; `pex` values are those of the second.
+//!
+//! The reference value is a Richardson extrapolation in the mesh, the
+//! mean of the two wall conditions or the 20 mm value moved to the 200 mm
+//! box. Its mesh error is the last change of the series; a `*` marks a
+//! series that does not converge regularly, not extrapolated, with the
+//! larger of its two changes as the error. The box error is the larger of
+//! the half-difference of the wall conditions and the near-to-far change,
+//! or the 20 to 200 mm step. The panel error is twice the change between
+//! gradings. The difference must be within the sum of the three errors.
+//! Each panel error must also stay below a fixed limit from the PEX-only
+//! refinement study in `pex/tests/geode_admittance.rs`, so a faulty fine
+//! solve cannot raise its own allowance. One coupling of each symmetric
+//! pair is listed. Errors and differences are percentages of the reference
+//! value.
+//!
+//! | Case | `f / f_p` | Entry | `pex` | `geode-fem` | Difference | Panel error | Mesh error | Box error |
+//! |------|-----------|-------|-------|-------------|------------|-------------|------------|-----------|
+//! | Trace | 0.01 | `G` self, nS | 8.9859 | 9.2239 | −2.6 % | 2.4 % | 3.8 % | 2.1 % |
+//! | Trace | 0.01 | `C` self, fF | 1.9577 | 1.9760 | −0.9 % | 1.5 % | 3.9 % | 0.4 % |
+//! | Trace | 1 | `G` self, µS | 70.0459 | 71.7772 | −2.4 % | 2.2 % | 3.9 % | 2.4 % |
+//! | Trace | 1 | `C` self, fF | 1.8159 | 1.8293 | −0.7 % | 1.4 % | 4.0 % | 0.6 % |
+//! | Trace | 100 | `G` self, µS | 323.2240 | 330.0740 | −2.1 % | 1.7 % | 4.5 % | 5.2 % |
+//! | Trace | 100 | `C` self, fF | 1.3099 | 1.3116 | −0.1 % | 1.2 % | 4.0 % | 2.2 % |
+//! | Pair, grounded | 0.01 | `G` self, nS | 0.7787 | 0.8132 | −4.2 % | 2.2 % | 18.7 % \* | 1.4 % |
+//! | Pair, grounded | 0.01 | `G` coupling, nS | 0.3614 | 0.3764 | −4.0 % | 2.5 % | 2.9 % | 3.1 % |
+//! | Pair, grounded | 0.01 | `C` self, fF | 2.0274 | 2.0610 | −1.6 % | 1.6 % | 5.2 % | 0.3 % |
+//! | Pair, grounded | 0.01 | `C` coupling, fF | −0.3037 | −0.3171 | +4.2 % | 2.7 % | 8.3 % | 1.4 % |
+//! | Pair, grounded | 1 | `G` self, µS | 5.8955 | 6.1525 | −4.2 % | 2.0 % | 15.6 % \* | 1.5 % |
+//! | Pair, grounded | 1 | `G` coupling, µS | 2.4278 | 2.5278 | −4.0 % | 2.1 % | 3.0 % | 3.5 % |
+//! | Pair, grounded | 1 | `C` self, fF | 1.9011 | 1.9386 | −1.9 % | 1.5 % | 5.3 % | 0.3 % |
+//! | Pair, grounded | 1 | `C` coupling, fF | −0.3702 | −0.3862 | +4.1 % | 2.7 % | 7.3 % | 1.5 % |
+//! | Pair, grounded | 100 | `G` self, µS | 26.0144 | 27.1983 | −4.4 % | 1.5 % | 5.8 % \* | 2.6 % |
+//! | Pair, grounded | 100 | `G` coupling, µS | 5.4540 | 5.6888 | −4.1 % | 1.2 % | 2.9 % | 9.8 % |
+//! | Pair, grounded | 100 | `C` self, fF | 1.4910 | 1.5279 | −2.4 % | 1.5 % | 5.2 % | 1.0 % |
+//! | Pair, grounded | 100 | `C` coupling, fF | −0.4868 | −0.5091 | +4.4 % | 2.4 % | 6.2 % | 2.5 % |
+//! | Pair, open | 0.01 | `G` self, nS | 5.8025 | 5.9821 | −3.0 % | 2.6 % | 5.9 % | 0.6 % |
+//! | Pair, open | 0.01 | `G` coupling, nS | 5.3420 | 5.4692 | −2.3 % | 2.7 % | 5.8 % | 0.3 % |
+//! | Pair, open | 0.01 | `C` self, fF | 2.0219 | 2.0447 | −1.1 % | 1.6 % | 4.7 % | 0.0 % |
+//! | Pair, open | 0.01 | `C` coupling, fF | −0.3091 | −0.3180 | +2.8 % | 2.8 % | 8.4 % | 0.0 % |
+//! | Pair, open | 1 | `G` self, µS | 6.9443 | 7.0480 | −1.5 % | 1.5 % | 5.0 % | 0.1 % |
+//! | Pair, open | 1 | `G` coupling, µS | 3.1926 | 3.2374 | −1.4 % | 1.0 % | 1.7 % \* | 0.2 % |
+//! | Pair, open | 1 | `C` self, fF | 1.5775 | 1.5940 | −1.0 % | 1.4 % | 4.4 % | 0.0 % |
+//! | Pair, open | 1 | `C` coupling, fF | −0.6856 | −0.6971 | +1.6 % | 2.4 % | 6.7 % | 0.1 % |
+//! | Pair, open | 100 | `G` self, µS | 19.0830 | 19.3769 | −1.5 % | 1.3 % | 5.0 % | 0.1 % |
+//! | Pair, open | 100 | `G` coupling, µS | −1.6851 | −1.8348 | +8.2 % | 5.0 % | 24.1 % | 0.2 % |
+//! | Pair, open | 100 | `C` self, fF | 1.2864 | 1.2975 | −0.9 % | 1.5 % | 4.3 % | 0.0 % |
+//! | Pair, open | 100 | `C` coupling, fF | −0.6728 | −0.6817 | +1.3 % | 2.2 % | 5.7 % | 0.1 % |
+//!
+//! As found, every entry of `G` and `C_eff` at every frequency is within
+//! its bound, the largest at 0.49 of it. `pex` is 0.1 to 4.4 % under the
+//! reference in magnitude on the self entries, and within 4.4 % on the
+//! couplings except the open pair's negative `G` coupling at `100 f_p`,
+//! 8.2 % from a reference uncertain by 24 %. The bounds are set by the
+//! mesh error of the reference, so the comparison does not state agreement
+//! below those percentages. A substrate conductivity three times too high,
+//! and a frequency three times too high, are each refused at `f_p`.
+//!
+//! Each `pex` matrix is reciprocal and passive. At `f_p` the trace's
+//! network, played back by [`write_rc_subckt`](crate::spice::write_rc_subckt),
+//! matches `Y` in `ngspice`; the pair has a positive mutual conductance and
+//! the writer refuses it as [`Error::NegativeBranch`](crate::spice::Error).
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
