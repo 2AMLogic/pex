@@ -91,6 +91,17 @@ starts at zero and the reader ignores the depth option. The solve options
 media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
 is treated as nonconducting and named on stderr and in the JSON warnings.
 
+Extraction is electrostatic by default, and warns `conductivity_ignored`
+when a slab conducts. `--frequency <Hz>` with `--stratified` includes the
+conductivity at that frequency: the SPICE and JSON outputs then carry metal
+resistances, capacitances and substrate conductances, a narrowband network.
+SPEF has no record for those conductances, so `--spef` fails and no output
+is written; extract without `--frequency` for a timing SPEF. A negative
+branch is refused: between two wires above a grounded lossy substrate the
+conductance branch is negative, and such a pair has no passive network
+unless the metal or a contact touches the conducting slab
+(`pex/tests/narrowband.rs`). This solve is dense, up to 5792 panels.
+
 The pipeline solves capacitance in one dense solve up to 8192 panels.
 Above that limit it solves window by window, with a default halo of 5 µm
 (`--halo`) and section size of 10 µm (`--section`). Use `--windowed` to

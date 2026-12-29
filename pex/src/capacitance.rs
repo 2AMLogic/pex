@@ -711,7 +711,7 @@ pub mod admittance;
 /// Planar dielectric slabs and their spectral Green function.
 pub mod stratified;
 pub mod windowed;
-pub use admittance::{solve_admittance, Admittance};
+pub use admittance::{solve_admittance, solve_admittance_charges, Admittance, AdmittanceCharges};
 pub use stratified::{solve_stratified, Backside, StratifiedMedium};
 pub use windowed::{
     solve_windowed, solve_windowed_stratified, Asymmetry, WindowControl, WindowError, Windowed,
@@ -1991,6 +1991,29 @@ impl Maxwell {
             matrix,
             charges: Vec::new(),
             charge_mesh: None,
+        }
+    }
+
+    /// A result over the panels of `mesh`, which index its charge columns.
+    pub(crate) fn of_mesh(
+        mesh: &PanelMesh,
+        conductors: Vec<String>,
+        matrix: Vec<Vec<f64>>,
+        charges: Vec<Vec<f64>>,
+    ) -> Self {
+        Self {
+            conductors,
+            matrix,
+            charges,
+            charge_mesh: Some(ChargeMesh {
+                conductors: mesh.conductors.clone(),
+                floating: mesh.floating.clone(),
+                panels: mesh
+                    .panels
+                    .iter()
+                    .map(|panel| (panel.conductor, panel.vertices.clone()))
+                    .collect(),
+            }),
         }
     }
 
@@ -3343,20 +3366,8 @@ fn solve_with(
             }
         }
     }
-    Ok(Maxwell {
-        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
-        matrix,
-        charges,
-        charge_mesh: Some(ChargeMesh {
-            conductors: panels.conductors.clone(),
-            floating: panels.floating.clone(),
-            panels: panels
-                .panels
-                .iter()
-                .map(|p| (p.conductor, p.vertices.clone()))
-                .collect(),
-        }),
-    })
+    let conductors = held.iter().map(|&c| panels.conductors[c].clone()).collect();
+    Ok(Maxwell::of_mesh(panels, conductors, matrix, charges))
 }
 
 #[cfg(test)]

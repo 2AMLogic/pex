@@ -179,6 +179,38 @@
 //! command takes the count as `--threads`. What the count costs and what
 //! it saves is in [capacitance::windowed](crate::capacitance::windowed#threads).
 //!
+//! # Narrowband
+//!
+//! Under a positive [`Options::frequency_hz`], over a [`StratifiedMedium`]
+//! with a conducting slab, the capacitance solve is one complex dense
+//! solve, [`solve_admittance_charges`](capacitance::solve_admittance_charges),
+//! and the join is the [narrowband network](crate::rc#narrowband-network):
+//! the metal resistances, `C_eff` and the substrate conductances to ground
+//! and between nets, at that frequency alone. The reduction treats the
+//! substrate conductances as any other. SPICE and JSON carry the network.
+//! [`Extraction::spef`] refuses one with a conductance to ground or between
+//! nets, a [`spef::Error::ResistorToGround`] or
+//! [`spef::Error::ResistorBetweenNets`], as SPEF has no record for either;
+//! a SPEF file that a complex solve does give names the frequency in a
+//! comment. For timing SPEF, extract electrostatically.
+//!
+//! No frequency and zero are the electrostatic extraction, which ignores
+//! conductivity, a [`Warning::ConductivityIgnored`] when a slab conducts.
+//! Zero is not the limit of a conductive solve at DC
+//! ([zero frequency](capacitance::admittance#zero-frequency-and-lossless-stacks)).
+//! A positive frequency over slabs that all insulate is the electrostatic
+//! extraction too, windowed above the dense limit as that is. A frequency
+//! with a homogeneous dielectric is refused, as is, for a complex solve,
+//! [`Options::windowed`] or a mesh above its limit of 5792 panels
+//! ([`Error::NarrowbandTooLarge`]).
+//!
+//! The JSON summary writes a frequency that was asked for under
+//! `narrowband`. After a complex solve each net has a
+//! `substrate_conductance`, its totals to ground (`ground_s`) and to each
+//! other net (`coupling_s`) in siemens, of the network *before* reduction
+//! (`conductance_stage`); the capacitances beside them are as reduced.
+//! `resistance_ohm` is the metal alone.
+//!
 //! # Summary
 //!
 //! [`Extraction::json`] writes the summary as one JSON object: the design,
@@ -377,6 +409,9 @@ pub struct Options {
     /// at, which the JSON summary and the SPEF file name. It is a label
     /// alone and changes nothing that is extracted.
     pub corner: Option<String>,
+    /// The frequency of a [narrowband](#narrowband) extraction in hertz.
+    /// `None` and zero are the electrostatic extraction.
+    pub frequency_hz: Option<f64>,
 }
 
 impl Default for Options {
@@ -398,6 +433,7 @@ impl Default for Options {
             float_unnamed: false,
             temperature_c: None,
             corner: None,
+            frequency_hz: None,
         }
     }
 }
@@ -409,7 +445,8 @@ impl Default for Options {
 pub enum Dielectric {
     /// A homogeneous dielectric and its boundary.
     Homogeneous(Medium),
-    /// Planar dielectric slabs, lossless as the solve is.
+    /// Planar dielectric slabs. Their conductivity enters under a positive
+    /// [`Options::frequency_hz`] alone.
     Stratified(StratifiedMedium),
 }
 
@@ -474,6 +511,7 @@ impl Extraction {
                 elements_after: summary.reduction.elements_after,
             },
             corner: summary.corner.as_deref(),
+            narrowband: summary.narrowband.as_ref(),
             temperature: summary.temperature.as_ref(),
             floating: (summary.floating.conductors > 0).then_some(&summary.floating),
             warnings: summary.warnings.iter().map(WarningJson::of).collect(),
@@ -511,9 +549,41 @@ pub struct Summary {
     pub temperature: Option<Temperature>,
     /// The name of the process corner, [`Options::corner`].
     pub corner: Option<String>,
+    /// The frequency asked for, under [`Options::frequency_hz`].
+    pub narrowband: Option<Narrowband>,
     /// Omitted nets, layers without temperature coefficients, and any
     /// material warnings from the CLI's structure reader, bottom to top.
     pub warnings: Vec<Warning>,
+}
+
+/// The [`conductance_stage`](Narrowband::conductance_stage) of the substrate
+/// conductance totals.
+pub const CONDUCTANCE_STAGE: &str = "extracted_before_reduction";
+
+/// The frequency of an extraction that asked for one, as
+/// [`Summary::narrowband`] holds it and the JSON summary writes it under
+/// `narrowband`: see [Narrowband](#narrowband).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Narrowband {
+    /// The frequency asked for, in hertz.
+    pub frequency_hz: f64,
+    /// Which network the substrate conductance totals of the nets describe,
+    /// [`CONDUCTANCE_STAGE`]; absent when the solve was electrostatic, at
+    /// zero frequency or with no conducting slab, and no net has totals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conductance_stage: Option<&'static str>,
+}
+
+/// The substrate conductances of one net in the network as extracted,
+/// before any reduction, in siemens. Metal conductances, which join nodes
+/// of one net, are in neither.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct SubstrateConductance {
+    /// The sum of the conductances from the nodes of the net to ground.
+    pub ground_s: f64,
+    /// The sum of the conductances between the nodes of the net and those
+    /// of each other net, by its name, at its full value in both.
+    pub coupling_s: BTreeMap<String, f64>,
 }
 
 /// The temperature the resistances were scaled to, as
@@ -702,6 +772,10 @@ pub struct NetSummary {
     /// others floating: the resistance extraction's own, which the
     /// reduction keeps at direct current. Empty for a net with one pin.
     pub resistance_ohm: Vec<Resistance>,
+    /// The [substrate conductances](#narrowband) of the net, from a
+    /// complex solve alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub substrate_conductance: Option<SubstrateConductance>,
 }
 
 /// The resistance between two pins of a net.
@@ -734,6 +808,9 @@ pub enum Warning {
         /// [`ViaLayer::name`](crate::stackup::ViaLayer::name) writes it.
         layer: String,
     },
+    /// A slab of the stratified medium conducts and the extraction is
+    /// electrostatic, which ignores it: see [Narrowband](#narrowband).
+    ConductivityIgnored,
     /// A structure layer names a material and omits its conductivity.
     NonConductingMaterial {
         /// The dielectric layer's name in the structure file.
@@ -748,6 +825,7 @@ impl Warning {
             Self::TooFewPins { .. } => Code::TooFewPins,
             Self::NoTemperatureCoefficient { .. } => Code::NoTemperatureCoefficient,
             Self::NonConductingMaterial { .. } => Code::NonConductingMaterial,
+            Self::ConductivityIgnored => Code::ConductivityIgnored,
         }
     }
 }
@@ -763,6 +841,8 @@ pub enum Code {
     NoTemperatureCoefficient,
     /// A material reference with no explicit conductivity in the structure file.
     NonConductingMaterial,
+    /// The electrostatic extraction ignored the conductivity of a slab.
+    ConductivityIgnored,
 }
 
 impl fmt::Display for Code {
@@ -771,6 +851,7 @@ impl fmt::Display for Code {
             Self::TooFewPins => "too_few_pins",
             Self::NoTemperatureCoefficient => "no_temperature_coefficient",
             Self::NonConductingMaterial => "non_conducting_material",
+            Self::ConductivityIgnored => "conductivity_ignored",
         })
     }
 }
@@ -796,6 +877,12 @@ impl fmt::Display for Warning {
                 "dielectric layer `{layer}` gives `material` and `eps_r` but omits \
                  `conductivity_s_m`. pex treats it as nonconducting"
             ),
+            Self::ConductivityIgnored => write!(
+                f,
+                "a dielectric slab conducts and the extraction is electrostatic: its \
+                 conductivity is ignored and the network holds no substrate conductance. \
+                 Give a positive frequency to include it"
+            ),
         }
     }
 }
@@ -815,6 +902,8 @@ struct Report<'a> {
     reduction: Reduction,
     #[serde(skip_serializing_if = "Option::is_none")]
     corner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narrowband: Option<&'a Narrowband>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<&'a Temperature>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -842,6 +931,7 @@ impl<'a> WarningJson<'a> {
             Warning::TooFewPins { net, pins } => (Some(net.as_str()), Some(*pins), None),
             Warning::NoTemperatureCoefficient { layer, .. }
             | Warning::NonConductingMaterial { layer } => (None, None, Some(layer.as_str())),
+            Warning::ConductivityIgnored => (None, None, None),
         };
         Self {
             code: warning.code(),
@@ -875,6 +965,17 @@ pub enum Error {
     /// The node name of a pin is `pin`, `<net>:<layer>:<k>`, the name of an
     /// unknown of a net.
     PinNamesACell { pin: String },
+    /// [`Options::frequency_hz`] is negative or not finite.
+    InvalidFrequency(f64),
+    /// [`Options::frequency_hz`] with a homogeneous dielectric, which has
+    /// no conductivity.
+    HomogeneousFrequency,
+    /// [`Options::windowed`] with a positive frequency over a conducting
+    /// slab, which only the dense solve takes.
+    WindowedNarrowband,
+    /// The mesh holds more panels than the `limit` of one complex dense
+    /// solve.
+    NarrowbandTooLarge { panels: usize, limit: usize },
     /// The panel mesh could not be cut.
     Mesh(capacitance::Error),
     /// The dense solve failed.
@@ -904,6 +1005,27 @@ impl fmt::Display for Error {
                 f,
                 "the node name of a pin, {pin:?}, is that of an unknown of a net, \
                  `<net>:<layer>:<k>`: rename it"
+            ),
+            Self::InvalidFrequency(hertz) => write!(
+                f,
+                "the frequency must be finite and not negative, in hertz, not {hertz}"
+            ),
+            Self::HomogeneousFrequency => write!(
+                f,
+                "a frequency needs the stratified dielectric of the stackup slabs: a \
+                 homogeneous dielectric has no conductivity. Extract stratified, or give \
+                 no frequency"
+            ),
+            Self::WindowedNarrowband => write!(
+                f,
+                "a positive frequency over a conducting slab is solved densely only: do not \
+                 ask for the windowed solve"
+            ),
+            Self::NarrowbandTooLarge { panels, limit } => write!(
+                f,
+                "the mesh holds {panels} panels, above the limit of {limit} of one complex \
+                 solve at a positive frequency over a conducting slab: coarsen the panels \
+                 or extract a smaller window"
             ),
             Self::Mesh(error) => write!(f, "{error}"),
             Self::Solve(error) => write!(f, "{error}"),
@@ -938,6 +1060,20 @@ pub fn extract(
     dielectric: &Dielectric,
     options: &Options,
 ) -> Result<Extraction, Error> {
+    if let Some(hertz) = options.frequency_hz {
+        if !(hertz.is_finite() && hertz >= 0.0) {
+            return Err(Error::InvalidFrequency(hertz));
+        }
+        if matches!(dielectric, Dielectric::Homogeneous(_)) {
+            return Err(Error::HomogeneousFrequency);
+        }
+    }
+    // The frequency of a complex solve, when this extraction has one.
+    let conducting = matches!(dielectric, Dielectric::Stratified(m) if !m.is_lossless());
+    let frequency = options.frequency_hz.filter(|&hz| hz > 0.0 && conducting);
+    if frequency.is_some() && options.windowed {
+        return Err(Error::WindowedNarrowband);
+    }
     // The stackup at the temperature, before anything reads a resistance.
     let scaled = options
         .temperature_c
@@ -958,6 +1094,9 @@ pub fn extract(
                 .layers_without_coefficients()
                 .map(|(kind, layer)| Warning::NoTemperatureCoefficient { kind, layer }),
         );
+    }
+    if conducting && frequency.is_none() {
+        warnings.push(Warning::ConductivityIgnored);
     }
     let mut geometry = nets.geometry(options.surface);
     for net in nets.nets().iter() {
@@ -991,14 +1130,25 @@ pub fn extract(
             extraction,
         })
         .collect();
-    let (joined, solved) = join(
-        &multilayer,
-        &panels,
-        dielectric,
-        options,
-        stackup,
-        nets.dbu_um(),
-    )?;
+    let (joined, solved) = match (frequency, dielectric) {
+        (Some(hz), Dielectric::Stratified(medium)) => join_narrowband(
+            &multilayer,
+            &panels,
+            medium,
+            hz,
+            options,
+            stackup,
+            nets.dbu_um(),
+        )?,
+        _ => join(
+            &multilayer,
+            &panels,
+            dielectric,
+            options,
+            stackup,
+            nets.dbu_um(),
+        )?,
+    };
     let reduction = joined
         .network
         .reduce(options.threshold_s)
@@ -1014,11 +1164,16 @@ pub fn extract(
             .iter()
             .map(|corner| format!("corner {corner}"))
             .chain(temperature.as_ref().map(Temperature::comment))
+            .chain(frequency.map(|hz| format!("capacitance extracted at {hz} Hz")))
             .collect(),
     );
     let summary = Summary {
         temperature,
         corner: options.corner.clone(),
+        narrowband: options.frequency_hz.map(|frequency_hz| Narrowband {
+            frequency_hz,
+            conductance_stage: frequency.map(|_| CONDUCTANCE_STAGE),
+        }),
         ..summary(
             &nets,
             &extracted,
@@ -1095,6 +1250,8 @@ struct Solved {
     solve: Solve,
     /// The floating conductors, and those a window held only in part.
     floating: Floating,
+    /// Whether the solve was complex, so each net has substrate totals.
+    conducting: bool,
 }
 
 /// Joins the resistive `nets` with the charges of their panels: those of
@@ -1118,6 +1275,7 @@ fn join(
             conductors: panels.floating.len(),
             cut,
         },
+        conducting: false,
     };
     if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
         let (window, control) = (&options.windows, &options.solve);
@@ -1138,6 +1296,38 @@ fn join(
     let joined =
         rc::extract_multilayer(nets, panels, &maxwell, stackup, dbu_um).map_err(Error::Join)?;
     Ok((joined, solved(Solve::Dense, Vec::new())))
+}
+
+/// [`join`] from one complex dense solve at `frequency_hz`, with the
+/// substrate conductances: see [Narrowband](#narrowband).
+fn join_narrowband(
+    nets: &[rc::MultilayerNet<'_>],
+    panels: &capacitance::PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    options: &Options,
+    stackup: &Stackup,
+    dbu_um: f64,
+) -> Result<(rc::Extraction, Solved), Error> {
+    let solve = capacitance::solve_admittance_charges(panels, medium, frequency_hz, &options.solve)
+        .map_err(|error| match error {
+            SolveError::TooManyPanels { panels, limit } => {
+                Error::NarrowbandTooLarge { panels, limit }
+            }
+            error => Error::Solve(error),
+        })?;
+    let joined = rc::extract_multilayer_admittance(nets, panels, &solve, stackup, dbu_um)
+        .map_err(Error::Join)?;
+    let solved = Solved {
+        panels: panels.panels.len(),
+        solve: Solve::Dense,
+        floating: Floating {
+            conductors: panels.floating.len(),
+            cut: Vec::new(),
+        },
+        conducting: true,
+    };
+    Ok((joined, solved))
 }
 
 /// The error of a windowed join: a window above the dense limit is
@@ -1257,6 +1447,26 @@ fn summary(
     let mut nodes_after = vec![0; count];
     let mut ground = vec![0.0; count];
     let mut coupling: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); count];
+    let mut substrate = vec![SubstrateConductance::default(); count];
+    for element in joined.network.elements() {
+        let Kind::Conductance(siemens) = element.kind else {
+            continue;
+        };
+        let a = net_of[element.a.as_str()];
+        match &element.b {
+            None => substrate[a].ground_s += siemens,
+            Some(b) => {
+                // Within one net it is metal.
+                let b = net_of[b.as_str()];
+                if a != b {
+                    for (from, to) in [(a, b), (b, a)] {
+                        let name = nets.nets()[extracted[to]].name.clone();
+                        *substrate[from].coupling_s.entry(name).or_insert(0.0) += siemens;
+                    }
+                }
+            }
+        }
+    }
     for node in reduction.network.nodes() {
         nodes_after[net_of[node.name.as_str()]] += 1;
     }
@@ -1280,6 +1490,7 @@ fn summary(
             }
         }
     }
+    let solved_conducting = solved.conducting;
     let summaries: Vec<NetSummary> = extracted
         .iter()
         .enumerate()
@@ -1303,6 +1514,8 @@ fn summary(
                 ground_capacitance_f: ground[net],
                 coupling_capacitance_f: std::mem::take(&mut coupling[net]),
                 resistance_ohm: resistance,
+                substrate_conductance: solved_conducting
+                    .then(|| std::mem::take(&mut substrate[net])),
             }
         })
         .collect();
@@ -1311,6 +1524,7 @@ fn summary(
         panels,
         solve,
         floating,
+        ..
     } = solved;
     Summary {
         dbu_um: nets.dbu_um(),
@@ -1323,6 +1537,7 @@ fn summary(
         floating,
         temperature: None,
         corner: None,
+        narrowband: None,
         warnings,
     }
 }

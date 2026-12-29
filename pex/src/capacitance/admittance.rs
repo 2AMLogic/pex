@@ -210,8 +210,8 @@
 
 use super::stratified::{Kernel, Scalar, StratifiedMedium};
 use super::{
-    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, PanelMesh, Rules,
-    SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
+    factor_ldl, refined, solve_stratified, substitute_ldl, validated, Eliminated, Maxwell,
+    PanelMesh, Rules, SolveControl, SolveError, EPSILON_0, PI, PIVOT_FLOOR,
 };
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -417,17 +417,57 @@ pub fn solve_admittance(
     frequency_hz: f64,
     control: &SolveControl,
 ) -> Result<Admittance, SolveError> {
+    solve_admittance_charges(panels, medium, frequency_hz, control).map(|solve| solve.admittance)
+}
+
+/// The result of [`solve_admittance_charges`]: the [`Admittance`] and the
+/// charge of every panel behind it, which
+/// [`rc::extract_multilayer_admittance`](crate::rc::extract_multilayer_admittance)
+/// spreads along the nets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmittanceCharges {
+    /// The conductor-level admittance, as [`solve_admittance`] gives it.
+    pub admittance: Admittance,
+    /// `C_eff` and `Re q`, the panel charges in phase with the excitations.
+    pub(crate) capacitance: Maxwell,
+    /// `G` in the place of the matrix and `−ω Im q`, the conduction current
+    /// of every panel, in siemens in the place of the charges.
+    pub(crate) conductance: Maxwell,
+}
+
+/// [`solve_admittance`] that keeps the charge of every panel.
+///
+/// # Errors
+///
+/// As [`solve_admittance`].
+pub fn solve_admittance_charges(
+    panels: &PanelMesh,
+    medium: &StratifiedMedium,
+    frequency_hz: f64,
+    control: &SolveControl,
+) -> Result<AdmittanceCharges, SolveError> {
     if !(frequency_hz.is_finite() && frequency_hz >= 0.0) {
         return Err(SolveError::InvalidFrequency(frequency_hz));
     }
     if frequency_hz == 0.0 || medium.is_lossless() {
         let maxwell = solve_stratified(panels, medium, control)?;
-        let ports = maxwell.conductors.len();
-        return Ok(Admittance {
-            conductors: maxwell.conductors,
-            frequency_hz,
-            conductance: vec![vec![0.0; ports]; ports],
-            capacitance: maxwell.matrix,
+        let mut conductance = maxwell.clone();
+        for row in conductance
+            .matrix
+            .iter_mut()
+            .chain(&mut conductance.charges)
+        {
+            row.fill(0.0);
+        }
+        return Ok(AdmittanceCharges {
+            admittance: Admittance {
+                conductors: maxwell.conductors.clone(),
+                frequency_hz,
+                conductance: conductance.matrix.clone(),
+                capacitance: maxwell.matrix.clone(),
+            },
+            capacitance: maxwell,
+            conductance,
         });
     }
     let omega = 2.0 * PI * frequency_hz;
@@ -489,6 +529,7 @@ pub fn solve_admittance(
     let rows = panels.rows();
     let held: Vec<usize> = (0..conductors).filter(|&c| rows[c].is_some()).collect();
     let mut columns = Vec::with_capacity(held.len());
+    let mut charges = Vec::with_capacity(held.len());
     for &excited in &held {
         let rhs: Vec<Complex> = panels
             .panels
@@ -513,10 +554,16 @@ pub fn solve_admittance(
             |rhs| substitute_ldl(&matrix, &diagonal, count, rhs),
         )?;
         let mut sums = vec![Complex::ZERO; conductors];
-        for ((panel, facet), &x) in panels.panels.iter().zip(&facets).zip(&density) {
-            sums[panel.conductor] = sums[panel.conductor] + x * (scale * facet.area);
+        let charge: Vec<Complex> = density
+            .iter()
+            .zip(&facets)
+            .map(|(&x, facet)| x * (scale * facet.area))
+            .collect();
+        for (panel, &q) in panels.panels.iter().zip(&charge) {
+            sums[panel.conductor] = sums[panel.conductor] + q;
         }
         columns.push(sums);
+        charges.push(charge);
     }
     let ports = held.len();
     // Y = jω C̃: the charge in phase is C_eff and the charge that lags by
@@ -551,11 +598,27 @@ pub fn solve_admittance(
             value,
         });
     }
-    Ok(Admittance {
-        conductors: held.iter().map(|&c| panels.conductors[c].clone()).collect(),
-        frequency_hz,
-        conductance,
-        capacitance,
+    let conductors: Vec<String> = held.iter().map(|&c| panels.conductors[c].clone()).collect();
+    let panel_charges = |matrix: &[Vec<f64>], part: &dyn Fn(Complex) -> f64| {
+        Maxwell::of_mesh(
+            panels,
+            conductors.clone(),
+            matrix.to_vec(),
+            charges
+                .iter()
+                .map(|column| column.iter().map(|&q| part(q)).collect())
+                .collect(),
+        )
+    };
+    Ok(AdmittanceCharges {
+        capacitance: panel_charges(&capacitance, &|q| q.re),
+        conductance: panel_charges(&conductance, &|q| -omega * q.im),
+        admittance: Admittance {
+            conductors,
+            frequency_hz,
+            conductance,
+            capacitance,
+        },
     })
 }
 

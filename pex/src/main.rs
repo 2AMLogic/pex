@@ -12,7 +12,7 @@
 //!      | --stratified [--top-epsilon-r <f>] [--backside open|ground]
 //!                     [--open-epsilon-r <f>])
 //!     [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
-//!     [--max-cell <units>] [--threshold <s>] [--temperature <C>]
+//!     [--max-cell <units>] [--threshold <s>] [--temperature <C>] [--frequency <Hz>]
 //!     [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
 //!     [--design <name>] [--subckt <name>]
 //! ```
@@ -33,6 +33,13 @@
 //! below by a ground plane at `z` micrometres, or the slabs of the stackup, under a
 //! half space of `--top-epsilon-r` (1.0, air) and over an open backside of
 //! `--open-epsilon-r` (1.0) or a grounded one.
+//!
+//! `--frequency` in hertz, with `--stratified`, takes the conductivity of
+//! the slabs into a [narrowband](pex::pipeline#narrowband) network of
+//! metal resistances, capacitances and substrate conductances. SPICE and
+//! JSON carry it; `--spef` refuses the conductances, and then no output is
+//! written. Without it, or at `--frequency 0`, the extraction is
+//! electrostatic and warns `conductivity_ignored` when a slab conducts.
 //!
 //! The surfaces of a shape are thick by default, a top face, a bottom face
 //! and walls, or thin, one sheet at its mid-height. The panels are cut to
@@ -126,7 +133,7 @@ USAGE:
         (--epsilon-r <f> [--ground-plane <z um>] |
          --stratified [--top-epsilon-r <f>] [--backside open|ground] [--open-epsilon-r <f>])
         [--thick | --thin] [--max-edge <um>] [--edge-grading <n>]
-        [--max-cell <units>] [--threshold <s>] [--temperature <C>]
+        [--max-cell <units>] [--threshold <s>] [--temperature <C>] [--frequency <Hz>]
         [--windowed [--halo <um>] [--section <um>] [--threads <n>]] [--float-unnamed]
         [--design <name>] [--subckt <name>]
 
@@ -161,6 +168,10 @@ OPTIONS:
     --threshold <s>        Reduce at a time constant below s seconds (none by default)
     --temperature <C>      Scale every sheet and cut resistance of a layer with a temperature
                            coefficient to C degrees Celsius (as written by default)
+    --frequency <Hz>       With --stratified: include the conductivity of the slabs at this
+                           frequency, one complex dense solve of at most 5792 panels; the
+                           SPICE and JSON outputs carry the substrate conductances, which
+                           --spef refuses. 0 is electrostatic, as without it
     --windowed             Solve the capacitance window by window below 8192 panels too;
                            above them it is windowed whatever is given
     --halo <um>            Distance within which metal enters a window (default 5; inf: all)
@@ -226,6 +237,7 @@ struct Args {
     max_cell: Option<f64>,
     threshold: Option<f64>,
     temperature_c: Option<f64>,
+    frequency_hz: Option<f64>,
     windowed: bool,
     halo: Option<f64>,
     section: Option<f64>,
@@ -329,6 +341,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<Args>, Fault> {
             "--max-cell" => parsed.max_cell = Some(reader.number(&flag)?),
             "--threshold" => parsed.threshold = Some(reader.number(&flag)?),
             "--temperature" => parsed.temperature_c = Some(reader.number(&flag)?),
+            "--frequency" => parsed.frequency_hz = Some(reader.number(&flag)?),
             "--windowed" => parsed.windowed = true,
             "--halo" => parsed.halo = Some(reader.number(&flag)?),
             "--section" => parsed.section = Some(reader.number(&flag)?),
@@ -399,7 +412,22 @@ impl fmt::Display for Fault {
             }
             Self::Medium(error) => write!(f, "the dielectric slabs are not a medium: {error}"),
             Self::Extract(error) => write!(f, "{error}"),
-            Self::Spef(error) => write!(f, "the SPEF file cannot be written: {error}"),
+            Self::Spef(error) => {
+                write!(f, "the SPEF file cannot be written: {error}")?;
+                // Only a complex solve gives either.
+                if matches!(
+                    error,
+                    spef::Error::ResistorToGround { .. } | spef::Error::ResistorBetweenNets { .. }
+                ) {
+                    write!(
+                        f,
+                        ". The substrate conductances of --frequency have no SPEF form: the \
+                         --spice and --json outputs carry this network (drop --spef), and an \
+                         extraction without --frequency gives a timing SPEF. Nothing was written"
+                    )?;
+                }
+                Ok(())
+            }
             Self::Spice(error) => write!(f, "the SPICE subcircuit cannot be written: {error}"),
             Self::Json(error) => write!(f, "the JSON summary cannot be written: {error}"),
             Self::Write { path, source } => {
@@ -652,6 +680,7 @@ fn options(args: &Args) -> Options {
     }
     options.temperature_c = args.temperature_c;
     options.corner = args.corner.clone();
+    options.frequency_hz = args.frequency_hz;
     options.windowed = args.windowed;
     if let Some(halo_um) = args.halo {
         options.windows.halo_um = halo_um;
