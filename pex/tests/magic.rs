@@ -145,11 +145,23 @@ impl Numbers {
     }
 
     /// The summary of the `pex` command; a net is the name of its pins
-    /// without their `_a` or `_b`.
+    /// without their `_a` or `_b`, and has one resistance, between the two,
+    /// as in Magic.
     fn summary(value: &Value) -> Self {
         fn pin_net(net: &Value) -> &str {
-            let pin = net["resistance_ohm"][0]["a"].as_str().unwrap();
-            pin.rsplit_once('_').unwrap().0
+            let measurements = net["resistance_ohm"].as_array().unwrap();
+            assert_eq!(measurements.len(), 1, "one resistance measurement per net");
+            let a = measurements[0]["a"].as_str().unwrap();
+            let b = measurements[0]["b"].as_str().unwrap();
+            let name = a.rsplit_once('_').unwrap().0;
+            let mut pins = [a, b];
+            pins.sort_unstable();
+            assert_eq!(
+                pins,
+                [format!("{name}_a"), format!("{name}_b")],
+                "unexpected resistance endpoints"
+            );
+            name
         }
         let nets: BTreeMap<_, _> = value["nets"]
             .as_array()
@@ -161,7 +173,10 @@ impl Numbers {
         for (&id, &net) in &nets {
             let name = pin_net(net);
             let farads = net["ground_capacitance_f"].as_f64().unwrap();
-            numbers.ground.insert(name.into(), farads * 1e18);
+            assert!(
+                numbers.ground.insert(name.into(), farads * 1e18).is_none(),
+                "two nets between the pins of {name}"
+            );
             let ohm = net["resistance_ohm"][0]["ohm"].as_f64().unwrap();
             numbers.resistance.insert(name.into(), ohm);
             for (other, farads) in net["coupling_capacitance_f"].as_object().unwrap() {
@@ -238,9 +253,9 @@ impl Numbers {
 
 fn two_net_summary(forward: Value, reverse: Value) -> Value {
     serde_json::json!({"nets": [
-        {"name": "n1", "resistance_ohm": [{"a": "cpa_a", "ohm": 1.0}],
+        {"name": "n1", "resistance_ohm": [{"a": "cpa_a", "b": "cpa_b", "ohm": 1.0}],
          "ground_capacitance_f": 0.0, "coupling_capacitance_f": forward},
-        {"name": "n2", "resistance_ohm": [{"a": "cpb_a", "ohm": 1.0}],
+        {"name": "n2", "resistance_ohm": [{"a": "cpb_a", "b": "cpb_b", "ohm": 1.0}],
          "ground_capacitance_f": 0.0, "coupling_capacitance_f": reverse}
     ]})
 }
@@ -261,6 +276,23 @@ fn unequal_couplings_fail_the_comparison() {
         serde_json::json!({"n2": 2e-18}),
         serde_json::json!({"n1": 1e-18}),
     ));
+}
+
+#[test]
+#[should_panic(expected = "unexpected resistance endpoints")]
+fn a_resistance_to_another_nets_pin_fails_the_comparison() {
+    let mut summary = two_net_summary(serde_json::json!({}), serde_json::json!({}));
+    summary["nets"][0]["resistance_ohm"][0]["b"] = "cpb_b".into();
+    Numbers::summary(&summary);
+}
+
+#[test]
+#[should_panic(expected = "one resistance measurement")]
+fn a_second_resistance_of_a_net_fails_the_comparison() {
+    let mut summary = two_net_summary(serde_json::json!({}), serde_json::json!({}));
+    let measurements = summary["nets"][0]["resistance_ohm"].as_array_mut().unwrap();
+    measurements.push(measurements[0].clone());
+    Numbers::summary(&summary);
 }
 
 fn fixture(name: &str) -> PathBuf {

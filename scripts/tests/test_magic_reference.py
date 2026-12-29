@@ -44,18 +44,51 @@ class ReferenceGeneratorTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_couplings_require_both_directions_to_agree(self):
-        def net(name, pin, couplings):
-            return {"name": name, "ground_capacitance_f": 0, "coupling_capacitance_f": couplings,
-                    "resistance_ohm": [{"a": pin, "ohm": 1}]}
+    @staticmethod
+    def summary():
+        """A `pex` summary of every fixture net, with no couplings."""
+        nets = sorted({generator["net_of"](port) for port, _, _ in generator["PINS"]})
+        return {"panels": 2, "nets": [
+            {"name": net, "ground_capacitance_f": 0, "coupling_capacitance_f": {},
+             "resistance_ohm": [{"a": f"{net}_a", "b": f"{net}_b", "ohm": 1}]}
+            for net in nets]}
 
-        a, b = {"n2": 1e-18}, {"n1": 1e-18}
-        summary = {"panels": 2, "nets": [net("n1", "cpa_a", a), net("n2", "cpb_a", b)]}
+    def test_resistances_join_the_two_pins_of_each_net(self):
+        summary = self.summary()
+        nets = {net["name"]: net for net in summary["nets"]}
+        measurement = nets["iso"]["resistance_ohm"][0]
+        measurement["a"], measurement["b"] = "iso_b", "iso_a"
+        self.assertEqual(generator["pex_numbers"](summary)["resistance_ohm"]["iso"], 1)
+
+        # The far ends of two nets exchanged.
+        measurement["a"], measurement["b"] = "iso_a", "stk_b"
+        nets["stk"]["resistance_ohm"][0]["b"] = "iso_b"
+        with self.assertRaisesRegex(ValueError, "resistance endpoints"):
+            generator["pex_numbers"](summary)
+
+        for count in [0, 2]:
+            summary = self.summary()
+            summary["nets"][0]["resistance_ohm"] *= count
+            with self.subTest(count=count):
+                with self.assertRaisesRegex(ValueError, "one resistance measurement"):
+                    generator["pex_numbers"](summary)
+
+        nets = self.summary()["nets"]
+        for wrong in [nets[1:], nets + [dict(nets[0], name="again")]]:
+            with self.assertRaisesRegex(ValueError, "net coverage"):
+                generator["pex_numbers"]({"panels": 2, "nets": wrong})
+
+    def test_couplings_require_both_directions_to_agree(self):
+        a, b = {"cpb": 1e-18}, {"cpa": 1e-18}
+        summary = self.summary()
+        nets = {net["name"]: net for net in summary["nets"]}
+        nets["cpa"]["coupling_capacitance_f"] = a
+        nets["cpb"]["coupling_capacitance_f"] = b
         self.assertEqual(generator["pex_numbers"](summary)["coupling_capacitance_af"],
                          {"cpa-cpb": 1.0})
-        for forward, reverse in [(a, {}), ({}, b), (a, {"n1": 2e-18})]:
-            summary["nets"][0]["coupling_capacitance_f"] = forward
-            summary["nets"][1]["coupling_capacitance_f"] = reverse
+        for forward, reverse in [(a, {}), ({}, b), (a, {"cpa": 2e-18})]:
+            nets["cpa"]["coupling_capacitance_f"] = forward
+            nets["cpb"]["coupling_capacitance_f"] = reverse
             with self.subTest(forward=forward, reverse=reverse):
                 with self.assertRaisesRegex(ValueError, "nonreciprocal coupling"):
                     generator["pex_numbers"](summary)

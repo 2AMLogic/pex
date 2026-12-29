@@ -285,21 +285,39 @@ def relative(path):
     return str(path.relative_to(ROOT))
 
 
+def measured_net(net):
+    """The fixture net of a summary entry, from its one resistance measurement.
+
+    The measurement has to join that net's own two pins, as Magic's does.
+    """
+    measurements = net["resistance_ohm"]
+    if len(measurements) != 1:
+        raise ValueError(f"expected one resistance measurement for {net['name']}, "
+                         f"found {len(measurements)}")
+    a, b = measurements[0]["a"], measurements[0]["b"]
+    this = net_of(a)
+    if {a, b} != {this + "_a", this + "_b"}:
+        raise ValueError(f"unexpected resistance endpoints {a} and {b}")
+    return this
+
+
 def pex_numbers(summary):
     nets = {net["name"]: net for net in summary["nets"]}
+    names = {name: measured_net(net) for name, net in nets.items()}
+    expected = {net_of(name) for name, _, _ in PINS}
+    if sorted(names.values()) != sorted(expected):
+        raise ValueError(f"unexpected net coverage: {sorted(names.values())}")
     ground, coupling, resistance = {}, {}, {}
     for name, net in nets.items():
-        measurement = net["resistance_ohm"][0]
-        this = net_of(measurement["a"])
+        this = names[name]
         ground[this] = net["ground_capacitance_f"] * 1e18
-        resistance[this] = measurement["ohm"]
+        resistance[this] = net["resistance_ohm"][0]["ohm"]
         for other, farads in net["coupling_capacitance_f"].items():
             reverse = nets[other]["coupling_capacitance_f"].get(name)
             if reverse is None or reverse != farads:
                 raise ValueError(f"nonreciprocal coupling {name} / {other}: {farads} and {reverse}")
             if name <= other:
-                other_net = net_of(nets[other]["resistance_ohm"][0]["a"])
-                coupling[pair(this, other_net)] = farads * 1e18
+                coupling[pair(this, names[other])] = farads * 1e18
     return {
         "panels": summary["panels"],
         "ground_capacitance_af": dict(sorted(ground.items())),
