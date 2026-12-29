@@ -71,7 +71,8 @@ pub struct RefinementReport {
     /// absent when the two compared meshes were solved densely.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halo: Option<HaloLine>,
-    /// Every mesh, coarsest first.
+    /// Every solve compared, coarsest first. A mesh solved densely and
+    /// then again windowed is listed twice.
     pub levels: Vec<Level>,
     /// The changes of each net between the two finest meshes, by name.
     pub nets: Vec<NetChange>,
@@ -90,7 +91,7 @@ pub struct HaloLine {
     pub error: &'static str,
 }
 
-/// One mesh of a [`RefinementReport`].
+/// One solve of one mesh of a [`RefinementReport`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Level {
     /// Halvings over the mesh of the options, [`Options::halvings`] less
@@ -102,7 +103,8 @@ pub struct Level {
     pub cells: usize,
     /// `dense` or `windowed`.
     pub solve: &'static str,
-    /// The largest change from the mesh before; absent for the first.
+    /// The largest change from the level before; absent for the first, and
+    /// for a windowed repeat of a dense level, which is no finer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub largest_change: Option<f64>,
 }
@@ -422,6 +424,10 @@ pub fn refine(
         Err(Stopped::Failed(error)) => return Err(error),
         Err(Stopped::OverLimit(panels)) => return Err(not_converged(None, panels)),
     };
+    // Every extracted net has a capacitance to ground to compare.
+    if previous.summary.nets.is_empty() {
+        return Err(Error::NothingToCompare);
+    }
     let mut levels = vec![level(0, &previous.summary, None)];
     let mut change = None;
     let mut halvings = 0u32;
@@ -453,10 +459,8 @@ pub fn refine(
                 Err(Stopped::Failed(error)) => return Err(finer(error)),
                 Err(Stopped::OverLimit(_)) => unreachable!("there is no limit"),
             };
-            if let Some(last) = levels.last_mut() {
-                // Its change from the one before was of the dense values.
-                last.solve = "windowed";
-            }
+            // The dense level keeps the change it was measured with.
+            levels.push(level(halvings - 1, &previous.summary, None));
         }
         let (nets, worst) = compare(&previous.summary, &next.summary, small);
         let largest = worst.largest();

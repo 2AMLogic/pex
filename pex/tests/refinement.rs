@@ -327,21 +327,27 @@ fn a_target_is_met_on_the_windowed_path_with_the_halo_apart() {
     assert!(refined.json().unwrap().contains("\"halo\": {"));
 }
 
-/// When a finer mesh is above the dense limit, the one before it is solved
-/// windowed too, so that no change mixes the two paths.
-#[test]
-fn a_change_across_the_dense_limit_compares_one_path() {
-    let layout = Layout {
+/// A 10 µm square on one net with one pin.
+fn square() -> Layout {
+    Layout {
         dbu_um: 0.001,
         shapes: vec![shape("M1", "q", rect(0.0, 0.0, 10.0, 10.0))],
         cuts: vec![],
-        pins: vec![
-            port("a", "M1", 0.5, 0.5, 1.0),
-            port("b", "M1", 8.5, 8.5, 1.0),
-        ],
-    };
+        pins: vec![port("a", "M1", 0.5, 0.5, 1.0)],
+    }
+}
+
+fn refine_square(options: &Options, refinement: &Refinement) -> Result<Extraction, Error> {
+    refine(&square(), &stackup(), &dielectric(), options, refinement)
+}
+
+/// When a finer mesh is above the dense limit, the one before it is solved
+/// windowed too, so that no change mixes the two paths; the change measured
+/// densely keeps its own levels.
+#[test]
+fn a_change_across_the_dense_limit_compares_one_path() {
     let mut options = thin();
-    options.panels.max_edge_um = 0.2;
+    options.panels.max_edge_um = 0.4;
     options.windows.halo_um = 0.2;
     options.windows.section_um = 1.0;
     let at = |halvings, windowed| {
@@ -350,12 +356,120 @@ fn a_change_across_the_dense_limit_compares_one_path() {
             windowed,
             ..options.clone()
         };
-        extract(&layout, &stackup(), &dielectric(), &options).unwrap()
+        extract(&square(), &stackup(), &dielectric(), &options).unwrap()
     };
-    assert_eq!(at(0, false).summary.solve, Solve::Dense);
-    let refined = refine(&layout, &stackup(), &dielectric(), &options, &meshes(1)).unwrap();
-    assert_eq!(refined.summary.panels, 10_000);
-    assert_report_of(&refined, &at(0, true), &at(1, false));
+    let dense = refine_square(&options, &meshes(1)).unwrap();
+    let refined = refine_square(&options, &meshes(2)).unwrap();
+    assert_report_of(&refined, &at(1, true), &at(2, false));
+    let levels = &report(&refined).levels;
+    let solved: Vec<_> = levels
+        .iter()
+        .map(|l| (l.halvings, l.panels, l.solve))
+        .collect();
+    assert_eq!(
+        solved,
+        [
+            (0, 625, "dense"),
+            (1, 2500, "dense"),
+            (1, 2500, "windowed"),
+            (2, 10_000, "windowed"),
+        ]
+    );
+    assert_eq!(levels[..2], report(&dense).levels[..]);
+    assert_eq!(levels[2].largest_change, None);
+    assert_eq!(
+        levels[3].largest_change,
+        Some(report(&refined).largest_change)
+    );
+}
+
+/// Every panel, graded ones too, is cut in two along each axis.
+#[test]
+fn a_finer_mesh_bisects_the_graded_panels() {
+    for surface in [SurfaceConvention::ThinSheet, Options::default().surface] {
+        let mut options = Options {
+            surface,
+            ..Options::default()
+        };
+        options.panels.edge_grading = 2;
+        let refined = refine_square(&options, &meshes(2)).unwrap();
+        let panels: Vec<_> = report(&refined).levels.iter().map(|l| l.panels).collect();
+        assert_eq!(panels[1..], [4 * panels[0], 16 * panels[0]], "{surface:?}");
+    }
+}
+
+/// The limit is that of the panels the mesh would have, found before they
+/// are made: here on a sloped outline, where the mesher's bound is above it.
+#[test]
+fn the_panel_limit_is_exact_and_comes_before_the_mesh() {
+    let mut fine = thin();
+    fine.panels.max_edge_um = 0.004;
+    // 6 250 000 panels: more than any mesh may hold.
+    assert!(matches!(
+        refine_square(&fine, &target(0.1, 16)),
+        Err(Error::NotConverged {
+            change: None,
+            panels: 6_250_000,
+            ..
+        })
+    ));
+
+    let mut layout = square();
+    layout.shapes[0].outline = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]
+        .map(|(x, y)| Point::new(dbu(x), dbu(y)))
+        .to_vec();
+    let mut options = thin();
+    options.panels.max_edge_um = 1.0;
+    options.panels.edge_grading = 2;
+    let panels = |halvings| {
+        let options = Options {
+            halvings,
+            ..options.clone()
+        };
+        let found = extract(&layout, &stackup(), &dielectric(), &options).unwrap();
+        found.summary.panels
+    };
+    let [first, second] = [panels(0), panels(1)];
+    let limited = |limit| {
+        refine(
+            &layout,
+            &stackup(),
+            &dielectric(),
+            &options,
+            &target(1e-12, limit),
+        )
+    };
+    assert!(matches!(
+        limited(first - 1),
+        Err(Error::NotConverged { change: None, panels, .. }) if panels == first
+    ));
+    assert!(matches!(
+        limited(second - 1),
+        Err(Error::NotConverged { change: None, panels, .. }) if panels == second
+    ));
+    assert!(matches!(
+        limited(second),
+        Err(Error::NotConverged { change: Some(_), panels, .. }) if panels > second
+    ));
+}
+
+/// A layout with nothing extracted meets no target.
+#[test]
+fn nothing_to_compare_is_an_error() {
+    let empty = Layout {
+        dbu_um: 0.001,
+        shapes: vec![],
+        cuts: vec![],
+        pins: vec![],
+    };
+    let mut unpinned = three_nets();
+    unpinned.pins.clear();
+    for layout in [empty, unpinned] {
+        for refinement in [meshes(1), target(1e-12, 8192)] {
+            let found = refine(&layout, &stackup(), &dielectric(), &thin(), &refinement);
+            assert_eq!(found, Err(Error::NothingToCompare));
+        }
+    }
 }
 
 #[test]
@@ -505,6 +619,15 @@ fn the_command_writes_the_finest_files_or_none() {
         Some(2)
     );
     assert_eq!(dir.files(), before);
+
+    // With no net to compare, no target is met and nothing is written.
+    fs::write(dir.0.join("layout.json"), r#"{ "dbu_um": 0.001 }"#).unwrap();
+    let before_empty = dir.files();
+    let empty = with(&["--refine-target", "1e-12"]);
+    assert_eq!(empty.status.code(), Some(1), "{}", stderr(&empty));
+    assert!(stderr(&empty).contains("nothing to compare"));
+    assert_eq!(dir.files(), before_empty);
+    fs::write(dir.0.join("layout.json"), &before["layout.json"]).unwrap();
 
     let refined = with(&["--refine", "1"]);
     assert!(refined.status.success(), "{}", stderr(&refined));

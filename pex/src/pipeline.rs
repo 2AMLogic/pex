@@ -264,7 +264,8 @@
 //! towards an edge are cut with the rest, `edge_grading` unchanged. Both
 //! meshes are cut alike; a mesh the join refuses (a negative share) is an
 //! error, [`Error::FinerMesh`] for a finer one. Each step has about four
-//! times the panels and cells of the one before.
+//! times the panels and cells of the one before. A layout of which no net
+//! is extracted has no value to compare and is [`Error::NothingToCompare`].
 //!
 //! The [`RefinementReport`] holds, between the two finest meshes, each net's
 //! capacitance to ground, couplings and resistances between pins on both and
@@ -279,14 +280,15 @@
 //! [`Error::RefinementNarrowband`].
 //!
 //! When a finer mesh passes the dense limit and is windowed, the mesh before
-//! it is solved windowed too, so that a change is never that of the path. The
+//! it is solved windowed too, so that a change is never that of the path;
+//! `levels` then lists that mesh twice, with the change measured by each. The
 //! error of the halo is not in any change, as a finer mesh does not reduce
 //! it; the report says the halo apart (`halo`). The halo cuts between panels,
 //! so a finer mesh may move what a window holds.
 //!
 //! A target that the next mesh, of more than `max_panels` panels, would be
 //! needed for is [`Error::NotConverged`]; the limit is checked on the mesh
-//! before it is solved. It does not bound the sheet cells, whose own limit is
+//! before its panels are made. It does not bound the sheet cells, whose own limit is
 //! an [`Error::Resistance`] in [`Error::FinerMesh`].
 //!
 //! ## What a change says of the error
@@ -303,12 +305,12 @@
 //! |---|---|---|---|---|---|
 //! | plates, differential | 6, 0 | 20, 80 | 3.0 % | 0.070 % | 1.53 % |
 //! | plates, `--refine 2` | 6, 0 | 80, 320 | 1.7 % | 0.10 % | 1.43 % |
-//! | plates, differential | 6, 4 | 260, 432 | 0.28 % | 0.19 % | 0.93 % |
-//! | plates, `--refine 2` | 6, 4 | 432, 896 | 0.15 % | 0.15 % | 0.78 % |
+//! | plates, differential | 6, 4 | 260, 1040 | 0.28 % | 0.19 % | 0.93 % |
+//! | plates, `--refine 2` | 6, 4 | 1040, 4160 | 0.15 % | 0.15 % | 0.78 % |
 //! | strips, self | 250, 0 | 128, 512 | 10.9 % | 3.4 % | 3.6 % |
 //! | strips, mutual | 250, 0 | 128, 512 | 10.9 % | 10.8 % | 10.6 % |
-//! | strips, self | 250, 2 | 432, 1088 | 2.7 % | 0.91 % | 1.0 % |
-//! | strips, mutual | 250, 2 | 432, 1088 | 2.7 % | 2.7 % | 3.0 % |
+//! | strips, self | 250, 2 | 432, 1728 | 2.8 % | 0.92 % | 1.0 % |
+//! | strips, mutual | 250, 2 | 432, 1728 | 2.8 % | 2.7 % | 3.0 % |
 //!
 //! `parallel-plates` is 12 by 30 µm, 0.25 µm apart in 3.9, open; its error
 //! is against Palmer's approximation. `coupled-strips` is two strips 500 µm
@@ -1095,6 +1097,9 @@ pub enum Error {
     /// [`refine`] with a positive frequency over a conducting slab: the
     /// changes of substrate conductances are not measured.
     RefinementNarrowband,
+    /// [`refine`] of a layout of which no net is extracted: there is no
+    /// value to compare between two meshes.
+    NothingToCompare,
     /// [`Refinement`] asks for no finer mesh, or for a target or a small
     /// coupling fraction that is not finite and positive.
     InvalidRefinement,
@@ -1163,6 +1168,11 @@ impl fmt::Display for Error {
                 f,
                 "mesh refinement does not measure substrate conductances: give no positive \
                  frequency over a conducting slab with it"
+            ),
+            Self::NothingToCompare => write!(
+                f,
+                "no net is extracted, so a mesh refinement has nothing to compare. Nothing is \
+                 written"
             ),
             Self::InvalidRefinement => write!(
                 f,
@@ -1285,10 +1295,9 @@ fn extract_within(
         }
     }
     let split = 1usize.checked_shl(options.halvings).unwrap_or(usize::MAX);
-    let panels = capacitance::mesh_split(&geometry, &options.panels, split).map_err(Error::Mesh)?;
-    if max_panels.is_some_and(|limit| panels.panels.len() > limit) {
-        return Err(Stopped::OverLimit(panels.panels.len()));
-    }
+    let panels = capacitance::mesh_split(&geometry, &options.panels, split, max_panels)
+        .map_err(Error::Mesh)?
+        .map_err(Stopped::OverLimit)?;
     let sheets = extracted
         .iter()
         .map(|&net| nets.conductors(net, true).map_err(Error::Layout))
