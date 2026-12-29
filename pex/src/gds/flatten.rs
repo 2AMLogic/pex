@@ -252,6 +252,8 @@ pub(crate) enum PlacedKind {
         layer: u32,
         datatype: u32,
         outline: Vec<Point>,
+        /// Drawn as a circle.
+        round: bool,
     },
     Text {
         layer: u32,
@@ -418,9 +420,9 @@ pub(crate) fn flatten(
         };
         for drawn in &cells[cell].elements {
             let own = match drawn {
-                Element::Boundary { points, .. } | Element::Box { points, .. } => {
-                    Extent::of(&raw(points))
-                }
+                Element::Boundary { points, .. }
+                | Element::Circle { points, .. }
+                | Element::Box { points, .. } => Extent::of(&raw(points)),
                 Element::Path {
                     width,
                     bgn_extn,
@@ -505,8 +507,14 @@ pub(crate) fn flatten(
             }
             Ok(())
         };
-        match &cells[cell].elements[element] {
+        let drawn = &cells[cell].elements[element];
+        match drawn {
             Element::Boundary {
+                layer,
+                datatype,
+                points,
+            }
+            | Element::Circle {
                 layer,
                 datatype,
                 points,
@@ -518,6 +526,7 @@ pub(crate) fn flatten(
                         layer: *layer,
                         datatype: *datatype,
                         outline,
+                        round: matches!(drawn, Element::Circle { .. }),
                     },
                     extent,
                 )?;
@@ -534,6 +543,7 @@ pub(crate) fn flatten(
                         layer: *layer,
                         datatype: *boxtype,
                         outline,
+                        round: false,
                     },
                     extent,
                 )?;
@@ -556,6 +566,7 @@ pub(crate) fn flatten(
                         layer: *layer,
                         datatype: *datatype,
                         outline,
+                        round: false,
                     },
                     extent,
                 )?;

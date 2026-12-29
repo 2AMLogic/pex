@@ -7,8 +7,30 @@
 //! PLACEMENT support absolute/relative coordinates, modal fields and all
 //! twelve repetition encodings. Paths of any slope are stroked as the
 //! GDSII reader strokes them (see [`crate::gds`]); OASIS has no round
-//! end. Placements are unit-scale and orthogonal. Circles and extension
-//! records report their record name. Properties and layer names are metadata.
+//! end. Placements are unit-scale and orthogonal. Extension records report
+//! their record name. Properties and layer names are metadata.
+//!
+//! # Circles
+//!
+//! A CIRCLE becomes a convex octagon on the database grid. About its
+//! center, with radius `r`, the vertices are `(±r, ±a)` and `(±a, ±r)`,
+//! where `a` is `r (1 - √((4 - π) / 2)) ≈ 0.3449 r` rounded to the
+//! nearest database unit. The area is that of the disk before rounding,
+//! the extent is exactly `2r`, and the boundary lies from 4.9% of `r`
+//! inside the circle to 5.8% outside before rounding. The vertex set is
+//! invariant under quarter turns and reflections. A radius of 1 gives a
+//! diamond of four vertices. A zero radius is [`Error::Invalid`].
+//!
+//! The edges run along the axes or at 45 degrees, so an axis-aligned edge
+//! crosses them on database points and the octagon merges with rectangles
+//! at any position. Two 45 degree edges, as of two circles, can cross
+//! between points, which extraction refuses as for any outline
+//! ([`crate::layout`]).
+//!
+//! A CIRCLE on a via pair of the layer map is one cut at its center when
+//! `2r` equals the `cut_width_um` of the via, with the resistance per cut
+//! and the square landing of the stackup. Any other diameter is refused.
+//! A cut width of an odd number of database units has no such circle.
 //! Offset tables can occur in START or END. The reader checks CRC32 and
 //! checksum32 END signatures over the original file bytes up to the signature.
 //!
@@ -61,6 +83,7 @@ const PATH: u64 = 22;
 const TRAPEZOID_A: u64 = 24;
 const TRAPEZOID_B: u64 = 25;
 const CTRAPEZOID: u64 = 26;
+const CIRCLE: u64 = 27;
 
 /// The complete SEMI P39 file signature.
 pub const SIGNATURE: &[u8; 13] = b"%SEMI-OASIS\r\n";
@@ -224,6 +247,7 @@ struct Modal {
     width: Option<i64>,
     height: Option<i64>,
     half_width: Option<i64>,
+    radius: Option<i64>,
     start_extension: Option<i64>,
     end_extension: Option<i64>,
     polygon: Option<Rc<[Point]>>,
@@ -278,6 +302,7 @@ type Layer = (u32, u32);
 
 enum Drawing {
     Boundary(Layer, Rc<[Point]>),
+    Circle(Layer, Rc<[Point]>),
     Path {
         layer: Layer,
         points: Rc<[Point]>,
@@ -358,6 +383,18 @@ impl Decoder {
                 Ok(geometry::point_list(c, true)?.into())
             })?;
             return Ok(Drawing::Boundary(layer, points));
+        }
+        if id == CIRCLE {
+            let radius = field(&mut m.radius, info & 32 != 0, c, |c| {
+                coord(i128::from(c.uint()?), offset)
+            })?;
+            if radius == 0 {
+                return Err(Error::Invalid {
+                    offset,
+                    what: "zero CIRCLE radius",
+                });
+            }
+            return Ok(Drawing::Circle(layer, geometry::circle(radius).into()));
         }
         if id == PATH {
             let half = field(&mut m.half_width, info & 64 != 0, c, dimension)?;
@@ -531,7 +568,9 @@ impl Decoder {
             offset,
         )?;
         let vertices = match &drawing {
-            Drawing::Boundary(_, p) | Drawing::Path { points: p, .. } => p.len(),
+            Drawing::Boundary(_, p) | Drawing::Circle(_, p) | Drawing::Path { points: p, .. } => {
+                p.len()
+            }
             _ => 0,
         };
         self.points = self.points.saturating_add(count.saturating_mul(vertices));
@@ -871,6 +910,15 @@ impl Decoder {
                     })
                 }
                 PLACEMENT..=CTRAPEZOID => self.element(c, id, offset)?,
+                // Every limit of a circle is reported at its record.
+                CIRCLE => self.element(c, id, offset).map_err(|error| match error {
+                    Error::Limit { what, limit, .. } => Error::Limit {
+                        offset,
+                        what,
+                        limit,
+                    },
+                    error => error,
+                })?,
                 28 => self.property(c, offset)?,
                 29 if self.modal.property_defined => {}
                 29 => {
@@ -883,7 +931,6 @@ impl Decoder {
                 _ => {
                     let name = match id {
                         1 => "START",
-                        27 => "CIRCLE",
                         30 | 31 => "XNAME",
                         32 => "XELEMENT",
                         33 => "XGEOMETRY",
@@ -969,6 +1016,11 @@ impl Decoder {
                     };
                     elements.push(match &rec.drawing {
                         Drawing::Boundary((layer, datatype), points) => Element::Boundary {
+                            layer: *layer,
+                            datatype: *datatype,
+                            points: translate(points)?,
+                        },
+                        Drawing::Circle((layer, datatype), points) => Element::Circle {
                             layer: *layer,
                             datatype: *datatype,
                             points: translate(points)?,

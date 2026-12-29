@@ -148,6 +148,30 @@ pub(super) fn repetition(c: &mut Cursor, kind: u64) -> Result<Vec<Point>> {
     }
 }
 
+/// `1 - √((4 - π) / 2)`: the half length of an axis-aligned side, over
+/// the radius, of the octagon with the area of the disk.
+const CIRCLE_SIDE: f64 = 0.344_863_622_437_966_4;
+
+/// The closed counter-clockwise octagon of a circle of positive radius
+/// about the origin, as the [`pex::oasis`](super) module docs define it.
+pub(super) fn circle(r: i64) -> Vec<Point> {
+    let a = (r as f64 * CIRCLE_SIDE).round() as i64;
+    let mut points = vec![
+        (r, -a),
+        (r, a),
+        (a, r),
+        (-a, r),
+        (-r, a),
+        (-r, -a),
+        (-a, -r),
+        (a, -r),
+    ];
+    // A side of length zero, at small radii, is one vertex.
+    points.dedup();
+    points.push(points[0]);
+    points
+}
+
 /// Positive deltas tilt both nonparallel sides toward larger x at the
 /// top (horizontal trapezoid), or larger y at the left (vertical).
 pub(super) fn trapezoid(

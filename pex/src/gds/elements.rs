@@ -32,6 +32,13 @@ pub(crate) enum Element {
         datatype: u32,
         points: Vec<(i64, i64)>,
     },
+    /// The closed outline of a circle, symmetric about its center; only
+    /// an OASIS stream draws one.
+    Circle {
+        layer: u32,
+        datatype: u32,
+        points: Vec<(i64, i64)>,
+    },
     /// A centreline of a width, with the style of its ends.
     Path {
         layer: u32,
