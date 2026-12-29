@@ -27,7 +27,9 @@
 //! enclosures; each of its shapes on a cut layer is one cut, and must be
 //! a square of the `cut_width_um` of the via layer of the stackup that
 //! joins the via's conductor below that cut layer to the one above it
-//! ([`Error::CutFootprint`], [`Error::UnknownVia`]). A generated via
+//! ([`Error::CutFootprint`], [`Error::UnknownVia`]). A via holds a cut
+//! between each conductor of its shapes and the next in the stack
+//! ([`Error::ViaWithoutCut`]). A generated via
 //! (`VIARULE` in the DEF) is expanded into its array of cuts, `ROWCOL`
 //! rows by columns of `CUTSIZE` at `CUTSPACING`, centred on `ORIGIN`,
 //! and its two enclosure rectangles, `ENCLOSURE` beyond the array and
@@ -82,7 +84,12 @@
 //! A `\\` in a DEF name escapes the character after it, and is not part
 //! of the name of a net, a port or an instance in the layout. The
 //! `DIVIDERCHAR` separates the levels of an instance path only where it
-//! is not escaped. Two net names that differ only in their escapes are
+//! is not escaped. A net or port name with an unescaped divider is a
+//! hierarchical name, which the model, holding one level for a net,
+//! cannot represent: it is [`Error::HierarchicalName`]. The bus
+//! delimiters are those a SPEF file declares here, `BUSBITCHARS "[]"`,
+//! the default; others are [`Error::BusBitChars`]. Two net names, or two
+//! pin names of a cell, that differ only in their escapes are
 //! [`Error::AmbiguousName`]. Errors and warnings name things as the DEF
 //! spells them.
 //!
@@ -340,7 +347,32 @@ pub enum Error {
         /// Where the via is placed.
         at: Place,
     },
-    /// Two net names of the DEF that differ only in their escapes.
+    /// A net or port name of more than one hierarchical level.
+    HierarchicalName {
+        /// The name, as the DEF spells it.
+        name: String,
+        /// The `DIVIDERCHAR` of the design.
+        divider: char,
+    },
+    /// `BUSBITCHARS` other than `[]`.
+    BusBitChars {
+        /// The left delimiter.
+        open: char,
+        /// The right delimiter.
+        close: char,
+    },
+    /// A via with no cut between two of its conductors that are next to
+    /// each other in the stack, so nothing joins them there.
+    ViaWithoutCut {
+        /// The conductor below.
+        lower: String,
+        /// The conductor above.
+        upper: String,
+        /// Where it is placed.
+        at: Place,
+    },
+    /// Two net names, or two pin names of a cell, that differ only in
+    /// their escapes.
     AmbiguousName {
         /// One name, as the DEF spells it.
         first: String,
@@ -466,9 +498,21 @@ impl fmt::Display for Error {
             ),
             Self::AmbiguousName { first, second } => write!(
                 f,
-                "net names `{first}` and `{second}` differ only in their escapes: \
+                "names `{first}` and `{second}` differ only in their escapes: \
                  the model cannot tell them apart"
             ),
+            Self::HierarchicalName { name, divider } => write!(
+                f,
+                "net or port name `{name}` is hierarchical at the divider `{divider}`: the model \
+                 holds one level for a net"
+            ),
+            Self::BusBitChars { open, close } => write!(
+                f,
+                "the DEF design states BUSBITCHARS \"{open}{close}\": only \"[]\" is read"
+            ),
+            Self::ViaWithoutCut { lower, upper, at } => {
+                write!(f, "{at} has no cut joining `{lower}` and `{upper}`")
+            }
             Self::UnknownRule { rule, net, layer } => write!(
                 f,
                 "net `{net}` routes on `{layer}` under nondefault rule `{rule}`, which the DEF \
@@ -607,6 +651,10 @@ impl Design {
     pub fn read(&self, stackup: &Stackup) -> Result<Read, Error> {
         // The scales agree: [`Design::parse`] checked them.
         let scale = self.design.scale.ok_or(Error::NoUnits)?;
+        let (open, close) = self.design.busbit_chars;
+        if (open, close) != ('[', ']') {
+            return Err(Error::BusBitChars { open, close });
+        }
         let conductors: HashMap<&str, usize> = stackup
             .conductors
             .iter()

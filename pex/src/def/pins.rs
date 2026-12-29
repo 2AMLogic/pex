@@ -123,7 +123,11 @@ pub(super) fn connections(reader: &mut Reader) -> Result<(), Error> {
                                     .technology
                                     .macro_by_name(&component.model)
                                     .is_some_and(|macro_| {
-                                        macro_.pins.iter().any(|declared| declared.name == pin)
+                                        let pin = names::decoded(pin);
+                                        macro_
+                                            .pins
+                                            .iter()
+                                            .any(|declared| names::decoded(&declared.name) == pin)
                                     })
                             })
                             .ok_or_else(|| Error::UnknownPin {
@@ -155,9 +159,10 @@ pub(super) fn connections(reader: &mut Reader) -> Result<(), Error> {
                         // a second net its metal is read again, so the
                         // model reports the short, and the terminal stays
                         // with the first.
-                        let with_pin = match seen
-                            .insert((component.name.clone(), pin.clone()), net.name.clone())
-                        {
+                        let with_pin = match seen.insert(
+                            (component.name.clone(), names::decoded(pin)),
+                            net.name.clone(),
+                        ) {
                             None => true,
                             Some(previous) if previous == net.name => continue,
                             Some(_) => false,
@@ -214,11 +219,21 @@ fn component_pin(
     let size = macro_
         .size
         .ok_or_else(|| unknown("its cell declares no SIZE"))?;
-    let declared = macro_
+    // The pin is known by its name with the escapes decoded.
+    let name = names::decoded(pin);
+    let mut named = macro_
         .pins
         .iter()
-        .find(|declared| declared.name == pin)
+        .filter(|declared| names::decoded(&declared.name) == name);
+    let declared = named
+        .next()
         .ok_or_else(|| unknown("its cell has no pin of that name"))?;
+    if let Some(other) = named.next() {
+        return Err(Error::AmbiguousName {
+            first: declared.name.clone(),
+            second: other.name.clone(),
+        });
+    }
     let direction = match declared.direction {
         LefDirection::Input => Direction::Input,
         LefDirection::Output | LefDirection::OutputTristate => Direction::Output,
@@ -255,7 +270,7 @@ fn component_pin(
                     if terminal.is_none() && !rect.is_empty() {
                         let (min, max) = rect.corners(&at)?;
                         terminal = Some(Pin {
-                            name: pin.to_owned(),
+                            name: name.clone(),
                             kind: PinKind::Instance { path: path.clone() },
                             direction,
                             layer: geometry.layer.clone(),
@@ -273,7 +288,7 @@ fn component_pin(
     }
     if with_pin {
         let terminal = terminal.ok_or_else(|| Error::PinWithoutRectangle {
-            pin: format!("{}:{pin}", path.join("/")),
+            pin: format!("{}:{name}", path.join("/")),
         })?;
         reader.pins.push(terminal);
     }

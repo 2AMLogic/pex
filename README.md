@@ -116,6 +116,9 @@ conductors. Electrical values come from the stackup, not the LEF. An
 unresolved layer, via, rule or pin, a construct outside this subset (a
 non-manhattan wire, an odd wire width in database units, `MASK` or `STYLE` on
 a wire) and a cut the model cannot hold are errors that name where they are.
+So are a via with no cut between two of its conductors, a hierarchical net or
+port name (an unescaped `DIVIDERCHAR`; the model holds one level for a net),
+and `BUSBITCHARS` other than `[]`.
 `BLOCKAGES`, `OBS` and the pins of unconnected instances add no metal. The
 full rules are in the module documentation.
 

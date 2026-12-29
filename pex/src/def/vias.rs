@@ -109,12 +109,14 @@ pub(super) fn place(
             what: "a via that leads on to no other conductor",
             at: place.clone(),
         })?;
+    // The conductors the cuts of the via join to the one next above.
+    let mut joined = Vec::new();
     for shape in &shapes {
         let layer = shape.layer();
         let kind = reader.lef_layer(layer).map(|layer| &layer.kind);
         match kind {
             Some(LayerKind::Cut(_)) => {
-                cut(reader, shape, &conductors, &place)?;
+                joined.push(cut(reader, shape, &conductors, &place)?);
             }
             Some(LayerKind::Routing(_) | LayerKind::Masterslice) => match shape {
                 Shape::Rect { rect, .. } => reader.rect(layer, net, *rect, &place)?,
@@ -130,17 +132,30 @@ pub(super) fn place(
             }
         }
     }
+    // Every transition of the via, a stacked one's each, needs its own
+    // cut: another path of the net would hide one that is missing.
+    if let Some(pair) = conductors
+        .windows(2)
+        .find(|pair| !joined.contains(&pair[0].0))
+    {
+        return Err(Error::ViaWithoutCut {
+            lower: pair[0].1.to_owned(),
+            upper: pair[1].1.to_owned(),
+            at: place,
+        });
+    }
     Ok(next)
 }
 
 /// Adds each cut of the shape on a cut layer: a cut of the via layer of
-/// the stackup between the via's conductors about that layer.
+/// the stackup between the via's conductors about that layer. Returns
+/// the LEF index of the conductor below.
 fn cut(
     reader: &mut Reader,
     shape: &Shape,
     conductors: &[(usize, &str)],
     place: &Place,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let Shape::Rect { rect, .. } = shape else {
         return Err(Error::Unsupported {
             what: "a polygon cut",
@@ -157,7 +172,7 @@ fn cut(
         .iter()
         .rev()
         .find(|(at, _)| *at < index)
-        .map(|(_, name)| *name)
+        .copied()
         .ok_or_else(|| Error::Unsupported {
             what: "a cut layer with no conductor of its via below it",
             at: place.clone(),
@@ -170,7 +185,7 @@ fn cut(
             what: "a cut layer with no conductor of its via above it",
             at: place.clone(),
         })?;
-    let (via, via_layer) = reader.via_layer(lower, upper, place)?;
+    let (via, via_layer) = reader.via_layer(lower.1, upper, place)?;
     let (width, height) = (rect.max.0 - rect.min.0, rect.max.1 - rect.min.1);
     let side = width as f64 * reader.dbu_um;
     if width != height || (side - via_layer.cut_width_um).abs() > via_layer.cut_width_um * 1e-9 {
@@ -191,7 +206,7 @@ fn cut(
         place,
     )?;
     reader.cuts.push(Cut { via, centre });
-    Ok(())
+    Ok(lower.0)
 }
 
 /// The shapes of the via about its origin: those of its `VIAS` entry in

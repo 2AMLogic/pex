@@ -2283,3 +2283,67 @@ fn a_generated_via_with_a_layer_out_of_role_is_refused() {
         assert!(error.to_string().contains("via `vgen`"), "{error}");
     }
 }
+
+#[test]
+fn a_hierarchical_net_name_is_refused_and_a_literal_one_is_kept() {
+    let stackup = stackup();
+    let dotted = with(DEF, "DIVIDERCHAR \"/\" ;", "DIVIDERCHAR \".\" ;");
+    for (def, name, divider) in [
+        (&dotted, "block.mid", '.'),
+        (&DEF.to_owned(), "block/mid", '/'),
+    ] {
+        let def = with(def, "- mid (", &format!("- {name} ("));
+        let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+        let expected = Error::HierarchicalName {
+            name: name.to_owned(),
+            divider,
+        };
+        assert_eq!(error, expected);
+    }
+
+    let def = with(&dotted, "- mid (", r"- block\.mid (");
+    let read = read_with(&def, LEF, CELLS, &stackup).unwrap();
+    let spef = extract(&read.layout, &stackup, &mesh()).spef().unwrap();
+    assert!(spef.contains("*D_NET block.mid "), "{spef}");
+}
+
+#[test]
+fn bus_delimiters_that_spef_does_not_declare_are_refused() {
+    let def = with(DEF, "BUSBITCHARS \"[]\" ;", "BUSBITCHARS \"<>\" ;");
+    let error = read_with(&def, LEF, CELLS, &stackup()).unwrap_err();
+    let expected = Error::BusBitChars {
+        open: '<',
+        close: '>',
+    };
+    assert_eq!(error, expected);
+}
+
+#[test]
+fn escapes_in_the_pin_of_an_instance_are_decoded() {
+    let stackup = stackup();
+    let cells = with(
+        &with(CELLS, "PIN A\n", "PIN data\\.in\n"),
+        "END A\n",
+        "END data\\.in\n",
+    );
+    let def = DEF.replace(" A )", r" data\.in )");
+    let read = read_with(&def, LEF, &cells, &stackup).unwrap();
+    assert!(read.layout.pins.iter().any(|pin| pin.name == "data.in"));
+    let spef = extract(&read.layout, &stackup, &mesh()).spef().unwrap();
+    assert!(spef.contains("*I U1:data.in I\n"), "{spef}");
+}
+
+#[test]
+fn a_via_without_a_cut_between_its_conductors_is_refused() {
+    // The fixed via `vfix` of the DEF, or its like, with its cut removed.
+    let stackup = stackup();
+    let start = DEF.find("+ RECT via1").expect("a fixed via with a cut");
+    let end = start + DEF[start + 1..].find(['+', ';']).expect("its end") + 1;
+    let def = format!("{}{}", &DEF[..start], &DEF[end..]);
+    let error = read_with(&def, LEF, CELLS, &stackup).unwrap_err();
+    assert!(
+        matches!(&error, Error::ViaWithoutCut { lower, upper, .. }
+            if lower == "m1" && upper == "m2"),
+        "{error}"
+    );
+}
