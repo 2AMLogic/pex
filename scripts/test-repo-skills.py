@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -67,10 +66,10 @@ class RepoSkillsTest(unittest.TestCase):
         resolver = bash_block(BRANCHES, "**Resolve both refs")
         return self.run_command("bash", input_text=resolver).stdout.split()
 
-    def tree_check(self, path, arm, topic, default):
+    def tree_check(self, path, arm, topic, default, cwd=None):
         block = bash_block(path, f"**Arm {arm} —")
         block = block.replace("<branch-sha>", topic).replace("<default-sha>", default)
-        return self.run_command("bash", input_text=block, check=False)
+        return self.run_command("bash", input_text=block, cwd=cwd, check=False)
 
     def squash_topic(self):
         self.git("commit", "-qm", "Base", "--allow-empty")
@@ -162,58 +161,73 @@ class RepoSkillsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("DELETED topic", result.stdout)
 
-    def landing_run(self):
-        """One update invocation: its own checkout and private snapshot directory."""
-        land = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.git("-C", str(land), "init", "-q", "--initial-branch=main", "--template=")
-        self.git("-C", str(land), "commit", "-qm", "Base", "--allow-empty")
-        creator = self.landing_source("mktemp -d")
-        snapshot = self.run_command("bash", input_text=creator).stdout.strip()
-        self.addCleanup(shutil.rmtree, snapshot)
-        self.env.update(LAND=str(land), APPLY=str(land), DEFAULT="main", LAND_SHAPE="default", MSG="Update")
-        return land, snapshot
-
     def landing_source(self, marker):
         blocks = re.findall(r"```bash\n(.*?)\n *```", LANDING.read_text(encoding="utf-8"), re.S)
         (block,) = [block for block in blocks if marker in block]
         return textwrap.dedent(block)
 
     def landing_block(self, snapshot, marker, setup=""):
-        block = self.landing_source(marker).replace("<snapshot-dir>", snapshot)
+        block = self.landing_source(marker).replace("<snapshot-dir>", str(snapshot))
         block = block.replace("<tool>", "repo").replace("<new>", "0.31.11")
+        block = block.replace("<this-repo>", str(ROOT))
         return self.run_command("bash", input_text=setup + "\n" + block, check=False)
 
-    def prepare_landing(self, shape, staged=False):
-        land, snapshot = self.landing_run()
+    def landing_run(self, shape="default", loom_output=False, files=None, linked=False):
+        """Run the published preparation block before any installer writes."""
+        land = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.git("-C", str(land), "init", "-q", "--initial-branch=main", "--template=")
+        for name, content in (files or {}).items():
+            path = land / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            if name.endswith(".sh"):
+                path.chmod(0o755)
+            self.git("-C", str(land), "add", "--", name)
+        self.git("-C", str(land), "commit", "-qm", "Base", "--allow-empty")
         branch = {"default": "main", "feature": "feature/topic", "tooling": "tooling/update-repo"}[shape]
-        if branch != "main":
+        if linked:
+            worktree = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "linked"
+            self.git("-C", str(land), "worktree", "add", "-qb", branch, str(worktree))
+            land = worktree
+        elif branch != "main":
             self.git("-C", str(land), "switch", "-qc", branch)
-        apply = land
-        if staged:
-            apply = land / ".git/staging"
-            self.git("-C", str(land), "worktree", "add", "-q", "--detach", str(apply))
-        (apply / "helper").write_text("Update\n")
-        self.git("-C", str(apply), "add", "helper")
-        Path(snapshot, "changed.txt").write_text("helper\n")
-        self.env.update(APPLY=str(apply), LAND_SHAPE=shape, CUR=branch, BRANCH=branch)
+        self.env["LAND"] = str(land)
+        snapshot = Path(self.run_command("bash", input_text=self.landing_source("mktemp -d")).stdout.strip())
+        apply = snapshot / "worktree"
+        self.env.update(LAND=str(land), APPLY=str(apply), DEFAULT="main", CUR=branch, BRANCH=branch,
+                        LAND_SHAPE=shape, MSG="Update", LOOM_OUTPUT=str(int(loom_output)))
+        self.landing_block(snapshot, "worktree add --detach").check_returncode()
+        if loom_output:
+            # Loom creates its --output checkout at --base and reports an allowlist.
+            parent = (snapshot / "parent").read_text().strip()
+            self.git("-C", str(land), "worktree", "add", "-q", "--detach", str(apply), parent)
         return land, apply, snapshot
+
+    def prepare_landing(self, shape, staged=False):
+        land, apply, snapshot = self.landing_run(shape, loom_output=staged)
+        (apply / "helper").write_text("Update\n")
+        if staged:
+            self.git("-C", str(apply), "add", "helper")
+        self.landing_block(snapshot, "paths=(").check_returncode()
+        return land, apply, snapshot
+
+    def publish(self, snapshot, setup=""):
+        return self.landing_block(snapshot, "GIT_REFLOG_ACTION=", setup)
 
     def test_overlapping_updates_keep_private_footprints(self):
         runs = []
         for files in (["shared-helper", "release-metadata"], ["shared-helper"]):
-            land, snapshot = self.landing_run()
-            self.landing_block(snapshot, "/pre.txt'\n")
+            land, apply, snapshot = self.landing_run()
             for name in files:
-                (land / name).write_text("Update\n")
-            runs.append((land, snapshot, files))
-        self.assertNotEqual(runs[0][1], runs[1][1])
-        # B writes its lists between A's snapshot and A's commit.
-        for land, snapshot, _ in runs:
-            self.env.update(LAND=str(land), APPLY=str(land))
-            self.landing_block(snapshot, "comm -13").check_returncode()
-        for land, snapshot, files in runs:
-            self.env.update(LAND=str(land), APPLY=str(land))
-            self.landing_block(snapshot, 'LAND_SHAPE" = "default"').check_returncode()
+                (apply / name).write_text("Update\n")
+            runs.append((land, apply, snapshot, files))
+        self.assertNotEqual(runs[0][2], runs[1][2])
+        for land, apply, snapshot, _ in runs:
+            self.env.update(LAND=str(land), APPLY=str(apply))
+            self.landing_block(snapshot, "paths=(").check_returncode()
+        for land, apply, snapshot, files in runs:
+            self.env.update(LAND=str(land), APPLY=str(apply))
+            self.publish(snapshot).check_returncode()
             committed = self.git("-C", str(land), "show", "--format=", "--name-only", "main")
             self.assertEqual(sorted(committed.split()), sorted(files))
 
@@ -222,9 +236,9 @@ class RepoSkillsTest(unittest.TestCase):
             with self.subTest(shape=shape):
                 land, _, snapshot = self.prepare_landing(shape)
                 base = self.git("-C", str(land), "rev-parse", "HEAD")
-                Path(snapshot, "changed.txt").write_text("helper\nrelease-metadata\n")
-                result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                (snapshot / "changed.z").write_bytes(b"helper\0release-metadata\0")
+                result = self.publish(snapshot)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("nothing was committed", result.stderr)
                 self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), base)
 
@@ -279,6 +293,72 @@ class RepoSkillsTest(unittest.TestCase):
                     self.assertNotEqual(proof.returncode, 0, f"arm {arm} authorized deletion")
                 self.assertEqual(self.git("for-each-ref", "--contains", topic, "--format=%(refname)"), TOPIC_REF)
 
+    def assert_only_topic_ref_kept(self, topic, default, cwd=None):
+        for path in BRANCHES_COPIES:
+            for arm in (1, 2, 3):
+                with self.subTest(path=path, arm=arm):
+                    self.assertNotEqual(self.tree_check(path, arm, topic, default, cwd).returncode, 0)
+        self.assertEqual(self.git("for-each-ref", "--contains", topic, "--format=%(refname)"), TOPIC_REF)
+
+    def test_merge_driver_cannot_prove_that_a_conflict_landed(self):
+        self.git("config", "merge.keep-current.driver", "true")
+        (self.repo / ".gitattributes").write_text("state merge=keep-current\n")
+        (self.repo / "state").write_text("base\n")
+        self.git("add", ".gitattributes", "state")
+        self.git("commit", "-qm", "Base")
+        self.git("switch", "-qc", "topic")
+        (self.repo / "state").write_text("topic-only\n")
+        self.git("commit", "-qam", "Topic")
+        self.git("switch", "-q", "main")
+        (self.repo / "state").write_text("main-only\n")
+        self.git("commit", "-qam", "Main")
+        topic, default = self.reviewed_tips()
+        self.assertEqual(self.git("merge-tree", "--write-tree", default, topic),
+                         self.git("rev-parse", f"{default}^{{tree}}"))
+        self.assert_only_topic_ref_kept(topic, default)
+
+    def test_pruning_from_a_subdirectory_compares_the_whole_tree(self):
+        docs = self.repo / "docs"
+        docs.mkdir()
+        (docs / "guide").write_text("Shared\n")
+        self.git("add", "docs")
+        self.git("commit", "-qm", "Base")
+        self.git("switch", "-qc", "topic")
+        (self.repo / "outside").write_text("Only copy\n")
+        self.git("add", "outside")
+        self.git("commit", "-qm", "Topic")
+        self.git("switch", "-q", "main")
+        self.git("config", "diff.relative", "true")
+        topic, default = self.reviewed_tips()
+        self.run_command("git", "diff", "--quiet", default, topic, cwd=docs)
+        self.assert_only_topic_ref_kept(topic, default, docs)
+
+    def test_pruning_compares_gitlink_object_ids(self):
+        self.git("commit", "-qm", "Library v1", "--allow-empty")
+        v1 = self.git("rev-parse", "HEAD")
+        self.git("commit", "-qm", "Library v2", "--allow-empty")
+        v2 = self.git("rev-parse", "HEAD")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{v1},library")
+        self.git("commit", "-qm", "Pin library v1")
+        self.git("switch", "-qc", "topic")
+        self.git("update-index", "--cacheinfo", f"160000,{v2},library")
+        self.git("commit", "-qm", "Pin library v2")
+        self.git("switch", "-q", "main")
+        self.git("config", "diff.ignoreSubmodules", "all")
+        topic, default = self.reviewed_tips()
+        self.git("diff", "--quiet", default, topic)
+        self.assert_only_topic_ref_kept(topic, default)
+
+    def test_containment_accepts_squash_among_unrelated_default_changes(self):
+        topic, _ = self.squash_topic()
+        (self.repo / "unrelated").write_text("Main only\n")
+        self.git("add", "unrelated")
+        self.git("commit", "-qm", "Main advances")
+        default = self.git("rev-parse", "HEAD")
+        for path in BRANCHES_COPIES:
+            self.tree_check(path, 1, topic, default).check_returncode()
+            self.assertNotEqual(self.tree_check(path, 2, topic, default).returncode, 0)
+
     def test_historical_tree_match_recognizes_a_squash_after_a_later_edit(self):
         topic, _ = self.squash_topic()
         (self.repo / "change").write_text("Later edit\n")
@@ -302,7 +382,7 @@ class RepoSkillsTest(unittest.TestCase):
         exit 2'''
         script = self.repo / "preview.sh"
         script.write_text(preview)
-        self.env["LAND"] = str(self.repo)
+        self.env["RESYNC_DIR"] = str(self.repo)
         for references in REFERENCE_COPIES:
             with self.subTest(references=references):
                 text = (references / "update-tools-update.md").read_text(encoding="utf-8")
@@ -328,7 +408,7 @@ class RepoSkillsTest(unittest.TestCase):
                 land, apply, snapshot = self.prepare_landing(shape, staged)
                 base = self.git("-C", str(land), "rev-parse", "HEAD")
                 self.install_widening_hook(land)
-                result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"')
+                result = self.publish(snapshot)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("was undone", result.stderr)
                 self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
@@ -336,22 +416,22 @@ class RepoSkillsTest(unittest.TestCase):
                 self.assertTrue((apply / "helper").exists())
 
     def test_default_landing_keeps_a_pre_existing_temporary_branch(self):
-        land, _, snapshot = self.prepare_landing("default")
+        land, apply, snapshot = self.prepare_landing("default")
         temp_branch = "tooling/update-repo-0.31.11"
         self.git("-C", str(land), "branch", temp_branch)
         base = self.git("-C", str(land), "rev-parse", "HEAD")
-        result = self.landing_block(snapshot, 'LAND_SHAPE" = "default"')
+        result = self.publish(snapshot)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.git("-C", str(land), "branch", "--show-current"), "main")
         for ref in ("main", temp_branch):
             self.assertEqual(self.git("-C", str(land), "rev-parse", ref), base)
-        self.assertEqual(self.git("-C", str(land), "diff", "--cached", "--name-only"), "helper")
+        self.assertEqual(self.git("-C", str(apply), "diff", "--cached", "--name-only"), "helper")
 
     def test_landing_preserves_a_concurrent_editor_commit(self):
         for shape in ("feature", "tooling"):
             for when in ("before", "after", "rollback"):
                 with self.subTest(shape=shape, when=when):
-                    land, _, snapshot = self.prepare_landing(shape)
+                    land, apply, snapshot = self.prepare_landing(shape)
                     base = self.git("-C", str(land), "rev-parse", "HEAD")
                     # Schedule an ordinary editor commit before/after git commit or
                     # between the recipe's verification and its rollback transaction.
@@ -374,22 +454,24 @@ class RepoSkillsTest(unittest.TestCase):
                       fi
                     }'''
                     self.env["when"] = when
-                    result = self.landing_block(snapshot, f'LAND_SHAPE" = "{shape}"', setup)
+                    result = self.publish(snapshot, setup)
                     editor = (land / ".git/editor-tip").read_text().strip()
                     self.assertEqual(self.git("-C", str(land), "show", f"{editor}:notes"), "note")
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertEqual(self.git("-C", str(land), "rev-parse", self.env["BRANCH"]), editor)
-                    if when == "before":
+                    # Publication can never use the editor's commit as the
+                    # update's parent or transiently put the update on its branch.
+                    self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD^"), base)
+                    self.assertEqual(self.git("-C", str(land), "ls-tree", "HEAD", "helper"), "")
+                    if when == "rollback":
                         self.assertIn("was undone", result.stderr)
-                        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD^"), base)
-                        self.assertEqual(self.git("-C", str(land), "diff", "--cached", "--name-only"), "helper")
+                        self.assertEqual(self.git("-C", str(apply), "rev-parse", "HEAD"), base)
                     else:
-                        expected = "Kept the history" if when == "after" else "Could not undo"
-                        self.assertIn(expected, result.stderr)
-                        self.assertEqual(self.git("-C", str(land), "show", "HEAD^:helper"), "Update")
+                        self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+                        self.assertEqual(self.git("-C", str(apply), "rev-parse", "HEAD^"), base)
 
     def test_landing_keeps_an_ambiguous_post_commit_hook_write(self):
-        land, _, snapshot = self.prepare_landing("feature")
+        land, apply, snapshot = self.prepare_landing("feature")
         hook = land / ".git/hooks/post-commit"
         hook.parent.mkdir(exist_ok=True)
         hook.write_text(
@@ -399,37 +481,260 @@ class RepoSkillsTest(unittest.TestCase):
             'git add notes && git commit -qm "$MSG"\n'
         )
         hook.chmod(0o755)
-        result = self.landing_block(snapshot, 'LAND_SHAPE" = "feature"')
+        result = self.publish(snapshot)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("Kept the history", result.stderr)
-        self.assertEqual(self.git("-C", str(land), "show", "HEAD:notes"), "record")
-        self.assertEqual(self.git("-C", str(land), "show", "HEAD^:helper"), "Update")
+        self.assertEqual(self.git("-C", str(apply), "show", "HEAD:notes"), "record")
+        self.assertEqual(self.git("-C", str(apply), "show", "HEAD^:helper"), "Update")
+        self.assertEqual(self.git("-C", str(land), "ls-tree", "HEAD", "helper", "notes"), "")
 
-    def test_failed_default_switch_or_merge_keeps_the_update_branch(self):
-        for operation in ("switch", "merge"):
+    def test_failed_default_publication_keeps_the_update_branch(self):
+        for operation in ("moved-checkout", "locked-index"):
             with self.subTest(operation=operation):
-                land, _, snapshot = self.prepare_landing("default")
-                self.env["operation"] = operation
+                land, apply, snapshot = self.prepare_landing("default")
                 base = self.git("-C", str(land), "rev-parse", "main")
-                setup = '''git() {
-                    if [[ "$operation" = switch && " $* " == *" switch --no-guess "* ]] ||
-                       [[ "$operation" = merge && " $* " == *" merge --ff-only "* ]]; then
-                      return 1
-                    fi
-                    command git "$@"
-                }'''
-                result = self.landing_block(snapshot, 'LAND_SHAPE" = "default"', setup)
+                if operation == "moved-checkout":
+                    self.git("-C", str(land), "switch", "-qc", "elsewhere")
+                else:
+                    (land / ".git/index.lock").write_text("other writer")
+                result = self.publish(snapshot)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
                 self.assertEqual(self.git("-C", str(land), "show", "tooling/update-repo-0.31.11:helper"), "Update")
+                self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+                if operation == "moved-checkout":
+                    self.assertEqual(self.git("-C", str(land), "rev-parse", "elsewhere"), base)
+                    self.assertFalse((land / "helper").exists())
+                else:
+                    self.assertEqual((land / ".git/index.lock").read_text(), "other writer")
 
     def test_landing_fast_forwards_the_verified_staged_commit(self):
         land, apply, snapshot = self.prepare_landing("tooling", staged=True)
         base = self.git("-C", str(land), "rev-parse", "main")
-        self.landing_block(snapshot, 'LAND_SHAPE" = "tooling"').check_returncode()
+        self.publish(snapshot).check_returncode()
         self.assertEqual(self.git("-C", str(land), "show", f"{self.env['BRANCH']}:helper"), "Update")
         self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
         self.assertFalse(apply.exists())
+
+    def test_direct_install_excludes_editor_files_in_the_same_checkout(self):
+        for shape in ("default", "feature", "tooling"):
+            with self.subTest(shape=shape):
+                land, apply, snapshot = self.landing_run(shape)
+                (land / "meeting-notes.txt").write_text("editor\n")
+                (land / "agenda").write_text("already staged\n")
+                self.git("-C", str(land), "add", "agenda")
+                (land / "agenda").write_text("later edit\n")
+                self.git("-C", str(land), "config", "status.showUntrackedFiles", "no")
+                payload = "tool payload [1]\nnew"
+                (apply / payload).write_text("installer\n")
+                self.landing_block(snapshot, "paths=(").check_returncode()
+                self.publish(snapshot).check_returncode()
+                self.assertEqual(self.git("-C", str(land), "ls-tree", "-rz", "--name-only", "HEAD"), payload + "\0")
+                self.assertEqual((land / payload).read_text(), "installer\n")
+                self.assertEqual((land / "meeting-notes.txt").read_text(), "editor\n")
+                self.assertEqual(self.git("-C", str(land), "ls-files", "--others", "--exclude-standard"),
+                                 "meeting-notes.txt")
+                self.assertEqual(self.git("-C", str(land), "diff", "--cached", "--name-only"), "agenda")
+                self.assertEqual(self.git("-C", str(land), "show", ":agenda"), "already staged")
+                self.assertEqual((land / "agenda").read_text(), "later edit\n")
+
+    def test_installer_runs_privately_and_lands_its_complete_delta(self):
+        script = rb"""#!/bin/sh
+set -eu
+printf 'saved by editor' > "$LAND/meeting-notes.txt"
+git rm --quiet -- retired
+printf '\000\001\002' > binary
+ln -s binary link
+"""
+        land, apply, snapshot = self.landing_run(
+            "tooling", linked=True,
+            files={"fixture/scripts/resync-installed.sh": script, "retired": b"old", "binary": b"old"},
+        )
+        parent = self.git("-C", str(land), "rev-parse", "HEAD")
+        ref = REFERENCE_COPIES[0] / "update-tools-update.md"
+        bind = bash_block(ref, "For C7 resyncs bind the invocation").replace("<tool-root>", "fixture")
+        run = bash_block(ref, "Report the preview from the local-modification check")
+        self.run_command("bash", input_text=bind + "\n" + run)
+        self.landing_block(snapshot, "paths=(").check_returncode()
+        self.publish(snapshot).check_returncode()
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD^"), parent)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), parent)
+        self.assertFalse((land / "retired").exists())
+        self.assertEqual((land / "binary").read_bytes(), bytes([0, 1, 2]))
+        self.assertEqual(os.readlink(land / "link"), "binary")
+        self.assertEqual((land / "meeting-notes.txt").read_bytes(), b"saved by editor")
+        self.assertEqual(self.git("-C", str(land), "status", "--porcelain"), "?? meeting-notes.txt")
+        self.assertFalse(apply.exists())
+
+    def test_tracked_overlap_keeps_index_and_worktree_edits(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                land, apply, snapshot = self.landing_run("feature", files={"helper": b"original\n"})
+                base = self.git("-C", str(land), "rev-parse", "HEAD")
+                (apply / "helper").write_text("Update\n")
+                (land / "helper").write_text("Edited\n")
+                if staged:
+                    self.git("-C", str(land), "add", "helper")
+                index = self.git("-C", str(land), "write-tree")
+                self.landing_block(snapshot, "paths=(").check_returncode()
+                result = self.publish(snapshot)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), base)
+                self.assertEqual(self.git("-C", str(land), "write-tree"), index)
+                self.assertEqual((land / "helper").read_text(), "Edited\n")
+                self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+
+    def test_rejected_ref_transaction_keeps_checkout_and_allows_retry(self):
+        land, apply, snapshot = self.prepare_landing("feature")
+        base = self.git("-C", str(land), "rev-parse", "HEAD")
+        index = (land / ".git/index").read_bytes()
+        hook = land / ".git/hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = prepared ] && grep -q " refs/heads/feature/topic$"; then exit 1; fi\n'
+        )
+        hook.chmod(0o755)
+        result = self.publish(snapshot)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((land / "helper").exists())
+        self.assertFalse((land / ".git/index.lock").exists())
+        self.assertEqual((land / ".git/index").read_bytes(), index)
+        for ref in ("main", self.env["BRANCH"]):
+            self.assertEqual(self.git("-C", str(land), "rev-parse", ref), base)
+        update = self.git("-C", str(apply), "rev-parse", "HEAD")
+        hook.unlink()
+        self.run_command("python3", "-I", str(ROOT / "scripts/land-tool-update.py"),
+                         self.env["BRANCH"], base, update, cwd=land)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), update)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+        self.assertEqual(self.git("-C", str(land), "status", "--porcelain"), "")
+
+    def test_switch_before_commit_or_publication_never_redirects_the_update(self):
+        for shape in ("feature", "default", "tooling"):
+            for when in ("commit", "publish"):
+                with self.subTest(shape=shape, when=when):
+                    land, apply, snapshot = self.prepare_landing(shape)
+                    other = "other" if shape == "default" else "main"
+                    if other == "other":
+                        self.git("-C", str(land), "branch", other)
+                    base = self.git("-C", str(land), "rev-parse", "HEAD")
+                    self.env.update(when=when, other=other)
+                    setup = """git() {
+                      if [[ $when = commit && " $* " == *" commit -m "* ]]; then
+                        command git -C "$LAND" switch "$other" || return
+                      fi
+                      command git "$@"
+                    }
+                    python3() {
+                      if [[ $when = publish && " $* " == *"land-tool-update.py "* ]]; then
+                        command git -C "$LAND" switch "$other" || return
+                      fi
+                      command python3 "$@"
+                    }"""
+                    result = self.publish(snapshot, setup)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.git("-C", str(land), "branch", "--show-current"), other)
+                    for ref in (other, self.env["BRANCH"]):
+                        self.assertEqual(self.git("-C", str(land), "rev-parse", ref), base)
+                    self.assertFalse((land / "helper").exists())
+                    self.assertEqual(self.git("-C", str(land), "status", "--porcelain"), "")
+                    self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+
+    def test_prepared_publication_excludes_an_ordinary_switch(self):
+        land, _, snapshot = self.prepare_landing("feature")
+        base = self.git("-C", str(land), "rev-parse", "main")
+        hook = land / ".git/hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = prepared ] && grep -q " refs/heads/feature/topic$"; then\n'
+            '  git -C "$LAND" switch main 2>"$LAND/.git/switch-error" && exit 1\n'
+            'fi\nexit 0\n'
+        )
+        hook.chmod(0o755)
+        self.publish(snapshot).check_returncode()
+        self.assertIn("index.lock", (land / ".git/switch-error").read_text())
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "main"), base)
+        self.assertEqual(self.git("-C", str(land), "branch", "--show-current"), self.env["BRANCH"])
+        self.assertEqual(self.git("-C", str(land), "show", "HEAD:helper"), "Update")
+        self.assertEqual(self.git("-C", str(land), "status", "--porcelain"), "")
+
+    def test_landing_preserves_pending_merge_and_index(self):
+        land, apply, snapshot = self.prepare_landing("feature")
+        parent = self.git("-C", str(land), "rev-parse", "HEAD")
+        self.git("-C", str(land), "switch", "-qc", "side")
+        (land / "side-file").write_text("From side\n")
+        self.git("-C", str(land), "add", "side-file")
+        self.git("-C", str(land), "commit", "-qm", "Side")
+        side = self.git("-C", str(land), "rev-parse", "HEAD")
+        self.git("-C", str(land), "switch", self.env["BRANCH"])
+        self.git("-C", str(land), "merge", "--no-ff", "--no-commit", "side")
+        pending = {path: (land / ".git" / path).read_bytes() for path in ("MERGE_HEAD", "MERGE_MSG", "index")}
+        result = self.publish(snapshot)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("MERGE_HEAD", result.stderr)
+        for path, data in pending.items():
+            self.assertEqual((land / ".git" / path).read_bytes(), data)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), parent)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "side"), side)
+        self.assertEqual((land / "side-file").read_text(), "From side\n")
+        self.assertFalse((land / "helper").exists())
+        self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+
+    def test_landing_preserves_untracked_and_ignored_overlaps(self):
+        for ignored in (False, True):
+            with self.subTest(ignored=ignored):
+                land, apply, snapshot = self.prepare_landing("tooling")
+                if ignored:
+                    exclude = land / ".git/info/exclude"
+                    exclude.parent.mkdir(exist_ok=True)
+                    exclude.write_text("/helper\n")
+                (land / "helper").write_text("Editor copy\n")
+                parent = self.git("-C", str(land), "rev-parse", "HEAD")
+                result = self.publish(snapshot)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), parent)
+                self.assertEqual((land / "helper").read_text(), "Editor copy\n")
+                self.assertEqual(self.git("-C", str(apply), "show", "HEAD:helper"), "Update")
+
+    def test_noop_cleans_private_checkout_and_preserves_landing_changes(self):
+        land, apply, snapshot = self.landing_run()
+        parent = self.git("-C", str(land), "rev-parse", "HEAD")
+        (land / "notes").write_text("editor")
+        self.landing_block(snapshot, "paths=(").check_returncode()
+        result = self.publish(snapshot)
+        result.check_returncode()
+        self.assertIn("already current", result.stdout)
+        self.assertFalse(apply.exists())
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), parent)
+        self.assertEqual((land / "notes").read_text(), "editor")
+
+    def test_replacing_a_directory_keeps_an_ignored_editor_file(self):
+        land, apply, snapshot = self.landing_run("feature", files={"item/old": b"old", "first": b"old"})
+        (apply / "item/old").unlink()
+        (apply / "item").rmdir()
+        (apply / "item").write_text("Replacement")
+        (apply / "first").write_text("Updated")
+        exclude = land / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("/item/notes\n")
+        (land / "item/notes").write_text("Editor")
+        self.landing_block(snapshot, "paths=(").check_returncode()
+        base = self.git("-C", str(land), "rev-parse", "HEAD")
+        result = self.publish(snapshot)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("-C", str(land), "rev-parse", "HEAD"), base)
+        self.assertEqual((land / "item/notes").read_text(), "Editor")
+        self.assertEqual((land / "item/old").read_bytes(), b"old")
+        self.assertEqual((land / "first").read_bytes(), b"old")
+        self.assertEqual(self.git("-C", str(land), "status", "--porcelain"), "")
+
+    def test_runtimes_share_landing_and_installer_procedures(self):
+        for name in ("update-tools-landing.md", "update-tools-update.md"):
+            self.assertEqual((REFERENCE_COPIES[0] / name).read_bytes(),
+                             (REFERENCE_COPIES[1] / name).read_bytes())
 
     def session_start(self):
         config = json.loads((ROOT / ".agents/hooks.json").read_text())

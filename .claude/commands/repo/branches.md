@@ -286,22 +286,36 @@ is not a failure of the check — it is the check working.
 **Arm 1 — tree containment** → `landed (squash), content-verified (merge-tree)`
 
 ```bash
-# Would merging the branch into <default> change anything at all?
-# `--write-tree` requires git >= 2.38; on older git this errors and you take arm 2.
-merged_tree=$(git merge-tree --write-tree "<default-sha>" "<branch-sha>") &&
-  default_tree=$(git rev-parse "<default-sha>^{tree}") &&
-  [ "$merged_tree" = "$default_tree" ]
+(
+  # Compare the automatic merge and an independent, entry-by-entry merge.
+  # read-tree leaves conflicting entries unresolved, without invoking drivers.
+  base=$(git merge-base --all "<default-sha>" "<branch-sha>") || exit 1
+  [[ $base =~ ^[0-9a-f]+$ ]] || exit 1  # a single merge base
+  default_tree=$(git rev-parse --verify "<default-sha>^{tree}") || exit 1
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -f -- "$scratch/index"; rmdir "$scratch"' EXIT
+  GIT_INDEX_FILE="$scratch/index" git read-tree "$default_tree" &&
+    GIT_INDEX_FILE="$scratch/index" git read-tree -i -m "$base" "<default-sha>" "<branch-sha>" &&
+    checked_tree=$(GIT_INDEX_FILE="$scratch/index" git write-tree) &&
+    [ "$checked_tree" = "$default_tree" ] &&
+    merged_tree=$(git merge-tree --write-tree "<default-sha>" "<branch-sha>") &&
+    [ "$merged_tree" = "$default_tree" ]
+)
 ```
 
-Equal trees → `<default>` already holds the branch's content → safe to delete.
+Both trees must equal the reviewed default tree. A merge driver can choose a
+side for a conflicting file. The independent check requires compatible tree
+entries for every change, including file modes, deletions and gitlinks.
 
 **Arm 2 — exact tree match** → `landed, identical tree`
 
-If `git merge-tree` is unsupported (git < 2.38) or reports a conflict, fall back
-to the exact-match check. Exit 0 (identical trees) is proof of containment.
+Compare the complete root tree objects. This check works from a subdirectory
+and includes the submodule commits recorded in both trees.
 
 ```bash
-git diff --quiet "<default-sha>" "<branch-sha>"
+default_tree=$(git rev-parse --verify "<default-sha>^{tree}") &&
+  branch_tree=$(git rev-parse --verify "<branch-sha>^{tree}") &&
+  [ "$default_tree" = "$branch_tree" ]
 ```
 
 **Arm 3 — historical tree match** → `landed, identical tree in default history`
@@ -469,7 +483,7 @@ To investigate an unknown branch, use its inventory assignment and run: git log 
 ## Notes
 
 - PR/issue lookups need the `gh` CLI and GitHub auth; without them, arms 1–3 of
-  the loss check (`merge-tree`, `diff --quiet`, historical tree comparison) work
+  the loss check (independent merge checks, root tree IDs, historical tree comparison) work
   offline — fall back to those, and say so in the report. Do **not** fall back to
   `git branch --merged`: it answers a different question and calls every
   squash-merged branch unsafe
