@@ -29,7 +29,8 @@
 //! joins the via's conductor below that cut layer to the one above it
 //! ([`Error::CutFootprint`], [`Error::UnknownVia`]). A via holds a cut
 //! between each conductor of its shapes and the next in the stack
-//! ([`Error::ViaWithoutCut`]). A generated via
+//! ([`Error::ViaWithoutCut`]). Each cut must overlap its placed via's
+//! enclosure on both conductors ([`Error::ViaCutOffEnclosure`]). A generated via
 //! (`VIARULE` in the DEF) is expanded into its array of cuts, `ROWCOL`
 //! rows by columns of `CUTSIZE` at `CUTSPACING`, centred on `ORIGIN`,
 //! and its two enclosure rectangles, `ENCLOSURE` beyond the array and
@@ -88,10 +89,10 @@
 //! hierarchical name, which the model, holding one level for a net,
 //! cannot represent: it is [`Error::HierarchicalName`]. The bus
 //! delimiters are those a SPEF file declares here, `BUSBITCHARS "[]"`,
-//! the default; others are [`Error::BusBitChars`]. Two net names, or two
-//! pin names of a cell, that differ only in their escapes are
-//! [`Error::AmbiguousName`]. Errors and warnings name things as the DEF
-//! spells them.
+//! the default; others are [`Error::BusBitChars`]. Connections compare
+//! the decoded names of pins, instances and nets. Two declarations
+//! that differ only in their escapes are [`Error::AmbiguousName`].
+//! Errors and warnings name things as the DEF spells them.
 //!
 //! # Faults
 //!
@@ -152,7 +153,7 @@ use ariadne_pnr::diagnostic::Diagnostic;
 use ariadne_pnr::lef::{self, Omissions};
 
 use crate::layout::{Cut, Layout, Pin, Shape};
-use crate::resistance::{Point, COORDINATE_LIMIT};
+use crate::resistance::{self, Point, RegionError, COORDINATE_LIMIT};
 use crate::stackup::{Stackup, ViaLayer};
 
 mod names;
@@ -371,8 +372,25 @@ pub enum Error {
         /// Where it is placed.
         at: Place,
     },
-    /// Two net names, or two pin names of a cell, that differ only in
-    /// their escapes.
+    /// An invalid metal enclosure of a via.
+    InvalidViaEnclosure {
+        /// The conductor of the enclosure.
+        layer: String,
+        /// The fault in its outline.
+        source: Box<RegionError>,
+        /// Where the via is placed.
+        at: Place,
+    },
+    /// A cut that does not land on its via's metal on one conductor.
+    ViaCutOffEnclosure {
+        /// The conductor whose enclosure the cut misses.
+        layer: String,
+        /// The cut centre in database units.
+        centre: Point,
+        /// Where the via is placed.
+        at: Place,
+    },
+    /// Two declarations of a name that differ only in their escapes.
     AmbiguousName {
         /// One name, as the DEF spells it.
         first: String,
@@ -513,6 +531,16 @@ impl fmt::Display for Error {
             Self::ViaWithoutCut { lower, upper, at } => {
                 write!(f, "{at} has no cut joining `{lower}` and `{upper}`")
             }
+            Self::InvalidViaEnclosure { layer, source, at } => write!(
+                f,
+                "{at} has an invalid enclosure on `{layer}`: {}",
+                resistance::Error::from(**source)
+            ),
+            Self::ViaCutOffEnclosure { layer, centre, at } => write!(
+                f,
+                "{at} has a cut centred at ({}, {}) that does not overlap its enclosure on `{layer}`",
+                centre.x, centre.y,
+            ),
             Self::UnknownRule { rule, net, layer } => write!(
                 f,
                 "net `{net}` routes on `{layer}` under nondefault rule `{rule}`, which the DEF \
@@ -675,9 +703,9 @@ impl Design {
         for (net, special) in self.records() {
             wires::route(&mut reader, net, special)?;
         }
-        pins::ports(&mut reader)?;
-        pins::connections(&mut reader)?;
-        names::decode(&mut reader)?;
+        let ports = pins::ports(&mut reader)?;
+        pins::connections(&mut reader, &ports)?;
+        names::decode_nets(&mut reader)?;
         let omitted = &reader.technology.omitted;
         if omitted.statements() > 0 {
             let mut keywords: Vec<&'static str> = Vec::new();

@@ -112,7 +112,8 @@ A `.def` layout is a DEF 5.8 design, read with the LEF 5.8 files of
 
 Each LEF routing layer is the stackup conductor of the same name, and each
 cut must be the `cut_width_um` square of the one stackup via between its two
-conductors. Electrical values come from the stackup, not the LEF. An
+conductors and overlap its placed via's enclosure on both layers.
+Electrical values come from the stackup, not the LEF. An
 unresolved layer, via, rule or pin, a construct outside this subset (a
 non-manhattan wire, an odd wire width in database units, `MASK` or `STYLE` on
 a wire) and a cut the model cannot hold are errors that name where they are.

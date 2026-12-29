@@ -2347,3 +2347,156 @@ fn a_via_without_a_cut_between_its_conductors_is_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn a_cut_cannot_land_on_another_nets_metal() {
+    let stackup = stackup();
+    let lef = LEF.replace("WIDTH 0.14", "WIDTH 0.4");
+    let def = r#"
+VERSION 5.8 ;
+DESIGN cut_landing ;
+UNITS DISTANCE MICRONS 1000 ;
+VIAS 1 ;
+  - vlocal
+    + RECT m1 ( -200 -200 ) ( 200 200 )
+    + RECT via1 ( -100 -100 ) ( 100 100 )
+    + RECT m2 ( -200 -200 ) ( 200 200 ) ;
+END VIAS
+NETS 2 ;
+  - a + ROUTED m1 ( 0 0 ) via1_x
+      NEW m1 ( 0 0 ) ( 1000 0 ) vlocal
+      NEW m2 ( 0 0 ) ( 1000 0 ) ;
+  - b + ROUTED m1 ( 0 1000 ) via1_x
+      NEW m1 ( 0 1000 ) ( 1000 1000 )
+      NEW m2 ( 0 1000 ) ( 1000 1000 ) ;
+END NETS
+END DESIGN
+"#;
+    let read = read_with(def, &lef, CELLS, &stackup).unwrap();
+    let nets = read.layout.resolve(&stackup).unwrap();
+    assert_eq!(nets.net("a").unwrap().cuts.len(), 2);
+    assert_eq!(nets.net("b").unwrap().cuts.len(), 1);
+
+    // The cut still fits on both layers of b, and a has a second path
+    // between its own layers. Global connectivity alone misses the error.
+    let displaced = with(
+        def,
+        "+ RECT via1 ( -100 -100 ) ( 100 100 )",
+        "+ RECT via1 ( -100 900 ) ( 100 1100 )",
+    );
+    assert_eq!(
+        read_with(&displaced, &lef, CELLS, &stackup)
+            .unwrap_err()
+            .to_string(),
+        "via `vlocal` of net `a` at (1000, 0) has a cut centred at (1000, 1000) \
+         that does not overlap its enclosure on `m1`"
+    );
+
+    // The wire on m2 also passes under the original cut. The polygon's
+    // bounds reach that cut, but its diagonal edge keeps its metal away.
+    let polygon = with(
+        def,
+        "+ RECT m2 ( -200 -200 ) ( 200 200 )",
+        "+ POLYGON m2 ( 500 500 ) ( 500 0 ) ( 0 500 )",
+    );
+    assert_eq!(
+        read_with(&polygon, &lef, CELLS, &stackup).unwrap_err(),
+        Error::ViaCutOffEnclosure {
+            layer: "m2".to_owned(),
+            centre: Point::new(1000, 0),
+            at: Place::Via {
+                net: "a".to_owned(),
+                via: "vlocal".to_owned(),
+                at: (1000, 0),
+            },
+        }
+    );
+    let polygon = with(&polygon, "( 500 0 ) ( 0 500 )", "( 500 -500 ) ( -500 500 )");
+    let read = read_with(&polygon, &lef, CELLS, &stackup).unwrap();
+    assert_eq!(
+        read.layout
+            .resolve(&stackup)
+            .unwrap()
+            .net("a")
+            .unwrap()
+            .cuts
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn escaped_instance_pin_references_reserve_the_same_pin_from_a_wildcard() {
+    let stackup = stackup();
+    let cells = with(
+        &with(CELLS, "PIN A\n", "PIN data.in\n"),
+        "END A\n",
+        "END data.in\n",
+    );
+    for (component, explicit) in [("U2", "data.in"), ("U2", r"data\.in"), (r"U\2", "data.in")] {
+        for wildcard in ["data.in", r"data\.in"] {
+            let def = format!(
+                "VERSION 5.8 ;\nDESIGN pin_escapes ;\nDIVIDERCHAR \"/\" ;\n\
+                 UNITS DISTANCE MICRONS 1000 ;\n\
+                 COMPONENTS 2 ;\n  - U1 BUF + PLACED ( 0 0 ) N ;\n\
+                 - U2 BUF + PLACED ( 3000 0 ) N ;\nEND COMPONENTS\n\
+                 NETS 1 ;\n  - sig ( {component} {explicit} ) ;\nEND NETS\n\
+                 SPECIALNETS 1 ;\n  - vdd ( * {wildcard} ) + USE POWER ;\n\
+                 END SPECIALNETS\nEND DESIGN\n"
+            );
+            let read = read_with(&def, LEF, &cells, &stackup).unwrap();
+            let nets = read.layout.resolve(&stackup).unwrap();
+            for (net, pin) in [("sig", "U2:data.in"), ("vdd", "U1:data.in")] {
+                assert_eq!(
+                    nets.net(net)
+                        .unwrap()
+                        .pins()
+                        .map(|pin| pin.node_name())
+                        .collect::<Vec<_>>(),
+                    [pin],
+                    "{component} {explicit} / {wildcard}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_port_references_use_the_declared_net() {
+    let stackup = stackup();
+    for (declared, declared_net) in [("data.in", "in"), (r"data\.in", r"i\n")] {
+        for reference in ["data.in", r"data\.in"] {
+            let def = with(
+                DEF,
+                "- in + NET in",
+                &format!("- {declared} + NET {declared_net}"),
+            );
+            let def = with(&def, "( PIN in )", &format!("( PIN {reference} )"));
+            let read = read_with(&def, LEF, CELLS, &stackup).unwrap();
+            assert!(!read
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, Warning::NoPort { .. })));
+            let nets = read.layout.resolve(&stackup).unwrap();
+            assert!(nets
+                .net("in")
+                .unwrap()
+                .pins()
+                .any(|pin| pin.node_name() == "data.in"));
+
+            let wrong_net = with(
+                &def,
+                "- out ( U1 Z )",
+                &format!("- out ( PIN {reference} ) ( U1 Z )"),
+            );
+            assert_eq!(
+                read_with(&wrong_net, LEF, CELLS, &stackup).unwrap_err(),
+                Error::PinNetMismatch {
+                    pin: reference.to_owned(),
+                    declared: declared_net.to_owned(),
+                    net: "out".to_owned(),
+                }
+            );
+        }
+    }
+}

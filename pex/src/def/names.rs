@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 
-use crate::layout::PinKind;
-
 use super::{Error, Reader};
 
 /// The levels of `name`, split at each `divider` that no `\\` escapes,
@@ -33,38 +31,39 @@ pub(super) fn decoded(name: &str) -> String {
 }
 
 /// `name` of a net or a port as the one level the model holds.
-fn flat(name: &str, divider: char) -> Result<String, Error> {
-    if levels(name, Some(divider)).len() > 1 {
+pub(super) fn flat(name: &str, divider: char) -> Result<String, Error> {
+    let mut path = levels(name, Some(divider));
+    if path.len() > 1 {
         return Err(Error::HierarchicalName {
             name: name.to_owned(),
             divider,
         });
     }
-    Ok(decoded(name))
+    Ok(path.pop().expect("a name has at least one level"))
 }
 
-/// Decodes the net names of the shapes and the names of the ports, which
-/// the sub-readers carry as the DEF spells them.
-pub(super) fn decode(reader: &mut Reader) -> Result<(), Error> {
+/// Decodes the net names of the shapes. Net records must have a single
+/// spelling per name, while `+ NET` on a port is a reference.
+pub(super) fn decode_nets(reader: &mut Reader) -> Result<(), Error> {
     let divider = reader.design.divider_char;
-    // The spelling each decoded net name was first met under.
-    let mut spellings: HashMap<String, String> = HashMap::new();
-    for net in reader.shapes.iter_mut().filter_map(|s| s.net.as_mut()) {
-        let name = flat(net, divider)?;
-        let first = spellings.entry(name.clone()).or_insert_with(|| net.clone());
-        if first != net {
+    let mut spellings = HashMap::new();
+    for net in reader.design.nets.iter().chain(&reader.design.special_nets) {
+        let first = spellings
+            .entry(flat(&net.name, divider)?)
+            .or_insert(&net.name);
+        if *first != &net.name {
             return Err(Error::AmbiguousName {
-                first: first.clone(),
-                second: net.clone(),
+                first: (*first).clone(),
+                second: net.name.clone(),
             });
         }
-        *net = name;
     }
-    // Ports that decode alike are refused by the model as a repeated name.
-    for pin in &mut reader.pins {
-        if pin.kind == PinKind::Port {
-            pin.name = flat(&pin.name, divider)?;
-        }
+    for net in reader
+        .shapes
+        .iter_mut()
+        .filter_map(|shape| shape.net.as_mut())
+    {
+        *net = flat(net, divider)?;
     }
     Ok(())
 }

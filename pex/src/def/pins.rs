@@ -2,10 +2,11 @@
 //! the instances a net connects, placed as their components are, as
 //! [the module](super) describes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ariadne_pnr::def::{
-    Component, Connection, PinDirection, PinShape, Placement, Position, EVERY_COMPONENT,
+    Component, Connection, Pin as DefPin, PinDirection, PinShape, Placement, Position,
+    EVERY_COMPONENT,
 };
 use ariadne_pnr::lef::{PinDirection as LefDirection, Shape as LefShape};
 
@@ -15,9 +16,19 @@ use crate::spef::Direction;
 use super::{names, Error, Place, Reader, Rect, Warning};
 
 /// Reads the `PINS` entries: every shape of a pin as metal of its net,
-/// and its first rectangle as its terminal.
-pub(super) fn ports(reader: &mut Reader) -> Result<(), Error> {
+/// and its first rectangle as its terminal. Keeps every declaration
+/// for connection checks, including ports without geometry.
+pub(super) fn ports<'a>(reader: &mut Reader<'a>) -> Result<HashMap<String, &'a DefPin>, Error> {
+    let mut declared = HashMap::new();
     for pin in &reader.design.pins {
+        let name = names::flat(&pin.name, reader.design.divider_char)?;
+        let first = declared.entry(name.clone()).or_insert(pin);
+        if first.name != pin.name {
+            return Err(Error::AmbiguousName {
+                first: first.name.clone(),
+                second: pin.name.clone(),
+            });
+        }
         if pin.ports.is_empty() {
             reader.warnings.push(Warning::PortWithoutGeometry {
                 pin: pin.name.clone(),
@@ -63,7 +74,7 @@ pub(super) fn ports(reader: &mut Reader) -> Result<(), Error> {
                         if terminal.is_none() && !rect.is_empty() {
                             let (min, max) = rect.corners(&at)?;
                             terminal = Some(Pin {
-                                name: pin.name.clone(),
+                                name: name.clone(),
                                 kind: PinKind::Port,
                                 direction,
                                 layer: layer.to_owned(),
@@ -85,89 +96,127 @@ pub(super) fn ports(reader: &mut Reader) -> Result<(), Error> {
                 pin: pin.name.clone(),
             })?);
     }
-    Ok(())
+    Ok(declared)
 }
 
 /// Reads the connections of the nets: each `( compName pinName )`, and
 /// each `( * pinName )` for every component whose cell has the pin, as
 /// the placed `PORT` geometry of the cell's pin.
-pub(super) fn connections(reader: &mut Reader) -> Result<(), Error> {
-    let divider = reader.design.divider_char;
-    // The net each component pin was read under: once under one net.
-    let mut seen: HashMap<(String, String), String> = HashMap::new();
-    for net in reader.design.nets.iter().chain(&reader.design.special_nets) {
+pub(super) fn connections(
+    reader: &mut Reader,
+    ports: &HashMap<String, &DefPin>,
+) -> Result<(), Error> {
+    let design = reader.design;
+    let divider = design.divider_char;
+    let records = || design.nets.iter().chain(&design.special_nets);
+    let mut components = HashMap::new();
+    for (index, component) in design.components.iter().enumerate() {
+        let first = *components
+            .entry(names::levels(&component.name, Some(divider)))
+            .or_insert(index);
+        let first = &design.components[first];
+        if first.name != component.name {
+            return Err(Error::AmbiguousName {
+                first: first.name.clone(),
+                second: component.name.clone(),
+            });
+        }
+    }
+    let component_index = |name: &str| components.get(&names::levels(name, Some(divider))).copied();
+
+    // Explicit references in either section reserve the pin from every
+    // wildcard, even when the two spellings differ.
+    let mut explicit: HashMap<usize, HashSet<String>> = HashMap::new();
+    for connection in records().flat_map(|net| &net.connections) {
+        let Connection::Component { component, pin } = connection else {
+            continue;
+        };
+        if component == EVERY_COMPONENT {
+            continue;
+        }
+        if let Some(index) = component_index(component) {
+            explicit
+                .entry(index)
+                .or_default()
+                .insert(names::decoded(pin));
+        }
+    }
+    let mut seen: HashMap<(usize, String), HashSet<&str>> = HashMap::new();
+    for net in records() {
         for connection in &net.connections {
             match connection {
-                Connection::Pin(name) => {
-                    match reader.design.pins.iter().find(|pin| pin.name == *name) {
-                        None => reader.warnings.push(Warning::NoPort {
-                            net: net.name.clone(),
+                Connection::Pin(name) => match ports.get(&names::flat(name, divider)?) {
+                    None => reader.warnings.push(Warning::NoPort {
+                        net: net.name.clone(),
+                        pin: name.clone(),
+                    }),
+                    Some(declared)
+                        if names::flat(&declared.net, divider)?
+                            != names::flat(&net.name, divider)? =>
+                    {
+                        return Err(Error::PinNetMismatch {
                             pin: name.clone(),
-                        }),
-                        Some(declared) if declared.net != net.name => {
-                            return Err(Error::PinNetMismatch {
-                                pin: name.clone(),
-                                declared: declared.net.clone(),
-                                net: net.name.clone(),
-                            });
-                        }
-                        Some(_) => {}
+                            declared: declared.net.clone(),
+                            net: net.name.clone(),
+                        });
                     }
-                }
+                    Some(_) => {}
+                },
                 Connection::Component { component, pin } => {
-                    let components: Vec<&Component> = if component == EVERY_COMPONENT {
-                        reader
-                            .design
-                            .wildcard_components(pin, |component, pin| {
+                    let name = names::decoded(pin);
+                    let unknown = |why| Error::UnknownPin {
+                        component: component.clone(),
+                        pin: pin.clone(),
+                        net: net.name.clone(),
+                        why,
+                    };
+                    let indices = if component == EVERY_COMPONENT {
+                        let mut matching: Vec<usize> = design
+                            .components
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, component)| {
                                 reader
                                     .technology
                                     .macro_by_name(&component.model)
                                     .is_some_and(|macro_| {
-                                        let pin = names::decoded(pin);
                                         macro_
                                             .pins
                                             .iter()
-                                            .any(|declared| names::decoded(&declared.name) == pin)
+                                            .any(|declared| names::decoded(&declared.name) == name)
                                     })
                             })
-                            .ok_or_else(|| Error::UnknownPin {
-                                component: component.clone(),
-                                pin: pin.clone(),
-                                net: net.name.clone(),
-                                why: "no component's cell has a pin of that name",
-                            })?
-                    } else {
-                        match reader
-                            .design
-                            .components
-                            .iter()
-                            .find(|candidate| candidate.name == *component)
-                        {
-                            Some(component) => vec![component],
-                            None => {
-                                return Err(Error::UnknownPin {
-                                    component: component.clone(),
-                                    pin: pin.clone(),
-                                    net: net.name.clone(),
-                                    why: "the design has no such component",
-                                });
-                            }
+                            .map(|(index, _)| index)
+                            .collect();
+                        if matching.is_empty() {
+                            return Err(unknown("no component's cell has a pin of that name"));
                         }
+                        matching.retain(|index| {
+                            !explicit.get(index).is_some_and(|pins| pins.contains(&name))
+                        });
+                        matching
+                    } else {
+                        vec![component_index(component)
+                            .ok_or_else(|| unknown("the design has no such component"))?]
                     };
-                    for component in components {
+                    for index in indices {
                         // A component pin is read once under a net. Under
                         // a second net its metal is read again, so the
                         // model reports the short, and the terminal stays
                         // with the first.
-                        let with_pin = match seen.insert(
-                            (component.name.clone(), names::decoded(pin)),
-                            net.name.clone(),
-                        ) {
-                            None => true,
-                            Some(previous) if previous == net.name => continue,
-                            Some(_) => false,
-                        };
-                        component_pin(reader, component, pin, &net.name, divider, with_pin)?;
+                        let nets = seen.entry((index, name.clone())).or_default();
+                        let with_pin = nets.is_empty();
+                        if nets.insert(&net.name) {
+                            component_pin(
+                                reader,
+                                &design.components[index],
+                                pin,
+                                &name,
+                                &net.name,
+                                divider,
+                                with_pin,
+                            )?;
+                        }
                     }
                 }
             }
@@ -200,6 +249,7 @@ fn component_pin(
     reader: &mut Reader,
     component: &Component,
     pin: &str,
+    name: &str,
     net: &str,
     divider: char,
     with_pin: bool,
@@ -220,7 +270,6 @@ fn component_pin(
         .size
         .ok_or_else(|| unknown("its cell declares no SIZE"))?;
     // The pin is known by its name with the escapes decoded.
-    let name = names::decoded(pin);
     let mut named = macro_
         .pins
         .iter()
@@ -270,7 +319,7 @@ fn component_pin(
                     if terminal.is_none() && !rect.is_empty() {
                         let (min, max) = rect.corners(&at)?;
                         terminal = Some(Pin {
-                            name: name.clone(),
+                            name: name.to_owned(),
                             kind: PinKind::Instance { path: path.clone() },
                             direction,
                             layer: geometry.layer.clone(),

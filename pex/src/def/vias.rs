@@ -2,8 +2,13 @@
 //! layers as metal of the net, its shapes on cut layers as cuts, as
 //! [the module](super) describes.
 
+use std::collections::{HashMap, HashSet};
+
 use ariadne_pnr::def::{GeneratedVia, ViaDefinition, ViaGeometry, ViaReference};
 use ariadne_pnr::lef::{LayerKind, ViaShape as LefShape};
+
+use crate::layout::landing::Patch;
+use crate::resistance::{validate_polygon, Segment};
 
 use super::{checked, Cut, Error, Place, Reader, Rect};
 
@@ -109,21 +114,32 @@ pub(super) fn place(
             what: "a via that leads on to no other conductor",
             at: place.clone(),
         })?;
-    // The conductors the cuts of the via join to the one next above.
-    let mut joined = Vec::new();
+    // Only this placement's enclosures are eligible landings. Wires
+    // and enclosures placed by other vias can mask a displaced cut.
+    let mut enclosures: HashMap<&str, Vec<Vec<Segment>>> = HashMap::new();
+    let mut cuts = Vec::new();
     for shape in &shapes {
         let layer = shape.layer();
         let kind = reader.lef_layer(layer).map(|layer| &layer.kind);
         match kind {
-            Some(LayerKind::Cut(_)) => {
-                joined.push(cut(reader, shape, &conductors, &place)?);
-            }
-            Some(LayerKind::Routing(_) | LayerKind::Masterslice) => match shape {
-                Shape::Rect { rect, .. } => reader.rect(layer, net, *rect, &place)?,
-                Shape::Polygon { points, .. } => {
-                    reader.polygon(layer, net, points, &place)?;
+            Some(LayerKind::Cut(_)) => cuts.push(shape),
+            Some(LayerKind::Routing(_) | LayerKind::Masterslice) => {
+                let start = reader.shapes.len();
+                match shape {
+                    Shape::Rect { rect, .. } => reader.rect(layer, net, *rect, &place)?,
+                    Shape::Polygon { points, .. } => reader.polygon(layer, net, points, &place)?,
                 }
-            },
+                for enclosure in &reader.shapes[start..] {
+                    let outline = validate_polygon(&enclosure.outline, None).map_err(|source| {
+                        Error::InvalidViaEnclosure {
+                            layer: layer.to_owned(),
+                            source: Box::new(source),
+                            at: place.clone(),
+                        }
+                    })?;
+                    enclosures.entry(layer).or_default().push(outline);
+                }
+            }
             _ => {
                 return Err(Error::Unsupported {
                     what: "a via shape on an overlap layer",
@@ -132,6 +148,11 @@ pub(super) fn place(
             }
         }
     }
+    // The conductors the cuts of the via join to the one next above.
+    let joined = cuts
+        .into_iter()
+        .map(|shape| cut(reader, shape, &conductors, &enclosures, &place))
+        .collect::<Result<HashSet<_>, _>>()?;
     // Every transition of the via, a stacked one's each, needs its own
     // cut: another path of the net would hide one that is missing.
     if let Some(pair) = conductors
@@ -154,6 +175,7 @@ fn cut(
     reader: &mut Reader,
     shape: &Shape,
     conductors: &[(usize, &str)],
+    enclosures: &HashMap<&str, Vec<Vec<Segment>>>,
     place: &Place,
 ) -> Result<usize, Error> {
     let Shape::Rect { rect, .. } = shape else {
@@ -188,12 +210,17 @@ fn cut(
     let (via, via_layer) = reader.via_layer(lower.1, upper, place)?;
     let (width, height) = (rect.max.0 - rect.min.0, rect.max.1 - rect.min.1);
     let side = width as f64 * reader.dbu_um;
-    if width != height || (side - via_layer.cut_width_um).abs() > via_layer.cut_width_um * 1e-9 {
+    let cut_width_um = via_layer.cut_width_um;
+    if width != height
+        || !cut_width_um.is_finite()
+        || cut_width_um <= 0.0
+        || (side - cut_width_um).abs() > cut_width_um * 1e-9
+    {
         // A cut of the engines' limit fits; a vaster one is named by its bound.
         let found = |value: i128| i64::try_from(value).unwrap_or(i64::MAX);
         return Err(Error::CutFootprint {
             via: via_layer.name(),
-            cut_width_um: via_layer.cut_width_um,
+            cut_width_um,
             found: (found(width), found(height)),
             at: place.clone(),
         });
@@ -205,6 +232,24 @@ fn cut(
         ((rect.min.0 + rect.max.0) / 2, (rect.min.1 + rect.max.1) / 2),
         place,
     )?;
+    // Use the same footprint and positive-area test as Layout::resolve.
+    let patch = Patch::Cut {
+        centre,
+        width_um: cut_width_um,
+        dbu_um: reader.dbu_um,
+    };
+    for layer in [lower.1, upper] {
+        if !enclosures
+            .get(layer)
+            .is_some_and(|outlines| outlines.iter().any(|outline| patch.overlaps(outline, &[])))
+        {
+            return Err(Error::ViaCutOffEnclosure {
+                layer: layer.to_owned(),
+                centre,
+                at: place.clone(),
+            });
+        }
+    }
     reader.cuts.push(Cut { via, centre });
     Ok(lower.0)
 }
