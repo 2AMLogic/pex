@@ -221,6 +221,7 @@ geometries, solver settings, references, and results are in the
 The validation plan for extraction kernels includes passivity, conservation,
 reciprocity, mesh-refinement convergence, and comparisons with closed-form
 solutions, `geode-fem` electrostatic solves, and Magic / ngspice reference runs.
+One layout has been compared with Magic, below.
 
 `cargo test --test geode_fem -- --nocapture` compares the capacitance solve
 with `geode-fem` field solutions for conductors of finite thickness, the
@@ -238,8 +239,27 @@ controls, one uniform dielectric for the stratified pair and the layers'
 heights exchanged for the crossing wires, are refused. The table and how
 each error is derived are in the documentation of
 [`pex::capacitance`](pex/src/capacitance.rs). Not yet compared with a field
-solver: conductive substrates, the stackups of a real process, and Magic
-reference runs.
+solver: conductive substrates and the stackups of a real process.
+
+`cargo test --test magic -- --nocapture` holds one whole extraction, from a
+GDSII file of eight nets on li1, met1 and met2 to the capacitance between
+nets and the resistance of each, to a committed run beside Magic 8.3.683
+with the sky130A technology file of open_pdks `f6eeac7`. The stack is
+`pex/tests/fixtures/sky130-stackup.toml`, which cites the public source of
+every value, and `pex` takes its dielectric slabs with thin sheets.
+`scripts/magic-reference.py` draws the layout, runs both tools and records
+their numbers and settings in `pex/tests/fixtures/magic-reference.json`;
+`python3 scripts/magic-reference.py table` prints every entry. The test
+calls neither Magic nor the PDK. Against Magic, resistances are 1.0 to
+1.7 % lower except on the net with vias, 71 % higher (the mcon value,
+#180), and total capacitances 5 to 36 % lower, mostly because thin sheets
+have no side walls. The coupling of two parallel lines is 23 % lower and
+that of a crossing 92 % higher, which no stated model difference accounts
+for (#179); couplings below 10 aF, several of which Magic does not report,
+differ by up to two orders of magnitude. Magic uses fitted rules, so this
+is a plausibility check and not an accuracy figure. A second test raises
+met1 by 0.1 µm, which the recorded values catch and the wide bounds
+against Magic do not.
 
 `cargo test --test geode_conduction -- --nocapture` compares the
 two-terminal resistance of `pex::resistance`, on one sheet and through via
