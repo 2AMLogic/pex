@@ -1,6 +1,6 @@
-//! Checks for full conductance Laplacians, grounded Maxwell capacitances and node lumping.
+//! Checks for full conductance Laplacians and grounded Maxwell capacitances.
 //! Matrices are dense and row-major. Supply a finite, non-negative absolute tolerance
-//! in the units being compared (siemens, farads or coulombs). Zero requests an exact
+//! in the units being compared (siemens or farads). Zero requests an exact
 //! comparison. Choose a tolerance appropriate for the network scale and summation error.
 
 fn check_tolerance(tol: f64) -> Result<(), String> {
@@ -78,54 +78,6 @@ pub fn capacitance(matrix: &[Vec<f64>], tol: f64) -> Result<(), String> {
         let ground: f64 = row.iter().sum();
         if !ground.is_finite() || ground < -tol {
             return Err(format!("invalid ground capacitance {ground} F at node {i}"));
-        }
-    }
-    Ok(())
-}
-
-/// Compare each group charge from the supplied lumped matrix against `Pᵀ C P v`.
-/// `groups[i]` is the zero-based group of original node `i` (the column of
-/// the one in row `i` of P). Supply one voltage per nonempty group. Repeat with
-/// different excitations to distinguish mutual coupling from ground capacitance.
-/// Matrices are in farads, voltages in volts and `tol` in coulombs.
-pub fn lumped_charge(
-    original: &[Vec<f64>],
-    lumped: &[Vec<f64>],
-    groups: &[usize],
-    voltages: &[f64],
-    tol: f64,
-) -> Result<(), String> {
-    check_tolerance(tol)?;
-    check_square(original)?;
-    check_square(lumped)?;
-    let n = lumped.len();
-    if groups.len() != original.len() || groups.iter().any(|&g| g >= n) {
-        return Err("each original node needs an in-range group".into());
-    }
-    if voltages.len() != n || !voltages.iter().all(|v| v.is_finite()) {
-        return Err("each lumped node needs a finite voltage".into());
-    }
-    let mut expected = vec![0.0; n];
-    let mut occupied = vec![false; n];
-    for (row, &g) in original.iter().zip(groups) {
-        occupied[g] = true;
-        expected[g] += row
-            .iter()
-            .zip(groups)
-            .map(|(c, &j)| c * voltages[j])
-            .sum::<f64>();
-    }
-    for (g, row) in lumped.iter().enumerate() {
-        if !occupied[g] {
-            return Err(format!("group {g} contains no original nodes"));
-        }
-        let actual: f64 = row.iter().zip(voltages).map(|(c, v)| c * v).sum();
-        let error = (actual - expected[g]).abs();
-        if !error.is_finite() || error > tol {
-            return Err(format!(
-                "group {g} charge is {actual} C, expected {} C",
-                expected[g]
-            ));
         }
     }
     Ok(())

@@ -234,16 +234,23 @@ fn shorting_each_net_recovers_the_conductor_admittance() {
         let expected: Vec<Vec<f64>> = expected.iter().map(|row| row.to_vec()).collect();
         let scale = largest(&expected);
         for volts in [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0]] {
-            // The nodal matrix against the conductor matrix, the latter as
-            // the "lumped" one of `lumped_charge`.
-            verify::lumped_charge(
-                &nodal(network, conductance),
-                &expected,
-                &groups,
-                &volts,
-                1e-7 * scale,
-            )
-            .unwrap_or_else(|error| panic!("conductance {conductance}, {volts:?}: {error}"));
+            // Every node of a net at that net's voltage, its rows summed:
+            // `Pᵀ M P v` of the nodal matrix against the conductor matrix.
+            let mut actual = [0.0; 2];
+            for (row, &g) in nodal(network, conductance).iter().zip(&groups) {
+                actual[g] += row
+                    .iter()
+                    .zip(&groups)
+                    .map(|(m, &j)| m * volts[j])
+                    .sum::<f64>();
+            }
+            for (actual, row) in actual.iter().zip(&expected) {
+                let want = row[0] * volts[0] + row[1] * volts[1];
+                assert!(
+                    (actual - want).abs() <= 1e-7 * scale,
+                    "conductance {conductance}, {volts:?}: {actual:e}, expected {want:e}"
+                );
+            }
         }
     }
 }
