@@ -8,6 +8,18 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ### 2026-12-29
 
+- **PR #212**: Polygonalize OASIS CIRCLE records (record 27) on the database grid
+- **PR #209**: feat: carry dielectric loss through solve_admittance and narrowband extraction
+- **PR #205**: Apply the etch bias to conductors with sloped edges
+- **PR #204**: Extract substrate admittance on layouts above the dense panel limit
+- **PR #192**: test(capacitance): validate conductive-substrate admittance against geode eqs
+- **PR #203**: feat(pipeline): report distance from mesh convergence (--refine, --refine-target)
+- **Issue #211** (closed): Polygonalize OASIS CIRCLE records (record 27) on the database grid
+- **Issue #207** (closed): Carry dielectric loss (structure-file eps_r imaginary part and stackup loss_tangent) through solve_admittance and narrowband extraction
+- **Issue #200** (closed): Apply the etch bias to conductors with 45 degree and other sloped edges
+- **Issue #202** (closed): Extract substrate admittance on layouts above the dense panel limit
+- **Issue #186** (closed): Validate conductive-substrate complex admittance Y(w) = G(w) + j*w*C_eff(w) against geode-fem field solutions across frequency
+- **Issue #201** (closed): Report how far the capacitance and resistance results are from mesh convergence
 - **PR #195**: feat(pex): stroke oblique and round-ended GDSII/OASIS PATH elements
 - **PR #198**: feat(pex): narrowband extraction over conductive slabs (--frequency)
 - **PR #193**: Compare the coupled pair and the crossing with a thick-wall reference
