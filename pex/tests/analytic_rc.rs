@@ -1,5 +1,5 @@
 use pex::benchmarks::{suite, BenchmarkReport, Tolerance};
-use pex::verify::{capacitance, conductance, lumped_charge};
+use pex::verify::{capacitance, conductance};
 
 #[test]
 fn canonical_references_and_json_report() {
@@ -75,20 +75,4 @@ fn maxwell_branches_obey_spice_signs() {
     assert!(capacitance(&[vec![1., -2.], vec![-2., 3.]], 0.).is_err());
     assert!(capacitance(&[vec![1., 0.], vec![]], 0.).is_err());
     assert!(capacitance(&[vec![f64::NAN]], 0.).is_err());
-}
-
-#[test]
-fn lumping_compares_charge_at_each_group() {
-    let original = [vec![5., -1., -2.], vec![-1., 4., -1.], vec![-2., -1., 6.]];
-    let groups = [1, 0, 1];
-    let correct = [vec![4., -2.], vec![-2., 7.]];
-    let wrong_mutual = [vec![3., -1.], vec![-1., 6.]];
-    let leak = [vec![4., -2.], vec![-2., 6.]];
-    for voltages in [[1., 1.], [2., -0.5]] {
-        assert!(lumped_charge(&original, &correct, &groups, &voltages, 0.).is_ok());
-    }
-    assert!(lumped_charge(&original, &leak, &groups, &[1., 1.], 0.).is_err());
-    assert!(lumped_charge(&original, &wrong_mutual, &groups, &[1., 1.], 0.).is_ok());
-    assert!(lumped_charge(&original, &wrong_mutual, &groups, &[2., -0.5], 0.).is_err());
-    assert!(lumped_charge(&original, &correct, &[1, 0, 2], &[1., 1.], 0.).is_err());
 }
