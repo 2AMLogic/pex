@@ -429,7 +429,7 @@
 //! assert!(json.contains(r#""schema": "pex-layout-extraction""#), "{json}");
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use serde::Serialize;
@@ -1315,7 +1315,8 @@ fn extract_within(
     });
     let nets = layout.resolve(stackup).map_err(Error::Layout)?;
     check_pin_names(&nets, stackup)?;
-    let (extracted, mut warnings) = partition(&nets, options.float_unnamed);
+    let mut geometry = nets.geometry(options.surface);
+    let (extracted, mut warnings) = partition(&nets, options.float_unnamed, &mut geometry.floating);
     if temperature.is_some() {
         warnings.extend(
             stackup
@@ -1329,12 +1330,6 @@ fn extract_within(
         }
         if medium.has_dielectric_loss() {
             warnings.push(Warning::DielectricLossIgnored);
-        }
-    }
-    let mut geometry = nets.geometry(options.surface);
-    for net in nets.nets().iter() {
-        if is_floating(net, options.float_unnamed) {
-            geometry.floating.insert(net.name.clone());
         }
     }
     let split = 1usize.checked_shl(options.halvings).unwrap_or(usize::MAX);
@@ -1451,28 +1446,28 @@ fn check_pin_names(nets: &Nets<'_>, stackup: &Stackup) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether a net is floating metal under `float_unnamed`: marked so by
-/// every shape of it, or, with `float_unnamed`, given no name by them and
-/// holding no pin.
-fn is_floating(net: &Net, float_unnamed: bool) -> bool {
-    net.floating || (float_unnamed && !net.given && net.pins().count() == 0)
-}
-
-fn partition(nets: &Nets<'_>, float_unnamed: bool) -> (Vec<usize>, Vec<Warning>) {
+/// Selects the nets to extract, adding inferred fill to the geometry's marked fill.
+fn partition(
+    nets: &Nets<'_>,
+    float_unnamed: bool,
+    floating: &mut BTreeSet<String>,
+) -> (Vec<usize>, Vec<Warning>) {
     let mut extracted = Vec::new();
     let mut warnings = Vec::new();
     for (index, net) in nets.nets().iter().enumerate() {
-        if is_floating(net, float_unnamed) {
+        if net.floating {
             continue;
         }
         let pins = net.pins().count();
-        if pins == 0 {
+        if pins > 0 {
+            extracted.push(index);
+        } else if float_unnamed && !net.given {
+            floating.insert(net.name.clone());
+        } else {
             warnings.push(Warning::TooFewPins {
                 net: net.name.clone(),
                 pins,
             });
-        } else {
-            extracted.push(index);
         }
     }
     (extracted, warnings)

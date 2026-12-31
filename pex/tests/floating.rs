@@ -30,7 +30,7 @@ use pex::capacitance::{
     WindowError, Windowed, EPSILON_0,
 };
 use pex::layout::{Direction, Layout, Pin, PinKind};
-use pex::pipeline::{Code, Dielectric, Options, Solve};
+use pex::pipeline::{Code, Dielectric, Options, Solve, Warning};
 use pex::rc::{extract, extract_windowed, extract_windowed_stratified, Net};
 use pex::resistance::{Conductor, MeshControl as SheetControl, Point, Solver, Terminal};
 use pex::stackup::{DielectricLayer, Stackup};
@@ -1978,6 +1978,35 @@ fn the_files_are_the_same_bytes_on_every_thread_count() {
 }
 
 #[test]
+fn only_pinless_unnamed_nets_are_inferred_as_fill() {
+    let mut layout = layout(false);
+    layout.shapes[0].net = None; // net0 still has pins a0 and a1.
+    layout.shapes[2].floating = true;
+    layout.shapes[4].net = Some("shield".into());
+
+    let pinless = |name: &str| Warning::TooFewPins {
+        net: name.into(),
+        pins: 0,
+    };
+    for windowed in [false, true] {
+        for (float_unnamed, floating, warnings) in [
+            (false, 1, vec![pinless("net2"), pinless("shield")]),
+            (true, 2, vec![pinless("shield")]),
+        ] {
+            let options = Options {
+                float_unnamed,
+                ..options(windowed)
+            };
+            let summary = extract_layout(&layout, &options).summary;
+            let wires: Vec<_> = summary.nets.iter().map(|net| net.name.as_str()).collect();
+            assert_eq!(wires, ["b", "net0"]);
+            assert_eq!(summary.floating.conductors, floating);
+            assert_eq!(summary.warnings, warnings);
+        }
+    }
+}
+
+#[test]
 fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
     // Unmarked, the fill is three derived nets held at zero volts: the
     // same warning as before, no `floating` member, and the three files
@@ -1991,7 +2020,7 @@ fn a_layout_without_floating_metal_gives_the_bytes_it_gave() {
         .warnings
         .iter()
         .map(|warning| match warning {
-            pex::pipeline::Warning::TooFewPins { net, .. } => (warning.code(), net.as_str()),
+            Warning::TooFewPins { net, .. } => (warning.code(), net.as_str()),
             other => panic!("{other}"),
         })
         .collect();
