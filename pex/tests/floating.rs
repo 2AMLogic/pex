@@ -22,6 +22,8 @@ use std::process::Command;
 mod admittance_checks;
 #[path = "common/network.rs"]
 mod network;
+#[path = "common/positive_definite.rs"]
+mod positive_definite;
 
 use pex::capacitance::{
     mesh, solve, solve_admittance, solve_stratified, solve_windowed, solve_windowed_stratified,
@@ -35,6 +37,7 @@ use pex::rc::{extract, extract_windowed, extract_windowed_stratified, Net};
 use pex::resistance::{Conductor, MeshControl as SheetControl, Point, Solver, Terminal};
 use pex::stackup::{DielectricLayer, Stackup};
 use pex::verify;
+use positive_definite::positive_definite;
 
 const DBU_UM: f64 = 0.001;
 
@@ -326,27 +329,6 @@ fn held(panels: &PanelMesh) -> PanelMesh {
 
 fn largest(matrix: &[Vec<f64>]) -> f64 {
     (0..matrix.len()).map(|i| matrix[i][i]).fold(0.0, f64::max)
-}
-
-/// Whether the symmetric part of `matrix` is positive definite.
-fn positive_definite(matrix: &[Vec<f64>]) -> bool {
-    let n = matrix.len();
-    let mut lower = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            let dot: f64 = (0..j).map(|k| lower[i][k] * lower[j][k]).sum();
-            let entry = 0.5 * (matrix[i][j] + matrix[j][i]) - dot;
-            if i == j {
-                if entry.is_nan() || entry <= 1e-12 * matrix[i][i] {
-                    return false;
-                }
-                lower[i][i] = entry.sqrt();
-            } else {
-                lower[i][j] = entry / lower[j][j];
-            }
-        }
-    }
-    true
 }
 
 /// The invariants of a solve of `panels`: the conductors that do not

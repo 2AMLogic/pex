@@ -11,7 +11,10 @@
 //! fixtures, and the tolerance rule of those checks, that
 //! `pex/tests/rc.rs` and `pex/tests/rc_windowed.rs` share are in
 //! [`wire_fixtures`](wire_fixtures.rs), declared by path by those two
-//! crates alone.
+//! crates alone. The positive definiteness check of a matrix that
+//! `pex/tests/capacitance.rs` and `pex/tests/floating.rs` share is in
+//! [`positive_definite`](positive_definite.rs), declared by path by those
+//! two crates alone.
 //!
 //! A deck is run by `ngspice -b` in a private directory under the system
 //! temporary directory, which is removed again whatever ngspice did, and
