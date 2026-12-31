@@ -743,6 +743,7 @@ use crate::resistance::{
     contains, name_of, twice_area, validate_region, Extent, RegionError, Segment,
 };
 use crate::stackup::{ConductorLayer, Stackup};
+use crate::valid_mesh_limit;
 
 pub use crate::resistance::Point;
 
@@ -1876,7 +1877,7 @@ fn mesh_split_within(
     if !(geometry.dbu_um.is_finite() && geometry.dbu_um > 0.0) {
         return Err(Error::InvalidDatabaseUnit(geometry.dbu_um));
     }
-    if control.max_edge_um <= 0.0 || control.max_edge_um.is_nan() {
+    if !valid_mesh_limit(control.max_edge_um) {
         return Err(Error::InvalidMesh);
     }
     let layers: HashMap<&str, &ConductorLayer> = geometry

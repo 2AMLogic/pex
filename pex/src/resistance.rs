@@ -275,6 +275,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::bias::{EtchBias, Moved};
+use crate::valid_mesh_limit;
 
 pub(crate) const COORDINATE_LIMIT: i64 = 1 << 40;
 
@@ -1446,19 +1447,15 @@ pub(crate) fn validate_region_with<E>(
     Ok((outline, validated))
 }
 
-fn is_max_cell(max_cell: f64) -> bool {
-    max_cell > 0.0 && !max_cell.is_nan()
-}
-
 fn check_mesh_control(mesh: &MeshControl) -> Result<(), Error> {
     let bad_region = mesh.regions.iter().any(|r| {
-        !is_max_cell(r.max_cell)
+        !valid_mesh_limit(r.max_cell)
             || r.min.x >= r.max.x
             || r.min.y >= r.max.y
             || !in_range(r.min.x, r.min.y)
             || !in_range(r.max.x, r.max.y)
     });
-    if !is_max_cell(mesh.max_cell) || bad_region {
+    if !valid_mesh_limit(mesh.max_cell) || bad_region {
         return Err(Error::InvalidMesh);
     }
     Ok(())
