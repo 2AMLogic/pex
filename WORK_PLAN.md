@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T15:41:54Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T08:14:48Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -66,12 +66,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#146**: Remove pex::verify::lumped_charge, which only its own test calls *(hermit)* *(held)*
-- **#171**: Share the positive definiteness check between capacitance and floating tests *(hermit)*
-- **#196**: Share point-on-segment and ray-crossing tests across layout, labels and etch bias *(hermit)*
-- **#197**: Reuse native stackup validation for the structure reader’s process table *(hermit)*
-- **#206**: Classify unnamed fill once when partitioning pipeline nets *(hermit)*
-- **#210**: Share the positive mesh limit check across resistance and capacitance *(hermit)*
+- **#224**: Build pipeline solve metadata once after the RC join *(hermit)*
 
 ## Epics
 
@@ -90,6 +85,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
-| Architect / Hermit proposals | 6 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
