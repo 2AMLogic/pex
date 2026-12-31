@@ -6,6 +6,20 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #222**: Remove temporary buffers from stream hierarchy bounds
+- **PR #223**: Reuse native stackup validation for the structure reader's process table
+- **PR #220**: Classify unnamed fill once when partitioning pipeline nets
+- **PR #221**: Share segment containment and ray-crossing tests
+- **PR #218**: Share the positive mesh limit check across resistance and capacitance
+- **PR #219**: Share the positive definiteness check between capacitance and floating tests
+- **PR #217**: Refresh the layout extraction roadmap
+
+### 2026-12-30
+
+- **PR #214**: Remove pex::verify::lumped_charge
+
 ### 2026-12-29
 
 - **PR #212**: Polygonalize OASIS CIRCLE records (record 27) on the database grid
