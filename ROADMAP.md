@@ -7,17 +7,13 @@ into coupled SPICE and IEEE 1481 SPEF netlists. Every extraction kernel is to
 be validated against closed-form benchmarks and field-solver references, and
 every solver and reducer must hold reciprocity, passivity, non-negative
 branch values and DC conservation in its tests ([`CLAUDE.md`](CLAUDE.md)).
-Resistance and capacitance extraction, the TICER reduction, the SPICE
-writers and the SPEF writer exist today, and `pex::rc` joins a resistance mesh
-per net with the panel charges of one capacitance solve into a distributed RC
-network, for nets on one layer or across layers through vias. `pex::layout`
-resolves a layout model into nets and `pex::pipeline` takes it, with a
-stackup, to a reduced network, SPEF, SPICE and a JSON summary through the
-`pex` command; the work now is layout ingestion, the file readers that feed
-the model.
+The `pex` command reads JSON layouts, GDSII and OASIS. Given a stackup,
+it resolves nets and via connections, extracts and reduces the RC network,
+and writes SPEF, SPICE and a JSON summary. Routed DEF with LEF is the
+remaining layout input in the plan (#120).
 
-Status as of 2026-12-27, `main` @ `b39b1dd` with #137. This file orders the
-work. It is not the evidence of record: the plan and its status are in
+Status as of 2026-12-31, checked against `origin/main` at `306b3cb`.
+This file orders the work. The plan and its status are in
 [README §The plan](README.md#the-plan), the reproducing commands in
 [README §Correctness](README.md#correctness), the rules in
 [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md), and the
@@ -31,56 +27,62 @@ The numbers below are the six items of [README §The plan](README.md#the-plan).
 | Plan item | State on `main` | Evidence |
 |---|---|---|
 | 1. Analytic benchmark harness | Implemented | `pex::benchmarks`, `pex::verify`, [`pex/benchmarks/analytic-rc.json`](pex/benchmarks/analytic-rc.json), #2 |
-| 2. Stackup and geometry model | Partial: TOML and JSON stackups load and validate, and the shared dielectric structure file (JSON, format version 1) is read into a stackup together with a process table of conductors and vias. GDS/OASIS polygon and connectivity ingestion is not started | `pex::stackup`, #4, #142 |
+| 2. Stackup and geometry model | Partially implemented. Validated TOML and JSON stackups describe planar dielectrics, conductor thickness, sheet resistance, etch bias, via cuts and resistance temperature coefficients. A shared v1 structure file can supply dielectrics alongside a process table of conductors and vias. The GDSII and OASIS readers use a shared layer map. DEF/LEF remains open. | `pex::stackup`, [`pex::gds`](pex/src/gds.rs), [`pex::oasis`](pex/src/oasis.rs), #142, #118, #148, #120 |
 | 3. Resistance network extractor | Partial per the README: polygons with slots and edges of any slope, and multilayer extraction through via cuts; held to `geode-fem` conduction references on an L bend, a slotted plate, a taper, an oblique jog, one via and a 2 by 3 via array | `pex::resistance`, #5, #6, #30, #7, #156, #167 |
-| 4. 2.5D and 3D capacitance extractor | Partial per the README: the Maxwell matrix in a homogeneous or stratified lossless dielectric, and the complex shunt admittance over conductive slabs, from surface panels. Windowed extraction of either matrix takes a mesh past its dense limit; a conductor marked floating, dummy fill, is eliminated with no net charge in every solve; 3D is not started | [`pex/src/capacitance.rs`](pex/src/capacitance.rs), #40, #50, #41, #42, #43 |
+| 4. 2.5D and 3D capacitance extractor | Partially implemented. Surface panels give the Maxwell matrix in a homogeneous or stratified lossless dielectric, or complex shunt admittance for slabs with conductivity or dielectric loss. Both solves can run window by window above their dense panel limits and impose zero net charge on floating fill. The scope of 3D remains open. | [`pex::capacitance`](pex/src/capacitance.rs), #147, PRs #204 and #209 |
 | 5. RC network reduction (TICER) | Implemented: `pex::reduce` on an explicit network, and `pex::rc`, which joins one resistance mesh per net, on one layer or across layers through vias, with the panel charges of one capacitance solve, dense or windowed above the dense panel limit, into the network to reduce | `pex::reduce`, `pex::rc`, #59, #70, #86, #119 |
-| 6. SPICE `.subckt` and SPEF writers | SPICE `.subckt` for resistor, capacitor, narrowband RC and reduced RC networks, with the JSON report of a resistance extraction; IEEE 1481 SPEF for a reduced network, from the nets the caller names; and `pex::pipeline` from a layout model to both files and a JSON summary, its capacitance dense below the panel limit and windowed above it, run by the `pex` command | `pex::spice`, `pex::spef`, `pex::pipeline`, #36, #52, #44, #69, #117, #141 |
+| 6. SPICE `.subckt` and SPEF writers | Implemented. SPICE represents resistor, capacitor, narrowband RC and reduced RC networks. The electrostatic pipeline writes the reduced network as SPEF and SPICE with a JSON summary. At a positive `--frequency` with `--stratified`, SPICE and JSON also carry substrate conductances, which SPEF cannot represent. | `pex::spice`, `pex::spef`, `pex::pipeline`, #69, #117, PR #198 |
 
 Also in place: the licence gate in CI (cargo-deny, copyleft-notice scan and
 the spec-route path check), #1.
 
-Not yet on `main`, although the README names them:
+Validation on `main` is described in [README §Correctness](README.md#correctness).
 
-- GDS/OASIS and DEF/LEF ingestion (plan item 2, #118 and #120) is not
-  started. The `pex` command reads the layout model in its JSON form until
-  the readers land.
-- Validation against field solutions beyond the cases below
-  ([README §Correctness](README.md#correctness)). The only external
-  programs the tests call today are ngspice, for the written subcircuits,
-  and OpenSTA, for the written SPEF file. One layout on a SKY130 stackup is
-  held to a committed run beside Magic (#175, `pex/tests/magic.rs`), with
-  thin sheets in the slabs; on two couplings cut down to 1 µm, Magic is
-  60 to 62 % under a thick-wall `pex` reference, unexplained. The field
-  solutions of
-  `geode-fem` for thick wires, a pair over a ground plane in one and in
-  two dielectrics and a pair crossing on two layers, are a committed
-  reference the capacitance solve is held to (#91,
-  `pex/tests/fixtures/geode-fem.json`); they were solved outside the test
-  suite and are agreed with to 1.3 to 2.4 % on the self entries, as far
-  as the reference's mesh error of about 4 % allows. The same fixture
+- The writer tests use ngspice for subcircuits and OpenSTA through
+  OpenROAD for SPEF when the tools are installed. One GDSII layout on a
+  SKY130 stackup is held to a committed run beside Magic (#175,
+  `cargo test --test magic`), with thin sheets in the slabs. On two
+  couplings cut down to 1 µm, Magic is 60 to 62 % under a thick-wall
+  `pex` reference, unexplained.
+- The `geode-fem` capacitance reference covers a thick-wire pair over a
+  ground plane in one and in two dielectrics, and a pair crossing on two
+  layers (#91, `pex/tests/fixtures/geode-fem.json`). The self entries
+  from `pex` are 1.3 to 2.4 % below those field solutions, within the
+  reference's mesh error of about 4 %. The same fixture
   holds a met1 pair, a met1/met2 crossing and a met1 wire between neighbours
   on the planar sky130A stack (#155, #162). The stratified solve agrees
   on every entry within the sum of its panel, mesh and box errors
   (`cargo test --test geode_fem sky130 -- --nocapture`). Thin sheets are
-  covered by closed forms and published strip values. The direct-current
-  solutions of `geode-fem` for an L bend, a slotted plate, a taper, an
-  oblique jog, one via and a 2 by 3 via array (with its cut currents) are a
-  committed reference the resistance solve is held to (#156, #167, `pex/tests/fixtures/geode-conduction.json`): -0.53 to
-  +0.76 % from the reference, within the sum of the two refinement errors. The
-  `geode eqs` solutions for thick wires over conductive silicon, one trace
+  covered by closed forms and published strip values.
+- The `geode-fem` direct-current reference covers an L bend, a slotted
+  plate, a taper, an oblique jog, one via and a 2 by 3 via array with its
+  cut currents (#156, #167, `pex/tests/fixtures/geode-conduction.json`).
+  Resistances differ by -0.53 to +0.76 % from the reference, within the
+  sum of the two refinement errors (`cargo test --test geode_conduction`).
+- The `geode eqs` solutions for thick wires over conductive silicon, one trace
   and a pair with the backside grounded and open, are a committed reference
   the complex admittance is held to (#186,
   `cargo test --test geode_admittance`,
   `pex/tests/fixtures/geode-admittance.json`): every entry of `G` and `C_eff`
   is within the panel, mesh and box errors, `G` from -4.4 to +8.2 % and
   `C_eff` from -2.4 to +4.4 % of the reference.
-- [`docs/specs/`](docs/specs/README.md) holds no specification yet, and
-  `docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
-  not exist. Nothing has needed the spec route so far.
+
+[`docs/specs/`](docs/specs/README.md) holds no specification yet, and
+`docs/sources.md`, which [`CONTRIBUTING.md`](CONTRIBUTING.md) names, does
+not exist. Nothing has needed the spec route so far.
 
 ## Now
 
+- **Stream geometry.** Both readers flatten a selected cell and use the same
+  layer map to identify via layers and bind ports. Both accept oblique paths.
+  GDSII also supports round ends (PR #195), and OASIS approximates circles
+  on the database grid (PR #212).
+- **Process and mesh controls.** Etch bias applies to conductor outlines
+  (#68), including sloped edges (PR #205). Capacitance panels can be
+  graded towards conductor edges (#71). The CLI can extract at a named
+  process corner with `--corner` and `--corners` (PR #182). With
+  `--refine` it reports how much each net's capacitances and resistances
+  change between the two finest meshes (PR #203).
 - **A thick conductor beside another net (resolved in #92).** `pex::rc`
   sums the panel shares at each resistance node, separately for ground
   and for each other net. Wires of finite thickness can couple even with
@@ -91,43 +93,35 @@ Not yet on `main`, although the README names them:
 
 ## Next
 
-Open curated issues, each independent of the others:
-
-1. **#68 Apply the stackup's etch bias to conductor outlines** (plan
-   item 2).
-2. **#71 Grade capacitance panels towards conductor edges** (plan item 4).
-
-GDS/OASIS polygon and connectivity ingestion (plan item 2) is still to be
-filed. See [Later](#later).
+1. **Read routed DEF 5.8 with LEF 5.8** into the layout model, including
+   wiring, vias and pins. See [issue #120](https://github.com/2AMLogic/pex/issues/120)
+   and the review status [below](#blocked-and-waiting).
+2. **Run the SPEF writer's OpenSTA checks in CI.** CI installs ngspice,
+   but the OpenSTA checks skip when OpenROAD is absent. The CI change is
+   in draft. See [issue #176](https://github.com/2AMLogic/pex/issues/176)
+   and [PR #177](https://github.com/2AMLogic/pex/pull/177).
 
 ## Later
 
-Named in [README §The plan](README.md#the-plan). The README numbers them
-but does not otherwise rank them against each other. After #117 the path
-from the layout model to the netlist is complete in `pex::pipeline`, and
-after #141 it takes the windowed solve above the dense panel limit; what
-is left is ingestion, the readers of #118 and #120 that build the model
-from a file.
-
-- **GDS/OASIS polygon and connectivity ingestion** (plan item 2), the missing
-  half of end-to-end layout extraction. The README places `pex` between
-  `klayout-tools` layout geometry and `capsaicin` / `chronos` simulation and
-  timing, and [`CLAUDE.md`](CLAUDE.md) says to consume sibling functionality
-  rather than duplicate it.
-- **3D capacitance** (plan item 4, beyond what #39 scopes). Floating
-  fill is extracted (#147): fill generation is not.
-- **Field-calibrated validation**: further comparisons with `geode-fem`
-  electrostatic solves (finer reference meshes than those of #91 and #186),
+- **3D capacitance** (plan item 4). The current solver assumes planar
+  dielectric stacks (#39). Question 2 below concerns the scope of a 3D solver.
+- **Field-calibrated validation.** Further comparisons with `geode-fem`
+  using finer reference meshes for electrostatics (#91) and admittance (#186),
   further Magic / ngspice reference runs, plus passivity, conservation,
   reciprocity and mesh-refinement convergence for every kernel
   ([README §Correctness](README.md#correctness)).
-- **Remaining resistance work.** Plan item 3 is still marked partially
-  implemented; the README's kernel list includes via arrays, and no open
-  issue says what remains.
+- **Remaining resistance work.** Plan item 3 is partially implemented.
+  The via-array reference includes individual cut currents (#167). The
+  completion criteria for the extractor are open below.
 
 ## Blocked and waiting
 
-- Nothing is blocked.
+- The layout-ingestion parent [#115](https://github.com/2AMLogic/pex/issues/115)
+  carries `loom:blocked` while it waits for DEF/LEF. Issue #120 carries
+  `loom:building`, and its open [PR #208](https://github.com/2AMLogic/pex/pull/208)
+  carries both `loom:changes-requested` and `loom:blocked`.
+- The tracker also marks the merge-risk hold digest (#12) and the Repo
+  Skills update (PR #151) with `loom:blocked`.
 
 ## Not planned
 
@@ -147,14 +141,14 @@ Ruled out by [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md):
 
 ## Open direction questions
 
-1. With the TICER reduction (plan item 5, #59), the SPEF writer (plan
-   item 6, #69), nets across layers (#86) and the layout pipeline (#117)
-   done, is GDS/OASIS ingestion (plan item 2, #118 and #120) next?
+1. **Answered.** GDSII (#118) and OASIS (#148) now feed the layout-to-netlist
+   pipeline. The remaining ingestion work is DEF/LEF (#120).
 2. Plan item 4 says "2.5D and 3D", and #39 scopes only the 2.5D
    stratified-medium solver. Is a 3D capacitance solver in scope for `pex`
    itself, or is 3D limited to validating against `geode-fem` references?
-3. Should GDS/OASIS polygon and connectivity ingestion be implemented in this
-   repository, or consumed from `klayout-tools` under the siblings-first rule?
+3. **Answered for the readers.** Both readers live in `pex` (#118, #148).
+   PR #140 documents GDSII file interchange with `klayout-tools`. What
+   further geometry or connectivity, if any, should the projects share?
 4. What remains before plan item 3 (resistance network extractor) counts as
    implemented rather than partially implemented?
 5. Is there a target process or reference design that defines "end-to-end
