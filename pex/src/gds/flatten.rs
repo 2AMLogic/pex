@@ -149,24 +149,31 @@ pub(crate) struct Extent {
 
 impl Extent {
     /// The extent of `points`, `None` when there are none.
-    fn of(points: &[Point]) -> Option<Self> {
-        points.iter().fold(None, |extent: Option<Self>, point| {
-            let (x, y) = (i128::from(point.x), i128::from(point.y));
-            Some(match extent {
-                None => Self {
-                    x0: x,
-                    y0: y,
-                    x1: x,
-                    y1: y,
-                },
-                Some(extent) => Self {
-                    x0: extent.x0.min(x),
-                    y0: extent.y0.min(y),
-                    x1: extent.x1.max(x),
-                    y1: extent.y1.max(y),
-                },
+    fn of(points: impl IntoIterator<Item = (i64, i64)>) -> Option<Self> {
+        points
+            .into_iter()
+            .fold(None, |extent: Option<Self>, (x, y)| {
+                let (x, y) = (i128::from(x), i128::from(y));
+                Some(match extent {
+                    None => Self {
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                    },
+                    Some(extent) => Self {
+                        x0: extent.x0.min(x),
+                        y0: extent.y0.min(y),
+                        x1: extent.x1.max(x),
+                        y1: extent.y1.max(y),
+                    },
+                })
             })
-        })
+    }
+
+    /// The extent of placed `points`, `None` when there are none.
+    fn of_placed(points: &[Point]) -> Option<Self> {
+        Self::of(points.iter().map(|point| (point.x, point.y)))
     }
 
     /// The extent of the rectangle of the two corner points.
@@ -322,19 +329,29 @@ impl Array {
         })
     }
 
+    /// The placement of the member in column `c` and row `r`: that of
+    /// the reference moved by the spacings.
+    fn member(&self, reference: Placement, c: i64, r: i64) -> Placement {
+        let mut member = reference;
+        member.x += i128::from(c) * self.column.0 + i128::from(r) * self.row.0;
+        member.y += i128::from(c) * self.column.1 + i128::from(r) * self.row.1;
+        member
+    }
+
+    /// The placements of the four corner members, which bound those of
+    /// all members whatever the signs and the skew of the spacings.
+    fn corners(&self, reference: Placement) -> [Placement; 4] {
+        let (c, r) = (self.columns - 1, self.rows - 1);
+        [(0, 0), (c, 0), (0, r), (c, r)].map(|(c, r)| self.member(reference, c, r))
+    }
+
     /// The placements of the members, in the order of the columns and
-    /// the rows, each the placement of the reference moved by the
-    /// spacing.
+    /// the rows.
     fn members(&self, reference: Placement) -> impl Iterator<Item = Placement> + '_ {
         let Array { columns, rows, .. } = *self;
         (0..rows)
             .flat_map(move |r| (0..columns).map(move |c| (c, r)))
-            .map(move |(c, r)| {
-                let mut member = reference;
-                member.x += i128::from(c) * self.column.0 + i128::from(r) * self.row.0;
-                member.y += i128::from(c) * self.column.1 + i128::from(r) * self.row.1;
-                member
-            })
+            .map(move |(c, r)| self.member(reference, c, r))
     }
 }
 
@@ -422,18 +439,18 @@ pub(crate) fn flatten(
             let own = match drawn {
                 Element::Boundary { points, .. }
                 | Element::Circle { points, .. }
-                | Element::Box { points, .. } => Extent::of(&raw(points)),
+                | Element::Box { points, .. } => Extent::of(points.iter().copied()),
                 Element::Path {
                     width,
                     bgn_extn,
                     end_extn,
                     points,
                     ..
-                } => Extent::of(&raw(points)).map(|extent| {
+                } => Extent::of(points.iter().copied()).map(|extent| {
                     let width = width.unwrap_or(0).unsigned_abs() as i128 + 1;
                     extent.grown(width + i128::from((*bgn_extn).max(0) + (*end_extn).max(0)))
                 }),
-                Element::Text { at, .. } => Extent::of(&[Point::new(at.0, at.1)]),
+                Element::Text { at, .. } => Extent::of([*at]),
                 Element::Node | Element::Reference { .. } => None,
             };
             extent = hull(own, extent);
@@ -442,28 +459,12 @@ pub(crate) fn flatten(
             let Some(child) = extents[reference.cell] else {
                 continue;
             };
-            let members: Vec<Placement> = match &reference.array {
-                None => vec![reference.placement],
-                Some(array) => {
-                    let Array { columns, rows, .. } = *array;
-                    let base = reference.placement;
-                    [
-                        (0, 0),
-                        (columns - 1, 0),
-                        (0, rows - 1),
-                        (columns - 1, rows - 1),
-                    ]
-                    .into_iter()
-                    .map(|(c, r)| {
-                        let mut corner = base;
-                        corner.x += i128::from(c) * array.column.0 + i128::from(r) * array.row.0;
-                        corner.y += i128::from(c) * array.column.1 + i128::from(r) * array.row.1;
-                        corner
-                    })
-                    .collect()
-                }
-            };
-            for member in members {
+            let single = reference.array.is_none().then_some(reference.placement);
+            let corners = reference
+                .array
+                .iter()
+                .flat_map(|array| array.corners(reference.placement));
+            for member in single.into_iter().chain(corners) {
                 extent = hull(Some(child.placed(member)), extent);
             }
         }
@@ -520,7 +521,7 @@ pub(crate) fn flatten(
                 points,
             } => {
                 let outline = polygon(points, placement, where_)?;
-                let extent = Extent::of(&outline);
+                let extent = Extent::of_placed(&outline);
                 keep(
                     PlacedKind::Polygon {
                         layer: *layer,
@@ -537,7 +538,7 @@ pub(crate) fn flatten(
                 points,
             } => {
                 let outline = rectangle(points, placement, where_)?;
-                let extent = Extent::of(&outline);
+                let extent = Extent::of_placed(&outline);
                 keep(
                     PlacedKind::Polygon {
                         layer: *layer,
@@ -560,7 +561,7 @@ pub(crate) fn flatten(
                 let outline = path(
                     *pathtype, *width, *bgn_extn, *end_extn, points, placement, where_,
                 )?;
-                let extent = Extent::of(&outline);
+                let extent = Extent::of_placed(&outline);
                 keep(
                     PlacedKind::Polygon {
                         layer: *layer,
@@ -578,7 +579,7 @@ pub(crate) fn flatten(
                 text,
             } => {
                 let at = placed_point(*at, placement, where_)?;
-                let extent = Extent::of(&[at]);
+                let extent = Extent::of_placed(&[at]);
                 keep(
                     PlacedKind::Text {
                         layer: *layer,
@@ -630,11 +631,6 @@ pub(crate) fn flatten(
         }
     }
     Ok(placed)
-}
-
-/// The points of an element in the frame of its cell, as [`Point`]s.
-fn raw(points: &[(i64, i64)]) -> Vec<Point> {
-    points.iter().map(|&(x, y)| Point::new(x, y)).collect()
 }
 
 /// A point of an element in the frame of the top cell, within the
