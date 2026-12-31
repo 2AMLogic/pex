@@ -706,12 +706,12 @@ impl MergedRegion {
                     continue;
                 }
                 for p in [a.a, a.b] {
-                    if on_segment(p, b) {
+                    if b.contains(p) {
                         return Some(p);
                     }
                 }
                 for p in [b.a, b.b] {
-                    if on_segment(p, a) {
+                    if a.contains(p) {
                         return Some(p);
                     }
                 }
@@ -719,15 +719,6 @@ impl MergedRegion {
         }
         None
     }
-}
-
-/// Whether `p` lies on the segment `s`, its endpoints included.
-fn on_segment(p: Point, s: Segment) -> bool {
-    s.side(p) == 0
-        && p.x >= s.a.x.min(s.b.x)
-        && p.x <= s.a.x.max(s.b.x)
-        && p.y >= s.a.y.min(s.b.y)
-        && p.y <= s.a.y.max(s.b.y)
 }
 
 /// The regions the shapes of `layer` merge to, built the one way for

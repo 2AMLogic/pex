@@ -1012,6 +1012,16 @@ fn terminals_follow_their_edges() {
 }
 
 #[test]
+fn bias_leaves_a_terminal_outside_the_coordinate_range_in_place() {
+    let mut drawn = plate();
+    drawn.terminals = vec![edge("outside", (i64::MIN, 0), (i64::MIN, 1000))];
+    assert_eq!(
+        drawn.biased(0.1, DBU_UM).unwrap().terminals,
+        drawn.terminals
+    );
+}
+
+#[test]
 fn a_terminal_left_off_the_boundary_or_of_no_length_is_refused() {
     let mesh = SheetMesh::default();
     let solver = Default::default();

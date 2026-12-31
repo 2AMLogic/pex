@@ -856,6 +856,18 @@ impl Segment {
             - i128::from(self.b.y - self.a.y) * i128::from(p.x - self.a.x)
     }
 
+    /// Whether an in-range point lies on this segment, including its endpoints.
+    pub(crate) fn contains(self, p: Point) -> bool {
+        self.side(p) == 0
+            && (self.a.x.min(self.b.x)..=self.a.x.max(self.b.x)).contains(&p.x)
+            && (self.a.y.min(self.b.y)..=self.a.y.max(self.b.y)).contains(&p.y)
+    }
+
+    /// Crossing for a ray from `p` towards increasing x, with a half-open y interval.
+    pub(crate) fn crosses_ray_from(self, p: Point) -> bool {
+        (self.a.y > p.y) != (self.b.y > p.y) && (self.side(p) > 0) == (self.b.y > self.a.y)
+    }
+
     pub(crate) fn meets(self, other: Self) -> bool {
         let overlaps =
             |a: i64, b: i64, c: i64, d: i64| a.min(b) <= c.max(d) && c.min(d) <= a.max(b);
@@ -1060,12 +1072,7 @@ pub(crate) fn validate_polygon(
 
 /// Ray crossing with a half-open y interval counts each vertex once.
 pub(crate) fn contains(segments: &[Segment], p: Point) -> bool {
-    segments
-        .iter()
-        .filter(|s| (s.a.y > p.y) != (s.b.y > p.y) && (s.side(p) > 0) == (s.b.y > s.a.y))
-        .count()
-        % 2
-        == 1
+    segments.iter().filter(|s| s.crosses_ray_from(p)).count() % 2 == 1
 }
 
 const WEST: usize = 0;

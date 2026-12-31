@@ -3295,6 +3295,40 @@ fn labels_at_a_round_end_follow_its_grid_polygon() {
 }
 
 #[test]
+fn labels_on_a_sloped_boundary_bind_in_either_winding() {
+    use gds::*;
+    let stackup = stackup();
+    let map = labels_only();
+    let mut triangle = [(0, 0), (0, 20), (40, 20), (0, 0)];
+    for _ in 0..2 {
+        // The diagonal joins (0, 0) and (40, 20). At x = 20 the point
+        // one unit below its midpoint lies outside the metal.
+        for at in [(40, 20), (20, 10)] {
+            let stream = one(&[
+                boundary(68, 20, &triangle),
+                text(68, 5, "A", at),
+                text(68, 5, "OUT", (20, 9)),
+            ]);
+            let read = Library::from_bytes(&stream)
+                .unwrap()
+                .read(&stackup, &map)
+                .unwrap();
+            assert_eq!(
+                read.warnings,
+                [Warning::LabelOffMetal {
+                    text: "OUT".to_owned(),
+                    layer: "M1".to_owned(),
+                    at: Point::new(20, 9),
+                }]
+            );
+            assert_eq!(read.layout.shapes[0].net.as_deref(), Some("A"));
+            assert_eq!(names(&read.layout.pins), ["A"]);
+        }
+        triangle.reverse();
+    }
+}
+
+#[test]
 fn a_text_at_an_edge_places_its_port_on_the_metal_it_names() {
     use gds::*;
     let stream = one(&[

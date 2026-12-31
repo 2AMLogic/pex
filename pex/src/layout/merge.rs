@@ -11,7 +11,7 @@ use crate::fraction::Fraction;
 use crate::groups::Groups;
 use crate::resistance::{validate_region_with, Point, RegionError, Segment};
 
-use super::{on_segment, Error, Shape};
+use super::{Error, Shape};
 
 type Key = (i64, i64);
 
@@ -196,13 +196,13 @@ pub(crate) fn merge(shapes: &[(usize, &Shape)], layer: &str) -> Result<Vec<Merge
             }
             let mut at_endpoint = false;
             for p in [f.a, f.b] {
-                if on_segment(p, e) {
+                if e.contains(p) {
                     splits[first].push(p);
                     at_endpoint = true;
                 }
             }
             for p in [e.a, e.b] {
-                if on_segment(p, f) {
+                if f.contains(p) {
                     splits[second].push(p);
                     at_endpoint = true;
                 }

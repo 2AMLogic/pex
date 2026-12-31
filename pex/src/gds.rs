@@ -149,7 +149,7 @@ use std::fmt;
 
 use crate::layout::landing::Patch;
 use crate::layout::{Cut, LayerRegions, Layout, Pin, PinKind, Shape};
-use crate::resistance::{in_range, Point, RegionError, COORDINATE_LIMIT};
+use crate::resistance::{in_range, Point, RegionError, Segment, COORDINATE_LIMIT};
 use crate::stackup::Stackup;
 
 pub(crate) mod elements;
@@ -1409,31 +1409,13 @@ fn is_width(units: i128, width_um: f64, dbu_um: f64) -> bool {
 /// Whether `p` lies in the simple ring `outline`, its boundary included.
 fn contains(outline: &[Point], p: Point) -> bool {
     let mut inside = false;
-    let last = outline.len() - 1;
-    for pair in 0..outline.len() {
-        let (a, b) = (
-            outline[pair],
-            outline[if pair == last { 0 } else { pair + 1 }],
-        );
-        let cross = i128::from(b.x - a.x) * i128::from(p.y - a.y)
-            - i128::from(b.y - a.y) * i128::from(p.x - a.x);
-        if cross == 0
-            && p.x >= a.x.min(b.x)
-            && p.x <= a.x.max(b.x)
-            && p.y >= a.y.min(b.y)
-            && p.y <= a.y.max(b.y)
-        {
+    for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+        let edge = Segment { a, b };
+        if edge.contains(p) {
             return true;
         }
-        if (a.y > p.y) != (b.y > p.y) {
-            let (num, den) = (
-                i128::from(p.y - a.y) * i128::from(b.x - a.x),
-                i128::from(b.y - a.y),
-            );
-            let rhs = den * i128::from(p.x - a.x);
-            if (num > rhs) == (den > 0) {
-                inside = !inside;
-            }
+        if edge.crosses_ray_from(p) {
+            inside = !inside;
         }
     }
     inside
