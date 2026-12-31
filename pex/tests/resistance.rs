@@ -852,6 +852,13 @@ fn rejects_geometry_and_mesh_faults() {
         ));
     }
 
+    let mut nan_region = slot_end_mesh(2);
+    nan_region.regions[0].max_cell = f64::NAN;
+    assert!(matches!(
+        extract(&slotted_strap(), &nan_region, &Solver::default()),
+        Err(Error::InvalidMesh)
+    ));
+
     let mut reversed = slot_end_mesh(2);
     reversed.regions[0] = RefineRegion::new(Point::new(12, 2), Point::new(8, 8), 0.5);
     assert!(matches!(

@@ -17,3 +17,9 @@ pub mod verify;
 
 mod fraction;
 mod groups;
+
+/// Whether `limit` can bound a mesh cell or panel edge: positive, which
+/// infinity is and NaN is not.
+pub(crate) fn valid_mesh_limit(limit: f64) -> bool {
+    limit > 0.0
+}
