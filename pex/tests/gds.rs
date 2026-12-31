@@ -3108,6 +3108,56 @@ fn an_array_spacing_turns_and_reflects_with_the_parent() {
 }
 
 #[test]
+fn a_skew_array_is_entered_by_a_window_on_its_last_corner_member() {
+    use gds::*;
+    // Columns step by (100, 20) and rows by (-30, -200) in `ROW`, which
+    // `TOP` reflects and then turns: (x, y) -> (y, x).
+    let stream = library(&[
+        (
+            "TOP",
+            &[sref("ROW", (0, 0), Some((0x8000, None, Some(90.0))))],
+        ),
+        (
+            "ROW",
+            &[aref("LEAF", 3, 2, &[(0, 0), (300, 60), (-60, -400)])],
+        ),
+        ("LEAF", &[boundary(68, 20, &square(0, 0, 10, 10))]),
+    ]);
+    let member = |x, y| corners(x, y, x + 10, y + 10);
+    // Members in stream order: by row, the columns varying fastest.
+    let expected = [
+        member(0, 0),
+        member(20, 100),
+        member(40, 200),
+        member(-200, -30),
+        member(-180, 70),
+        member(-160, 170),
+    ];
+    let read = |map: &LayerMap| -> Vec<Vec<(i64, i64)>> {
+        let read = Library::from_bytes(&stream)
+            .unwrap()
+            .read(&stackup(), map)
+            .unwrap();
+        read.layout
+            .shapes
+            .iter()
+            .map(|shape| {
+                let mut outline: Vec<_> = shape.outline.iter().map(|p| (p.x, p.y)).collect();
+                outline.sort_unstable();
+                outline
+            })
+            .collect()
+    };
+    assert_eq!(read(&LayerMap::default()), expected);
+    // Inside the last corner member only, away from its edges.
+    let window = LayerMap {
+        window_um: Some([-0.158, 0.172, -0.152, 0.178]),
+        ..LayerMap::default()
+    };
+    assert_eq!(read(&window), [member(-160, 170)]);
+}
+
+#[test]
 fn an_array_beyond_the_limit_is_refused_before_it_is_built() {
     use gds::*;
     // A thousand million members: collected, they would not fit.
