@@ -191,8 +191,8 @@
 use std::fmt;
 
 use crate::resistance::{
-    contains, name_of, twice_area, validate_polygon, validate_region, Point, RegionError, Segment,
-    COORDINATE_LIMIT,
+    contains, in_range, name_of, twice_area, validate_polygon, validate_region, Point, RegionError,
+    Segment, COORDINATE_LIMIT,
 };
 
 /// A bias is a whole number of database units when its size in units is
@@ -499,6 +499,10 @@ impl Moved {
         holes: &[Vec<Segment>],
         p: Point,
     ) -> Result<Option<Point>, Error> {
+        // A terminal can be outside the coordinate range of every validated edge.
+        if !in_range(p.x, p.y) {
+            return Ok(None);
+        }
         let rings = std::iter::once((None, outline, &self.outline)).chain(
             holes
                 .iter()
@@ -510,7 +514,10 @@ impl Moved {
             if let Some(index) = ring.iter().position(|s| s.a == p) {
                 return Ok(Some(offset.corners[index]));
             }
-            if let Some(edge) = ring.iter().position(|s| inside(*s, p)) {
+            if let Some(edge) = ring
+                .iter()
+                .position(|s| p != s.a && p != s.b && s.contains(p))
+            {
                 if !offset.edge_on_line(edge, ring[edge]) {
                     return Err(Error::EdgeOffGrid { hole, edge });
                 }
@@ -1008,21 +1015,6 @@ impl Offset {
         let next = (index + 1) % self.corners.len();
         translated.side(self.corners[index]) == 0 && translated.side(self.corners[next]) == 0
     }
-}
-
-/// Whether `p` lies strictly between the endpoints of `segment`.
-fn inside(segment: Segment, p: Point) -> bool {
-    let (a, b) = (segment.a, segment.b);
-    if p == a || p == b {
-        return false;
-    }
-    let cross = (i128::from(p.x) - i128::from(a.x)) * i128::from(b.y - a.y)
-        - (i128::from(p.y) - i128::from(a.y)) * i128::from(b.x - a.x);
-    cross == 0
-        && a.x.min(b.x) <= p.x
-        && p.x <= a.x.max(b.x)
-        && a.y.min(b.y) <= p.y
-        && p.y <= a.y.max(b.y)
 }
 
 #[cfg(test)]
