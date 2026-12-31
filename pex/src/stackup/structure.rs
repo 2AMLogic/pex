@@ -102,10 +102,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use super::{
-    check_all, checked_conductor, checked_via, index_conductors, DielectricLayer, RawConductor,
-    RawVia, Stackup, StackupError,
-};
+use super::{DielectricLayer, RawConductor, RawStackup, RawVia, Stackup, StackupError, Table};
 
 /// Metres per micrometre: the unit of every length in a [`Stackup`].
 const MICROMETRE: f64 = 1e-6;
@@ -480,57 +477,42 @@ fn checked_process_table(table: &Stackup) -> Result<Stackup, StructureError> {
     if !table.dielectrics.is_empty() {
         return Err(StructureError::ProcessTableHasDielectrics);
     }
-    let conductors = check_all(
-        table
+    let raw = RawStackup {
+        dielectrics: Vec::new(),
+        conductors: table
             .conductors
             .iter()
-            .map(|conductor| RawConductor {
-                name: conductor.name.clone(),
-                gds_layer: conductor.gds_layer,
-                gds_datatype: conductor.gds_datatype,
-                z_bottom_um: conductor.z_bottom_um,
-                thickness_um: conductor.thickness_um,
-                sheet_resistance_ohm_per_sq: conductor.sheet_resistance_ohm_per_sq,
-                etch_bias_um: conductor.etch_bias_um,
-                tc1: conductor.tc1_per_k,
-                tc2: conductor.tc2_per_k2,
+            .map(|conductor| {
+                Table(RawConductor {
+                    name: conductor.name.clone(),
+                    gds_layer: conductor.gds_layer,
+                    gds_datatype: conductor.gds_datatype,
+                    z_bottom_um: conductor.z_bottom_um,
+                    thickness_um: conductor.thickness_um,
+                    sheet_resistance_ohm_per_sq: conductor.sheet_resistance_ohm_per_sq,
+                    etch_bias_um: conductor.etch_bias_um,
+                    tc1: conductor.tc1_per_k,
+                    tc2: conductor.tc2_per_k2,
+                })
             })
             .collect(),
-        checked_conductor,
-    )
-    .map_err(StructureError::ProcessTable)?;
-    let first_by_name = index_conductors(&conductors).map_err(StructureError::ProcessTable)?;
-    let vias = check_all(
-        table
+        vias: table
             .vias
             .iter()
-            .map(|via| RawVia {
-                lower: via.lower.clone(),
-                upper: via.upper.clone(),
-                resistance_per_cut_ohm: via.resistance_per_cut_ohm,
-                cut_width_um: via.cut_width_um,
-                tc1: via.tc1_per_k,
-                tc2: via.tc2_per_k2,
+            .map(|via| {
+                Table(RawVia {
+                    lower: via.lower.clone(),
+                    upper: via.upper.clone(),
+                    resistance_per_cut_ohm: via.resistance_per_cut_ohm,
+                    cut_width_um: via.cut_width_um,
+                    tc1: via.tc1_per_k,
+                    tc2: via.tc2_per_k2,
+                })
             })
             .collect(),
-        |index, raw| checked_via(&first_by_name, index, raw),
-    )
-    .map_err(StructureError::ProcessTable)?;
-    let reference_temperature_c = match table.reference_temperature_c {
-        None => None,
-        Some(value) if value.is_finite() => Some(value),
-        Some(value) => {
-            return Err(StructureError::ProcessTable(
-                StackupError::NonFiniteReferenceTemperature(value),
-            ));
-        }
+        reference_temperature_c: table.reference_temperature_c,
     };
-    Ok(Stackup {
-        dielectrics: Vec::new(),
-        conductors,
-        vias,
-        reference_temperature_c,
-    })
+    raw.validate().map_err(StructureError::ProcessTable)
 }
 
 /// The refusal about the layer of `name`.
@@ -1182,6 +1164,32 @@ tc1 = 0.0005
         assert_eq!(
             error.to_string(),
             "invalid process table: `reference_temperature_c` must be finite, got NaN"
+        );
+    }
+
+    #[test]
+    fn r3_a_table_that_breaks_several_rules_reports_them_in_the_loaders_order() {
+        let mut table = process_table();
+        table.conductors[1].gds_layer = table.conductors[0].gds_layer;
+        table.vias[0].upper = "M9".to_owned();
+        table.reference_temperature_c = Some(f64::INFINITY);
+        let refusal =
+            |table: &Stackup| Stackup::from_structure_file(FILE, table, Some(4.0)).unwrap_err();
+        assert!(matches!(
+            refusal(&table),
+            StructureError::ProcessTable(StackupError::DuplicateGdsLayer { .. })
+        ));
+        table.conductors[1].gds_layer += 1;
+        assert!(matches!(
+            refusal(&table),
+            StructureError::ProcessTable(StackupError::UnknownConductor { .. })
+        ));
+        table.vias[0].upper = "M2".to_owned();
+        assert_eq!(
+            refusal(&table),
+            StructureError::ProcessTable(StackupError::NonFiniteReferenceTemperature(
+                f64::INFINITY
+            ))
         );
     }
 
