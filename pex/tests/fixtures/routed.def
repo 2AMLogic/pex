@@ -1,0 +1,66 @@
+VERSION 5.8 ;
+DESIGN routed ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( -500 -500 ) ( 8600 2400 ) ;
+COMPONENTS 3 ;
+  - U1 BUF + PLACED ( 0 0 ) N ;
+  - U2 BUF + PLACED ( 3000 0 ) W ;
+  - U3 BUF + PLACED ( 6000 0 ) FS ;
+END COMPONENTS
+PINS 3 ;
+  - in + NET in + DIRECTION INPUT + USE SIGNAL
+    + LAYER m2 ( -100 -100 ) ( 100 100 )
+    + PLACED ( 200 2000 ) N ;
+  - out3 + NET out3 + DIRECTION OUTPUT + USE SIGNAL
+    + LAYER m1 ( -100 -100 ) ( 100 100 )
+    + PLACED ( 8000 600 ) N ;
+  - vdd + NET vdd + SPECIAL + DIRECTION INOUT + USE POWER
+    + LAYER m2 ( -150 -150 ) ( 150 150 )
+    + FIXED ( 1000 2000 ) N ;
+END PINS
+VIAS 2 ;
+  - via1_y
+    + RECT m1 ( -200 -150 ) ( 200 150 )
+    + RECT via1 ( -100 -100 ) ( 100 100 )
+    + RECT m2 ( -150 -200 ) ( 150 200 )
+    ;
+  - vgen
+    + VIARULE via1_gen
+    + CUTSIZE 200 200
+    + LAYERS m1 via1 m2
+    + CUTSPACING 300 300
+    + ENCLOSURE 100 150 150 100
+    + ROWCOL 1 2
+    ;
+END VIAS
+NONDEFAULTRULES 1 ;
+  - wide
+    + LAYER m1 WIDTH 300 WIREEXT 100
+    ;
+END NONDEFAULTRULES
+NETS 4 ;
+  - in ( PIN in ) ( U1 A ) + USE SIGNAL
+    + ROUTED m2 ( 200 2000 ) ( 200 400 ) via1_x ;
+  - out ( U1 Z ) ( U2 A ) + USE SIGNAL
+    + ROUTED m1 ( 1180 450 ) ( 2600 450 300 )
+      NEW m1 ( 2900 450 ) ( 3600 450 ) via1_x RECT ( -200 -150 200 150 )
+      NEW m2 ( 3600 450 ) ( 3600 200 ) via1_x ;
+  - mid ( U2 Z ) ( U3 A ) + USE SIGNAL + NONDEFAULTRULE wide
+    + ROUTED m1 ( 3600 1200 ) ( 5000 1200 )
+      NEW m1 TAPER ( 5000 1200 ) ( 6200 1200 ) via1_y
+      NEW m2 ( 6200 1200 ) ( 6200 600 ) via1_y ;
+  - out3 ( U3 Z ) ( PIN out3 ) + USE SIGNAL
+    + ROUTED m1 ( 7180 600 ) ( 7600 600 )
+      NEW m1 TAPERRULE wide ( 7600 600 ) ( 8000 600 ) ;
+END NETS
+SPECIALNETS 1 ;
+  - vdd ( PIN vdd ) ( U1 VPWR ) ( U2 VPWR ) ( U3 VPWR ) + USE POWER
+    + ROUTED m1 300 ( 200 850 ) ( 2600 850 ) vgen
+      NEW m2 300 ( 2600 850 ) ( 2600 200 ) ( 3150 200 ) via1_x
+      NEW m1 300 ( 2600 850 ) ( 5700 850 ) via1_x
+      NEW m2 300 ( 5700 850 ) ( 5700 100 ) ( 6200 100 ) via1_x
+      NEW m2 300 ( 1000 2000 ) ( 1000 850 ) via1_x ;
+END SPECIALNETS
+END DESIGN
