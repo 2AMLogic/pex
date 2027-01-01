@@ -116,7 +116,8 @@ When the bottom layer omits `thickness`, supply a finite positive depth
 starts at zero and the reader ignores the depth option. The solve options
 `--backside`, `--open-epsilon-r` and `--top-epsilon-r` select the exterior
 media. A layer with `material` and `eps_r` that omits `conductivity_s_m`
-is treated as nonconducting and named on stderr and in the JSON warnings.
+is treated as nonconducting and named on stderr and in the JSON warnings,
+unless a [process corner](#process-corners) gives it a conductivity.
 
 Extraction is electrostatic by default, and warns `conductivity_ignored`
 when a slab conducts, or `dielectric_loss_ignored` when a slab has a
@@ -170,10 +171,9 @@ comment. Without `--temperature` the files are byte for byte as before.
 ### Process corners
 
 A corner file, TOML or JSON, names corners and, per layer, replaces or
-scales thickness, sheet resistance, resistance per cut and permittivity of
-one stackup. Conductors are referred to by name, vias by `lower` and
-`upper`, and dielectrics, which have no name, by their position in
-`dielectrics`, from 0:
+adjusts the values of one stackup. Conductors are referred to by name, vias
+by `lower` and `upper`, and dielectrics, which have no name, by their
+position in `dielectrics`, from 0:
 
 ```toml
 [[corners]]
@@ -183,11 +183,13 @@ name = "cworst"
 index = 0
 thickness_scale = 0.9
 epsilon_r_scale = 1.05
+loss_tangent_scale = 1.2
 
 [[corners.conductors]]
 layer = "M1"
 thickness_scale = 1.1
 sheet_resistance_scale = 0.9
+etch_bias_delta_um = 0.01
 
 [[corners.vias]]
 lower = "M1"
@@ -201,6 +203,33 @@ pex --layout layout.json --stackup stackup.toml \
     --stratified --spef cworst.spef --json cworst.json --max-edge 1 --max-cell 1000
 ```
 
+An entry writes at most one key of each row, and a quantity it leaves out
+keeps its nominal value:
+
+| entry | replaces | adjusts |
+| --- | --- | --- |
+| `conductors` | `thickness_um` | `thickness_scale` |
+| | `sheet_resistance_ohm_per_sq` | `sheet_resistance_scale` |
+| | `etch_bias_um`, of either sign or zero | `etch_bias_delta_um`, added; of either sign, not zero |
+| `vias` | `resistance_per_cut_ohm` | `resistance_per_cut_scale` |
+| | `cut_width_um` | `cut_width_scale` |
+| `dielectrics` | `thickness_um` | `thickness_scale` |
+| | `epsilon_r` | `epsilon_r_scale` |
+| | `conductivity_s_per_m`, `>= 0` | `conductivity_scale` |
+| | `loss_tangent`, `>= 0` | `loss_tangent_scale` |
+
+Every number, and every value it results in, must be finite, and `> 0`
+where the table says nothing else. A scale multiplies the nominal value, so
+it leaves a conductivity or a loss tangent of zero at zero.
+
+The corner is applied before a GDSII or OASIS stream is read, so the
+stream's cuts must be drawn at the corner's cut width; the resistance per
+cut does not follow the width. An etch bias must be a whole number of
+database units, as in the stackup. A slab's loss part is the corner's
+`epsilon_r` times its `loss_tangent`, also where the stackup writes
+`epsilon_r_loss`. Conductivity and loss take effect at a positive
+`--frequency`.
+
 A dielectric whose thickness changes moves every height at or above its top
 face by the difference, keeps heights below its bottom face and keeps the
 fraction of a height inside it. A conductor whose thickness changes keeps
@@ -209,7 +238,8 @@ the corner gives. Under `--epsilon-r`, which reads no slab, a corner with a
 `dielectrics` entry is refused. The JSON summary and the SPEF file name the
 corner; without `--corner` the files are byte for byte as before. The rules
 are in [`pex::stackup::corner`](pex/src/stackup/corner.rs), and
-`cargo test --test corner` checks them.
+`cargo test --test corner` checks them; `cargo test --test narrowband`
+checks a lossy corner at 10 GHz.
 
 ## Why build this
 

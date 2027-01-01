@@ -38,6 +38,7 @@ use pex::pipeline::{
 };
 use pex::reduce::{Element, Kind, Network};
 use pex::resistance::Point;
+use pex::stackup::corner::Corners;
 use pex::stackup::{ConductorLayer, DielectricLayer, Stackup};
 use pex::verify;
 
@@ -312,6 +313,19 @@ fn the_summary_totals_are_the_substrate_alone() {
     }
 }
 
+/// Reciprocal and passive, with no negative branch, every row and the
+/// reference conserving current.
+fn assert_physical(network: &Network) {
+    for element in network.elements() {
+        assert!(element.kind.value().is_finite() && element.kind.value() > 0.0);
+    }
+    let g = nodal(network, true);
+    let full_g = with_reference(&g);
+    verify::conductance(&full_g, 1e-9 * largest(&full_g)).unwrap();
+    let c = nodal(network, false);
+    verify::capacitance(&c, 1e-9 * largest(&c)).unwrap();
+}
+
 #[test]
 fn the_network_is_passive_and_ticer_keeps_its_direct_current_behaviour() {
     let full = narrowband(FREQUENCY_HZ);
@@ -322,17 +336,7 @@ fn the_network_is_passive_and_ticer_keeps_its_direct_current_behaviour() {
     let report = &reduced.summary.reduction;
     assert!(report.nodes_after < report.nodes_before, "{report:?}");
     for extraction in [&full, &reduced] {
-        let network = &extraction.network;
-        for element in network.elements() {
-            assert!(element.kind.value().is_finite() && element.kind.value() > 0.0);
-        }
-        // Reciprocal, no negative branch, every row and the reference
-        // conserving current.
-        let g = nodal(network, true);
-        let full_g = with_reference(&g);
-        verify::conductance(&full_g, 1e-9 * largest(&full_g)).unwrap();
-        let c = nodal(network, false);
-        verify::capacitance(&c, 1e-9 * largest(&c)).unwrap();
+        assert_physical(&extraction.network);
     }
     // The direct currents among the retained nodes are those of the
     // unreduced network with the eliminated nodes floating.
@@ -755,4 +759,110 @@ fn a_dielectric_loss_alone_is_extracted_at_a_frequency_and_warned_without_one() 
         .iter()
         .any(|e| matches!(e.kind, Kind::Conductance(g) if g > 0.0)));
     assert!(found.spef().is_err());
+}
+
+/// The fixture's silicon at 2.5 S/m and a loss tangent of 0.01 under an
+/// oxide with a tangent of 0.001, and a corner that changes each and the bias
+/// of the wires, to the stack that `at_corner` writes.
+const LOSSY_CORNER: &str = r#"
+[[corners]]
+name = "lossy"
+[[corners.conductors]]
+layer = "M1"
+etch_bias_um = -0.05
+[[corners.dielectrics]]
+index = 0
+conductivity_scale = 4.0
+loss_tangent = 0.04
+[[corners.dielectrics]]
+index = 1
+epsilon_r = 4.2
+loss_tangent_scale = 2.0
+"#;
+
+/// The dielectrics and the wires' bias, nominal or written at the corner.
+fn lossy_stackup(at_corner: bool) -> String {
+    let (bias, sigma, silicon, epsilon_r, oxide) = if at_corner {
+        (-0.05, 10.0, 0.04, 4.2, 0.002)
+    } else {
+        (0.0, 2.5, 0.01, 3.9, 0.001)
+    };
+    PROCESS_TOML.replace("etch_bias_um = 0.0", &format!("etch_bias_um = {bias:?}"))
+        + &format!(
+            "[[dielectrics]]\nz_bottom_um = -4.0\nthickness_um = 4.0\nepsilon_r = 11.9\n\
+             conductivity_s_per_m = {sigma:?}\nloss_tangent = {silicon:?}\n\
+             [[dielectrics]]\nz_bottom_um = 0.0\nthickness_um = 3.0\n\
+             epsilon_r = {epsilon_r:?}\nloss_tangent = {oxide:?}\n"
+        )
+}
+
+#[test]
+fn a_lossy_corner_is_the_narrowband_network_of_the_stackup_written_at_it() {
+    let nominal = Stackup::from_toml(&lossy_stackup(false)).unwrap();
+    let by_hand = Stackup::from_toml(&lossy_stackup(true)).unwrap();
+    let corners = Corners::from_toml(LOSSY_CORNER).unwrap();
+    let corner = corners.get("lossy").unwrap().apply(&nominal).unwrap();
+    let extract = |stack| run(&layout(), stack, &options(Some(FREQUENCY_HZ))).unwrap();
+    let (found, written, before) = (extract(&corner), extract(&by_hand), extract(&nominal));
+    assert_eq!(branches(&found), branches(&written));
+    assert_physical(&found.network);
+    for ((net, same), nominal) in found
+        .summary
+        .nets
+        .iter()
+        .zip(&written.summary.nets)
+        .zip(&before.summary.nets)
+    {
+        assert_eq!(net.resistance_ohm, same.resistance_ohm);
+        assert_eq!(net.ground_capacitance_f, same.ground_capacitance_f);
+        assert_eq!(net.coupling_capacitance_f, same.coupling_capacitance_f);
+        assert_eq!(net.substrate_conductance, same.substrate_conductance);
+        // Each is there and is that of the corner, not of the stackup.
+        let g = |net: &pex::pipeline::NetSummary| {
+            let totals = net.substrate_conductance.as_ref().unwrap();
+            totals.ground_s + totals.coupling_s.values().sum::<f64>()
+        };
+        assert!(g(net) > 2.0 * g(nominal) && g(nominal) > 0.0);
+        assert!(net.resistance_ohm[0].ohm > 1.05 * nominal.resistance_ohm[0].ohm);
+        let change = net.ground_capacitance_f / nominal.ground_capacitance_f - 1.0;
+        assert!(change.abs() > 1e-3, "{change}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("pex-lossy-corner-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("layout.json"), LAYOUT_JSON).unwrap();
+    fs::write(dir.join("nominal.toml"), lossy_stackup(false)).unwrap();
+    fs::write(dir.join("by-hand.toml"), lossy_stackup(true)).unwrap();
+    fs::write(dir.join("corners.toml"), LOSSY_CORNER).unwrap();
+    let pex = |arguments: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pex"))
+            .current_dir(&dir)
+            .args("--layout layout.json --stratified --max-edge 1 --max-cell 1000".split(' '))
+            .args("--frequency 1e10".split(' '))
+            .args(arguments.split(' '))
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    let at_corner = "--stackup nominal.toml --corners corners.toml --corner lossy";
+    let (ok, stderr) = pex(&format!("{at_corner} --spice c.spice --json c.json"));
+    assert!(ok, "{stderr}");
+    let (ok, stderr) = pex("--stackup by-hand.toml --spice w.spice --json w.json");
+    assert!(ok, "{stderr}");
+    assert_eq!(read("c.spice"), read("w.spice"));
+    let json = read("c.json");
+    assert!(json.contains("  \"corner\": \"lossy\",\n"));
+    assert!(json.contains(r#""ground_s""#));
+    assert_eq!(
+        json.replace("  \"corner\": \"lossy\",\n", ""),
+        read("w.json")
+    );
+    let (ok, stderr) = pex(&format!("{at_corner} --spef c.spef"));
+    assert!(!ok && stderr.contains("is a conductance"), "{stderr}");
+    assert!(!dir.join("c.spef").exists());
+    fs::remove_dir_all(&dir).unwrap();
 }

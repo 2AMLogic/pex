@@ -391,8 +391,9 @@ checked once, in one place: the reader runs the loaders' own checks on the
 table again, since a `Stackup` can also be built directly, and refuses a
 table that also writes dielectrics. The stack is described in one place.
 
-It returns a `StructureStackup`: the `Stackup`, and the notes of R6 beside
-it, `non_conducting_material_layers`. Every refusal is a variant of
+It returns a `StructureStackup`: the `Stackup`, and beside it the name of
+each slab, `layer_names`, and the notes of R6,
+`non_conducting_material_layers`. Every refusal is a variant of
 `StructureError`, named for its rule in the tests of the module: the
 document is checked for its version first, then its keys, then each layer
 in turn, and a refusal about a layer names the layer. A cut-off depth is

@@ -516,6 +516,8 @@ fn a_present_json_override_requires_a_number() {
             serde_json::json!({"layer": "M1", "thickness_scale": 1.2}),
             "conductor layer `M1`",
             &[
+                "etch_bias_um",
+                "etch_bias_delta_um",
                 "sheet_resistance_ohm_per_sq",
                 "sheet_resistance_scale",
                 "thickness_um",
@@ -526,15 +528,24 @@ fn a_present_json_override_requires_a_number() {
             "vias",
             serde_json::json!({"lower": "M1", "upper": "M2"}),
             "via layer `M1-M2`",
-            &["resistance_per_cut_ohm", "resistance_per_cut_scale"],
+            &[
+                "cut_width_um",
+                "cut_width_scale",
+                "resistance_per_cut_ohm",
+                "resistance_per_cut_scale",
+            ],
         ),
         (
             "dielectrics",
             serde_json::json!({"index": 1, "thickness_um": 1.0}),
             "dielectrics[1]",
             &[
+                "conductivity_s_per_m",
+                "conductivity_scale",
                 "epsilon_r",
                 "epsilon_r_scale",
+                "loss_tangent",
+                "loss_tangent_scale",
                 "thickness_um",
                 "thickness_scale",
             ],
@@ -836,5 +847,7 @@ fn the_command_refuses_a_wrong_corner_line() {
     assert_eq!(directory.read("corners.toml"), CORNERS);
 }
 
+#[path = "corner/overrides.rs"]
+mod overrides;
 #[path = "corner/structure.rs"]
 mod structure;
