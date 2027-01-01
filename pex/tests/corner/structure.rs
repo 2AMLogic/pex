@@ -16,7 +16,12 @@ fn structure() -> Value {
     })
 }
 
-fn outputs(dir: &Directory, layout: &str, stackup: &str, extra: &[&str]) -> ([String; 3], String) {
+pub(super) fn outputs(
+    dir: &Directory,
+    layout: &str,
+    stackup: &str,
+    extra: &[&str],
+) -> ([String; 3], String) {
     let mut args = vec![
         "--spef", "out.spef", "--spice", "out.sp", "--json", "out.json",
     ];

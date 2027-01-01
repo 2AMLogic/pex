@@ -957,7 +957,8 @@ pub enum Warning {
     /// extraction is electrostatic, which ignores it: see
     /// [Narrowband](#narrowband).
     DielectricLossIgnored,
-    /// A structure layer names a material and omits its conductivity.
+    /// A structure layer names a material and omits its conductivity, and
+    /// the corner, if there is one, gives it none.
     NonConductingMaterial {
         /// The dielectric layer's name in the structure file.
         layer: String,

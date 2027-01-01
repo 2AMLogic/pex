@@ -6,13 +6,17 @@
 //! `dielectrics`, of the layers it changes. A layer it does not name is as
 //! the stackup writes it, and a corner that names none is the nominal one.
 //!
-//! | array | refers to a layer by | quantity: replace, or scale |
+//! | array | refers to a layer by | quantity: replace, or adjust |
 //! |---|---|---|
 //! | `conductors` | `layer`, the conductor's name | `thickness_um`, `thickness_scale` |
 //! | | | `sheet_resistance_ohm_per_sq`, `sheet_resistance_scale` |
+//! | | | `etch_bias_um`, `etch_bias_delta_um` |
 //! | `vias` | `lower` and `upper`, as the stackup writes them | `resistance_per_cut_ohm`, `resistance_per_cut_scale` |
+//! | | | `cut_width_um`, `cut_width_scale` |
 //! | `dielectrics` | `index`, its position in the stackup's `dielectrics`, from 0 | `thickness_um`, `thickness_scale` |
 //! | | | `epsilon_r`, `epsilon_r_scale` |
+//! | | | `conductivity_s_per_m`, `conductivity_scale` |
+//! | | | `loss_tangent`, `loss_tangent_scale` |
 //!
 //! A dielectric has no name, so it is referred to by its position in the
 //! document, the `dielectrics[i]` of a [`StackupError`](super::StackupError);
@@ -21,10 +25,21 @@
 //! no name either; when two entries of `vias` join the same pair, a corner
 //! cannot tell them apart and is refused.
 //!
-//! Each quantity is replaced or scaled, never both. A name is one or more of
-//! `A-Z a-z 0-9 _ . -`, and no two corners share one. Every numeric override
-//! must be a finite positive number, as must every value a corner gives a
-//! layer. A key the file does not list, an entry that changes nothing and a
+//! Each quantity is replaced or adjusted, never both. A `_scale` multiplies
+//! the stackup's value; `etch_bias_delta_um` is added to it, as a bias may be
+//! zero or of either sign. Every number a corner writes, and every value it
+//! gives a layer, must be finite, and:
+//!
+//! * an etch bias may have either sign or be zero, and its delta either sign
+//!   but not zero;
+//! * a conductivity and a loss tangent must be `>= 0`;
+//! * every other quantity, and every scale, must be `> 0`.
+//!
+//! A scale of 1 is valid, and a conductivity or a loss tangent of zero stays
+//! zero under any scale: only a replacement makes a lossless slab lossy.
+//!
+//! A name is one or more of `A-Z a-z 0-9 _ . -`, and no two corners share
+//! one. A key the file does not list, an entry that writes no quantity and a
 //! layer written twice in one corner are refused: nothing in a corner file
 //! is silently ignored.
 //!
@@ -108,10 +123,26 @@
 //! loaders, this keeps no rule between conductors and slabs: a conductor
 //! made thick enough to reach the one above is not refused.
 //!
-//! The etch bias and the cut width are not changed by a corner. Nor is a
-//! dielectric's conductivity or loss tangent: a corner that changes
-//! `epsilon_r` keeps `tan δ`, so the loss part `ε'' = epsilon_r · tan δ`
-//! scales with it, also where the stack document wrote `epsilon_r_loss`.
+//! # Lateral dimensions
+//!
+//! **An etch bias moves edges, not heights.** The corner's bias is that of
+//! [`ConductorLayer::etch_bias_um`](super::ConductorLayer::etch_bias_um),
+//! and as there it must be a whole number of the layout's database units,
+//! which the extraction checks and the corner, which knows no layout, does
+//! not. A sheet resistance is not changed with it.
+//!
+//! **A cut width is the footprint alone.** It does not change the resistance
+//! per cut: a corner that varies both writes both. The corner is applied
+//! before a GDSII or OASIS stream is read, and the reader takes a cut only
+//! when it is drawn at the cut width of the stackup, so a stream is to draw
+//! its cuts at the width of the corner.
+//!
+//! # Loss
+//!
+//! A slab's loss is its `loss_tangent`, `tan δ`, also where the stack
+//! document wrote `epsilon_r_loss`. The loss part of the permittivity is
+//! `ε'' = epsilon_r · tan δ` with both factors at the corner: one that
+//! changes `epsilon_r` alone keeps `tan δ` and scales `ε''` with it.
 //!
 //! # Temperature
 //!
@@ -159,23 +190,109 @@ pub struct Corner {
 enum Change {
     Replace(f64),
     Scale(f64),
+    Add(f64),
 }
 
 impl Change {
-    fn of(change: Option<Change>, value: f64) -> f64 {
-        match change {
-            None => value,
-            Some(Change::Replace(new)) => new,
-            Some(Change::Scale(factor)) => value * factor,
+    fn of(self, value: f64) -> f64 {
+        match self {
+            Change::Replace(new) => new,
+            Change::Scale(factor) => value * factor,
+            Change::Add(delta) => value + delta,
         }
     }
 }
+
+/// The finite numbers a key or a quantity may take.
+#[derive(Clone, Copy)]
+enum Range {
+    Any,
+    NonZero,
+    NonNegative,
+    Positive,
+}
+
+impl Range {
+    fn holds(self, value: f64) -> bool {
+        value.is_finite()
+            && match self {
+                Range::Any => true,
+                Range::NonZero => value != 0.0,
+                Range::NonNegative => value >= 0.0,
+                Range::Positive => value > 0.0,
+            }
+    }
+
+    fn rule(self) -> &'static str {
+        match self {
+            Range::Any => "finite",
+            Range::NonZero => "finite and not zero",
+            Range::NonNegative => "finite and >= 0",
+            Range::Positive => "finite and > 0",
+        }
+    }
+}
+
+/// A quantity of a layer and the two keys that change it.
+struct Quantity {
+    /// The key that replaces it, which is also its name in the stackup.
+    replace: &'static str,
+    /// What the quantity may be.
+    range: Range,
+    /// The key that adjusts it.
+    adjust: &'static str,
+    /// What the adjustment may be.
+    adjust_range: Range,
+    /// The change an adjustment makes.
+    adjusted: fn(f64) -> Change,
+}
+
+impl Quantity {
+    const fn scaled(replace: &'static str, range: Range, adjust: &'static str) -> Self {
+        Self {
+            replace,
+            range,
+            adjust,
+            adjust_range: Range::Positive,
+            adjusted: Change::Scale,
+        }
+    }
+}
+
+const THICKNESS: Quantity = Quantity::scaled("thickness_um", Range::Positive, "thickness_scale");
+const SHEET_RESISTANCE: Quantity = Quantity::scaled(
+    "sheet_resistance_ohm_per_sq",
+    Range::Positive,
+    "sheet_resistance_scale",
+);
+const ETCH_BIAS: Quantity = Quantity {
+    replace: "etch_bias_um",
+    range: Range::Any,
+    adjust: "etch_bias_delta_um",
+    adjust_range: Range::NonZero,
+    adjusted: Change::Add,
+};
+const CUT_RESISTANCE: Quantity = Quantity::scaled(
+    "resistance_per_cut_ohm",
+    Range::Positive,
+    "resistance_per_cut_scale",
+);
+const CUT_WIDTH: Quantity = Quantity::scaled("cut_width_um", Range::Positive, "cut_width_scale");
+const EPSILON_R: Quantity = Quantity::scaled("epsilon_r", Range::Positive, "epsilon_r_scale");
+const CONDUCTIVITY: Quantity = Quantity::scaled(
+    "conductivity_s_per_m",
+    Range::NonNegative,
+    "conductivity_scale",
+);
+const LOSS_TANGENT: Quantity =
+    Quantity::scaled("loss_tangent", Range::NonNegative, "loss_tangent_scale");
 
 #[derive(Debug, Clone, PartialEq)]
 struct ConductorChange {
     layer: String,
     thickness: Option<Change>,
     sheet_resistance: Option<Change>,
+    etch_bias: Option<Change>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +300,7 @@ struct ViaChange {
     lower: String,
     upper: String,
     resistance: Option<Change>,
+    cut_width: Option<Change>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +308,8 @@ struct DielectricChange {
     index: usize,
     thickness: Option<Change>,
     epsilon_r: Option<Change>,
+    conductivity: Option<Change>,
+    loss_tangent: Option<Change>,
 }
 
 /// A slab's faces in the nominal and corner stackups, in micrometres.
@@ -269,7 +389,7 @@ pub enum CornerError {
         field: &'static str,
     },
     /// A written number, or the value a corner gives a layer, is not finite
-    /// and positive.
+    /// or is outside the range of its key.
     Value {
         /// The corner.
         corner: String,
@@ -279,8 +399,10 @@ pub enum CornerError {
         field: &'static str,
         /// The offending value.
         value: f64,
+        /// What the value must be, as in `finite and > 0`.
+        rule: &'static str,
     },
-    /// An entry both replaces and scales one quantity.
+    /// An entry both replaces and adjusts one quantity.
     ReplaceAndScale {
         /// The corner.
         corner: String,
@@ -288,7 +410,7 @@ pub enum CornerError {
         layer: String,
         /// The key that replaces.
         replace: &'static str,
-        /// The key that scales.
+        /// The key that scales, or `etch_bias_delta_um`.
         scale: &'static str,
     },
     /// An entry changes nothing.
@@ -361,9 +483,10 @@ impl fmt::Display for CornerError {
                 layer,
                 field,
                 value,
+                rule,
             } => write!(
                 f,
-                "corner `{corner}`, {layer}: `{field}` must be finite and > 0, got {value}"
+                "corner `{corner}`, {layer}: `{field}` must be {rule}, got {value}"
             ),
             Self::ReplaceAndScale {
                 corner,
@@ -448,6 +571,10 @@ struct RawConductorChange {
     sheet_resistance_ohm_per_sq: RawNumber,
     #[serde(default)]
     sheet_resistance_scale: RawNumber,
+    #[serde(default)]
+    etch_bias_um: RawNumber,
+    #[serde(default)]
+    etch_bias_delta_um: RawNumber,
 }
 
 #[derive(Deserialize)]
@@ -459,6 +586,10 @@ struct RawViaChange {
     resistance_per_cut_ohm: RawNumber,
     #[serde(default)]
     resistance_per_cut_scale: RawNumber,
+    #[serde(default)]
+    cut_width_um: RawNumber,
+    #[serde(default)]
+    cut_width_scale: RawNumber,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +604,14 @@ struct RawDielectricChange {
     epsilon_r: RawNumber,
     #[serde(default)]
     epsilon_r_scale: RawNumber,
+    #[serde(default)]
+    conductivity_s_per_m: RawNumber,
+    #[serde(default)]
+    conductivity_scale: RawNumber,
+    #[serde(default)]
+    loss_tangent: RawNumber,
+    #[serde(default)]
+    loss_tangent_scale: RawNumber,
 }
 
 impl Corners {
@@ -543,11 +682,12 @@ struct Entry<'a> {
 }
 
 impl Entry<'_> {
-    /// The change of a quantity, written under `replace` or `scale`.
+    /// The change of `quantity`, written as `new` or as `adjustment`.
     fn change(
         &self,
-        (replace, new): (&'static str, RawNumber),
-        (scale, factor): (&'static str, RawNumber),
+        quantity: &Quantity,
+        new: RawNumber,
+        adjustment: RawNumber,
     ) -> Result<Option<Change>, CornerError> {
         let number = |field, raw| match raw {
             RawNumber::Missing => Ok(None),
@@ -558,23 +698,43 @@ impl Entry<'_> {
                 field,
             }),
         };
-        match (number(replace, new)?, number(scale, factor)?) {
+        let &Quantity {
+            replace, adjust, ..
+        } = quantity;
+        match (number(replace, new)?, number(adjust, adjustment)?) {
             (None, None) => Ok(None),
             (Some(new), None) => self
-                .positive(replace, new)
-                .map(|v| Some(Change::Replace(v))),
-            (None, Some(factor)) => self.positive(scale, factor).map(|v| Some(Change::Scale(v))),
+                .checked(replace, quantity.range, new)
+                // A written `-0.0` is plain zero.
+                .map(|new| Some(Change::Replace(new + 0.0))),
+            (None, Some(by)) => self
+                .checked(adjust, quantity.adjust_range, by)
+                .map(|by| Some((quantity.adjusted)(by))),
             (Some(_), Some(_)) => Err(CornerError::ReplaceAndScale {
                 corner: self.corner.to_owned(),
                 layer: self.layer.clone(),
                 replace,
-                scale,
+                scale: adjust,
             }),
         }
     }
 
-    fn positive(&self, field: &'static str, value: f64) -> Result<f64, CornerError> {
-        if value.is_finite() && value > 0.0 {
+    /// Makes `change` to `value`, the `quantity` of the layer, which must
+    /// stay in its range. Without one the value is not touched.
+    fn apply(
+        &self,
+        quantity: &Quantity,
+        change: Option<Change>,
+        value: &mut f64,
+    ) -> Result<(), CornerError> {
+        if let Some(change) = change {
+            *value = self.checked(quantity.replace, quantity.range, change.of(*value))?;
+        }
+        Ok(())
+    }
+
+    fn checked(&self, field: &'static str, range: Range, value: f64) -> Result<f64, CornerError> {
+        if range.holds(value) {
             Ok(value)
         } else {
             Err(CornerError::Value {
@@ -582,6 +742,7 @@ impl Entry<'_> {
                 layer: self.layer.clone(),
                 field,
                 value,
+                rule: range.rule(),
             })
         }
     }
@@ -637,22 +798,20 @@ impl Corner {
                 corner: &name,
                 layer: conductor_name(&raw.layer),
             };
-            let thickness = entry.change(
-                ("thickness_um", raw.thickness_um),
-                ("thickness_scale", raw.thickness_scale),
-            )?;
+            let thickness = entry.change(&THICKNESS, raw.thickness_um, raw.thickness_scale)?;
             let sheet_resistance = entry.change(
-                (
-                    "sheet_resistance_ohm_per_sq",
-                    raw.sheet_resistance_ohm_per_sq,
-                ),
-                ("sheet_resistance_scale", raw.sheet_resistance_scale),
+                &SHEET_RESISTANCE,
+                raw.sheet_resistance_ohm_per_sq,
+                raw.sheet_resistance_scale,
             )?;
-            entry.accept(thickness.is_some() || sheet_resistance.is_some(), &mut seen)?;
+            let etch_bias = entry.change(&ETCH_BIAS, raw.etch_bias_um, raw.etch_bias_delta_um)?;
+            let changes = [thickness, sheet_resistance, etch_bias];
+            entry.accept(changes.iter().any(Option::is_some), &mut seen)?;
             conductors.push(ConductorChange {
                 layer: raw.layer,
                 thickness,
                 sheet_resistance,
+                etch_bias,
             });
         }
         let mut vias = Vec::with_capacity(raw.vias.len());
@@ -662,11 +821,16 @@ impl Corner {
                 layer: via_name(&raw.lower, &raw.upper),
             };
             let resistance = entry.change(
-                ("resistance_per_cut_ohm", raw.resistance_per_cut_ohm),
-                ("resistance_per_cut_scale", raw.resistance_per_cut_scale),
+                &CUT_RESISTANCE,
+                raw.resistance_per_cut_ohm,
+                raw.resistance_per_cut_scale,
             )?;
+            let cut_width = entry.change(&CUT_WIDTH, raw.cut_width_um, raw.cut_width_scale)?;
             // Two pairs of names can print alike, so tell them apart by pair.
-            entry.accept(resistance.is_some(), &mut HashSet::new())?;
+            entry.accept(
+                resistance.is_some() || cut_width.is_some(),
+                &mut HashSet::new(),
+            )?;
             if vias
                 .iter()
                 .any(|v: &ViaChange| v.lower == raw.lower && v.upper == raw.upper)
@@ -680,6 +844,7 @@ impl Corner {
                 lower: raw.lower,
                 upper: raw.upper,
                 resistance,
+                cut_width,
             });
         }
         let mut dielectrics = Vec::with_capacity(raw.dielectrics.len());
@@ -688,19 +853,23 @@ impl Corner {
                 corner: &name,
                 layer: dielectric_name(raw.index),
             };
-            let thickness = entry.change(
-                ("thickness_um", raw.thickness_um),
-                ("thickness_scale", raw.thickness_scale),
+            let thickness = entry.change(&THICKNESS, raw.thickness_um, raw.thickness_scale)?;
+            let epsilon_r = entry.change(&EPSILON_R, raw.epsilon_r, raw.epsilon_r_scale)?;
+            let conductivity = entry.change(
+                &CONDUCTIVITY,
+                raw.conductivity_s_per_m,
+                raw.conductivity_scale,
             )?;
-            let epsilon_r = entry.change(
-                ("epsilon_r", raw.epsilon_r),
-                ("epsilon_r_scale", raw.epsilon_r_scale),
-            )?;
-            entry.accept(thickness.is_some() || epsilon_r.is_some(), &mut seen)?;
+            let loss_tangent =
+                entry.change(&LOSS_TANGENT, raw.loss_tangent, raw.loss_tangent_scale)?;
+            let changes = [thickness, epsilon_r, conductivity, loss_tangent];
+            entry.accept(changes.iter().any(Option::is_some), &mut seen)?;
             dielectrics.push(DielectricChange {
                 index: raw.index,
                 thickness,
                 epsilon_r,
+                conductivity,
+                loss_tangent,
             });
         }
         Ok(Self {
@@ -719,7 +888,7 @@ impl Corner {
     /// # Errors
     ///
     /// A [`CornerError`] naming the corner and the layer: one the stackup
-    /// does not have, a value that is not finite and positive, or a height
+    /// does not have, a value the corner takes out of its range, or a height
     /// that cannot be moved.
     pub fn apply(&self, stackup: &Stackup) -> Result<Stackup, CornerError> {
         let mut at = stackup.clone();
@@ -741,14 +910,13 @@ impl Corner {
                 .find(|layer| layer.name == change.layer)
                 .ok_or_else(|| unknown(name.clone()))?;
             let entry = entry(name);
-            layer.thickness_um = entry.positive(
-                "thickness_um",
-                Change::of(change.thickness, layer.thickness_um),
+            entry.apply(&THICKNESS, change.thickness, &mut layer.thickness_um)?;
+            entry.apply(
+                &SHEET_RESISTANCE,
+                change.sheet_resistance,
+                &mut layer.sheet_resistance_ohm_per_sq,
             )?;
-            layer.sheet_resistance_ohm_per_sq = entry.positive(
-                "sheet_resistance_ohm_per_sq",
-                Change::of(change.sheet_resistance, layer.sheet_resistance_ohm_per_sq),
-            )?;
+            entry.apply(&ETCH_BIAS, change.etch_bias, &mut layer.etch_bias_um)?;
         }
 
         for change in &self.vias {
@@ -764,10 +932,13 @@ impl Corner {
                     layer: name,
                 });
             }
-            via.resistance_per_cut_ohm = entry(name).positive(
-                "resistance_per_cut_ohm",
-                Change::of(change.resistance, via.resistance_per_cut_ohm),
+            let entry = entry(name);
+            entry.apply(
+                &CUT_RESISTANCE,
+                change.resistance,
+                &mut via.resistance_per_cut_ohm,
             )?;
+            entry.apply(&CUT_WIDTH, change.cut_width, &mut via.cut_width_um)?;
         }
 
         let mut thickness_changed = false;
@@ -778,11 +949,15 @@ impl Corner {
                 .get_mut(change.index)
                 .ok_or_else(|| unknown(name.clone()))?;
             let entry = entry(name);
-            slab.epsilon_r =
-                entry.positive("epsilon_r", Change::of(change.epsilon_r, slab.epsilon_r))?;
+            entry.apply(&EPSILON_R, change.epsilon_r, &mut slab.epsilon_r)?;
+            entry.apply(
+                &CONDUCTIVITY,
+                change.conductivity,
+                &mut slab.conductivity_s_per_m,
+            )?;
+            entry.apply(&LOSS_TANGENT, change.loss_tangent, &mut slab.loss_tangent)?;
             let old = slab.thickness_um;
-            slab.thickness_um =
-                entry.positive("thickness_um", Change::of(change.thickness, old))?;
+            entry.apply(&THICKNESS, change.thickness, &mut slab.thickness_um)?;
             thickness_changed |= slab.thickness_um != old;
         }
         if thickness_changed {

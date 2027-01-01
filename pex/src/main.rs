@@ -798,17 +798,28 @@ fn run(args: Vec<OsString>) -> Result<(), Fault> {
     }
     let refinement = refinement(&args)?;
     let native = stackup(&stackup_path)?;
-    let (mut stackup, material_layers) = match &args.structure {
+    let (mut stackup, slab_names, mut material_layers) = match &args.structure {
         Some(path) => {
             let structure =
                 Stackup::from_structure_file(&read(path)?, &native, args.substrate_depth_um)
                     .map_err(Fault::Structure)?;
-            (structure.stackup, structure.non_conducting_material_layers)
+            (
+                structure.stackup,
+                structure.layer_names,
+                structure.non_conducting_material_layers,
+            )
         }
-        None => (native, Vec::new()),
+        None => (native, Vec::new(), Vec::new()),
     };
     if let Some(corner) = corner(&args)? {
         stackup = corner.apply(&stackup).map_err(Fault::Corner)?;
+        // A slab the corner makes conduct is not one to warn of.
+        material_layers.retain(|layer| {
+            !slab_names
+                .iter()
+                .zip(&stackup.dielectrics)
+                .any(|(name, slab)| name == layer && slab.conductivity_s_per_m > 0.0)
+        });
     }
     let (layout, stream_warnings) = layout(
         &layout_path,

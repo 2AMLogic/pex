@@ -94,6 +94,7 @@
 //! assert_eq!(silicon.conductivity_s_per_m, 10.0);
 //! assert_eq!(read.stackup.dielectrics[1].z_bottom_um, 0.0);
 //! assert_eq!(read.stackup.conductors[0].name, "M1");
+//! assert_eq!(read.layer_names, ["silicon", "oxide"]);
 //! assert!(read.non_conducting_material_layers.is_empty());
 //! ```
 
@@ -131,6 +132,8 @@ pub struct StructureStackup {
     /// The stackup: its dielectrics from the structure file, bottom to
     /// top, and its conductors and vias from the process table.
     pub stackup: Stackup,
+    /// The name of each slab of `stackup.dielectrics`, in its order.
+    pub layer_names: Vec<String>,
     /// The names, bottom to top, of the layers that have a `material` and
     /// no `conductivity_s_m`. Each does not conduct in `pex`, whatever its
     /// library record says.
@@ -288,15 +291,15 @@ impl Stackup {
         let layers = typed(&document, "", "layers", Value::as_array, "an array")?
             .filter(|layers| !layers.is_empty())
             .ok_or(StructureError::NoLayers)?;
-        let (dielectrics, non_conducting_material_layers) =
-            dielectrics(layers, length_unit_m, cut_off_depth_um)?;
+        let slabs = slabs(layers, length_unit_m, cut_off_depth_um)?;
         let process = checked_process_table(process_table)?;
         Ok(StructureStackup {
             stackup: Stackup {
-                dielectrics,
+                dielectrics: slabs.dielectrics,
                 ..process
             },
-            non_conducting_material_layers,
+            layer_names: slabs.names,
+            non_conducting_material_layers: slabs.non_conducting_material,
         })
     }
 }
@@ -316,15 +319,24 @@ fn check_version(document: &Map<String, Value>) -> Result<(), StructureError> {
     Err(StructureError::Version(written))
 }
 
-/// The slabs of the layers, bottom to top, and the names of R6.
-fn dielectrics(
+/// The slabs of the layers, bottom to top, their names, and those of R6.
+struct Slabs {
+    dielectrics: Vec<DielectricLayer>,
+    names: Vec<String>,
+    non_conducting_material: Vec<String>,
+}
+
+fn slabs(
     layers: &[Value],
     length_unit_m: f64,
     cut_off_depth_um: Option<f64>,
-) -> Result<(Vec<DielectricLayer>, Vec<String>), StructureError> {
+) -> Result<Slabs, StructureError> {
     let to_micrometres = length_unit_m / MICROMETRE;
-    let mut dielectrics = Vec::with_capacity(layers.len());
-    let mut non_conducting_material_layers = Vec::new();
+    let mut slabs = Slabs {
+        dielectrics: Vec::with_capacity(layers.len()),
+        names: Vec::with_capacity(layers.len()),
+        non_conducting_material: Vec::new(),
+    };
     let mut first_by_name: HashMap<String, usize> = HashMap::new();
     let mut height = 0.0_f64;
     for (index, value) in layers.iter().enumerate() {
@@ -409,17 +421,18 @@ fn dielectrics(
             return Err(layer_error(&name, LayerError::HeightNotFinite));
         }
         if material.is_some() && conductivity_s_m.is_none() {
-            non_conducting_material_layers.push(name.clone());
+            slabs.non_conducting_material.push(name.clone());
         }
-        dielectrics.push(DielectricLayer {
+        slabs.dielectrics.push(DielectricLayer {
             z_bottom_um,
             thickness_um,
             epsilon_r: re,
             conductivity_s_per_m,
             loss_tangent,
         });
+        slabs.names.push(name);
     }
-    Ok((dielectrics, non_conducting_material_layers))
+    Ok(slabs)
 }
 
 /// The `name` of the layer at `index`: a non-empty string of
