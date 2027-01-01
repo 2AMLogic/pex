@@ -70,6 +70,55 @@ jobs:
           echo "PEX_REQUIRE_NGSPICE=$PEX_REQUIRE_NGSPICE"
           cargo test --workspace -- --nocapture ngspice
 
+  opensta:
+    name: opensta (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # openroad is installed below, so a test that needs it fails when it
+      # cannot start the program instead of skipping itself
+      # (`openroad_version`, pex/tests/common/openroad.rs).
+      PEX_REQUIRE_OPENROAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # The OpenSTA checks read the written SPEF files with OpenROAD, run as
+      # the external program `openroad` and installed by digest: the image
+      # holds the build of the committed captures, 26Q3-1510-g6cb3f2b704,
+      # so the live run is compared with them byte for byte. It is amd64
+      # only, which is why this is not a leg of `test`.
+      - name: Install openroad
+        run: |
+          IMAGE=openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b
+          docker pull --platform linux/amd64 "$IMAGE"
+          # The tests start `openroad` by name on PATH, in a directory of
+          # their own holding the files the Tcl script names. The wrapper
+          # mounts that directory at the same path for the pinned build and
+          # exits with its status.
+          sed "s|@IMAGE@|$IMAGE|" <<'EOF' | sudo tee /usr/local/bin/openroad >/dev/null
+          #!/bin/sh
+          exec docker run --rm --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:$PWD" -w "$PWD" \
+            @IMAGE@ \
+            /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad "$@"
+          EOF
+          sudo chmod +x /usr/local/bin/openroad
+      - run: openroad -version
+      # A skipped test prints `ok` as a test that ran does, and the
+      # temperature test reads OpenSTA under a name of its own, so this run
+      # names no test: with PEX_REQUIRE_OPENROAD every check of the two
+      # files that reads OpenSTA runs.
+      - name: OpenSTA checks
+        run: cargo test -p pex --test spef --test pipeline
+      # This second run prints what the OpenSTA tests printed: the version,
+      # whether the live capture was compared with the committed one, and
+      # each net's wire capacitance beside the total of its block.
+      - name: Output of the OpenSTA tests
+        run: |
+          echo "PEX_REQUIRE_OPENROAD=$PEX_REQUIRE_OPENROAD"
+          cargo test -p pex --test spef --test pipeline -- --nocapture --test-threads=1 opensta a_temperature_scales_every_resistance
+
   deny:
     name: cargo deny
     runs-on: ubuntu-24.04

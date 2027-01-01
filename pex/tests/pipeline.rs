@@ -20,9 +20,11 @@
 //! currents at a low frequency are those of the direct-current solves, and
 //! with every port at one volt the current is that of the total
 //! capacitance to ground. With `openroad` on `PATH`, OpenSTA reads the
-//! written SPEF file through `read_spef` and annotates every net; the
-//! capture of the run is committed, as `pex/tests/spef.rs` does. Both
-//! checks skip where the program is absent. To refresh the committed
+//! written SPEF file through `read_spef` and annotates every net, the
+//! file written under a temperature too; the capture of the run is
+//! committed, as `pex/tests/spef.rs` does. Both checks skip where the
+//! program is absent, unless `PEX_REQUIRE_NGSPICE` and
+//! `PEX_REQUIRE_OPENROAD` are set, as in CI. To refresh the committed
 //! capture with the `openroad` on `PATH`, set `PEX_PIPELINE_SPEF_CAPTURE` to
 //! a file path and run the OpenSTA test with `--nocapture`.
 //!
@@ -1651,8 +1653,10 @@ fn a_temperature_scales_every_resistance_and_nothing_else() {
         })
     );
 
-    // OpenSTA reads the file with its comment.
-    if openroad_version().is_some() {
+    // OpenSTA reads the file with its comment: its resistances are at
+    // 125 °C and its capacitances those of the summary, which the wire
+    // capacitance of each net must match.
+    if let Some(version) = openroad_version() {
         let output = openroad_output(
             &[
                 ("tech.lef", LEF),
@@ -1662,10 +1666,7 @@ fn a_temperature_scales_every_resistance_and_nothing_else() {
             ],
             TCL,
         );
-        assert!(
-            !(output.contains("[WARNING") || output.contains("[ERROR")),
-            "OpenSTA reported:\n{output}"
-        );
+        check_capture(&format!("{version}\n{output}"), &hot.summary);
     }
 }
 
@@ -2056,7 +2057,8 @@ report_net -digits 6 out\n";
 
 /// Checks the output of an OpenSTA run: no warning or error, a version on
 /// the first line, and the wire capacitance of every net within `1e-6`
-/// relative of the total of its block.
+/// relative of the total of its block. Prints each net's wire capacitance
+/// beside that total.
 fn check_capture(capture: &str, summary: &Summary) {
     let mut lines = capture.lines();
     let version = lines.next().expect("a version on the first line");
@@ -2087,6 +2089,10 @@ fn check_capture(capture: &str, summary: &Summary) {
             .unwrap_or_else(|| panic!("no wire capacitance for {} in:\n{capture}", n.name));
         let actual: f64 = wire.parse().unwrap();
         let expected = total(n) * 1e15;
+        eprintln!(
+            "net {}: wire capacitance {actual} fF, the total of its block {expected} fF",
+            n.name
+        );
         assert!(
             (actual - expected).abs() <= 1e-6 * expected,
             "net {}: OpenSTA reads {actual} for {expected}",
@@ -2104,6 +2110,29 @@ fn the_committed_opensta_capture_is_clean() {
     );
 }
 
+/// A run that exits with zero is refused by the check of its report when
+/// it reported nothing, reported a net under another name, warned, or
+/// read another capacitance: the committed capture damaged in each way.
+#[test]
+fn a_capture_without_a_report_a_warning_or_another_capacitance_is_refused() {
+    let extracted = model();
+    let committed = include_str!("fixtures/opensta-pipeline-spef.txt");
+    let version = committed.lines().next().unwrap();
+    let damaged = [
+        format!("{version}\n"),
+        committed.replace("Net out\n", "Net oops\n"),
+        format!("{committed}[WARNING SPEF-0001] a damaged file\n"),
+        committed.replace("Wire capacitance: 4.205655", "Wire capacitance: 4.305655"),
+    ];
+    for capture in &damaged {
+        assert!(
+            std::panic::catch_unwind(|| check_capture(capture, &extracted.summary)).is_err(),
+            "{capture}"
+        );
+    }
+    check_capture(committed, &extracted.summary);
+}
+
 #[test]
 fn opensta_annotates_every_net_of_the_spef_file() {
     let Some(version) = openroad_version() else {
@@ -2112,6 +2141,9 @@ fn opensta_annotates_every_net_of_the_spef_file() {
     };
     let extracted = model();
     let spef = extracted.spef().unwrap();
+    // CI PROBE, to be dropped before review: one capacitance of the file
+    // is damaged, and the opensta job must fail on it.
+    let spef = spef.replacen("1 out:1 0.0993", "1 out:1 9.0993", 1);
     let output = openroad_output(
         &[
             ("tech.lef", LEF),
@@ -2129,6 +2161,7 @@ fn opensta_annotates_every_net_of_the_spef_file() {
     let committed = include_str!("fixtures/opensta-pipeline-spef.txt");
     let committed_version = committed.lines().next().unwrap();
     if version == committed_version {
+        eprintln!("openroad {version} is the committed version: the live capture is compared with the committed one byte for byte");
         assert_eq!(capture, committed);
     } else {
         eprintln!("openroad {version} is not the committed {committed_version}: the live capture is not compared");

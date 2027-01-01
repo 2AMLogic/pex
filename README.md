@@ -531,8 +531,15 @@ through `read_spef` as an external program without a warning, and the wire
 capacitance it reports for each net of a five-buffer design matches the
 total of the net's block within `1e-6` relative: its figure differs from
 the written one at the seventh digit. The test skips where the program is
-absent; the capture of the run at OpenROAD `26Q3-1510-g6cb3f2b704` is
-committed in `pex/tests/fixtures/opensta-spef.txt`.
+absent, unless `PEX_REQUIRE_OPENROAD` is set, which makes the skip a
+failure that names the variable; the capture of the run at OpenROAD
+`26Q3-1510-g6cb3f2b704` is committed in
+`pex/tests/fixtures/opensta-spef.txt`, and where the program is of that
+version the live run is compared with it byte for byte too. With
+`--nocapture` the test prints the version, whether that comparison ran,
+and each net's wire capacitance beside the total of its block. A run of
+`openroad` that exits non-zero fails the check, as does a report with a
+warning or an error, without a net, or with another capacitance.
 
 `cargo test --test pipeline` checks the layout pipeline `pex::pipeline` and
 the `pex` command. A hand-written model of two nets across two layers joined
@@ -580,8 +587,10 @@ that direct-current matrix within `1e-9`, and with every port at one volt
 the current is that of the total capacitance to ground. With `openroad` on
 `PATH`, OpenSTA reads the written SPEF file through `read_spef` and the wire
 capacitance it reports for each net is the total of the net's block within
-`1e-6` relative; the capture of the run is committed in
-`pex/tests/fixtures/opensta-pipeline-spef.txt`.
+`1e-6` relative, the file written under a temperature included; the
+capture of the run is committed in
+`pex/tests/fixtures/opensta-pipeline-spef.txt`, and the skip, the variable
+that refuses it and what the test prints are those of `pex/tests/spef.rs`.
 
 `scripts/oasis-fixture.sh pex/tests/fixtures/wires.gds pex/tests/fixtures/wires.oas`
 reproduces the OASIS fixture with KLayout 0.30.12. `cargo test --test gds
@@ -624,10 +633,23 @@ that ran does. So CI runs the tests with `PEX_REQUIRE_NGSPICE=1`, which makes
 a missing ngspice a failure that names the variable, and then runs the
 ngspice tests again with their output shown, where the log says what each of
 them measured. Without the variable, a developer who has no ngspice still
-gets the skip. The OpenSTA checks, of `pex/tests/spef.rs` and
-`pex/tests/pipeline.rs`, are the one check against a simulator that CI does
-not run: no runner installs `openroad`, so they still run only where
-`openroad` is installed, and the committed captures stand in elsewhere.
+gets the skip. A job of its own, `opensta`, runs the OpenSTA checks of
+`pex/tests/spef.rs` and `pex/tests/pipeline.rs` against the pinned build:
+it pulls the OpenROAD image `openroad/orfs` by digest,
+`sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b`,
+which holds OpenROAD `26Q3-1510-g6cb3f2b704`, the build of the committed
+captures, and puts an `openroad` on `PATH` that runs the build of that
+image in the directory of the test. The log prints the version, and as it
+is the committed one, the live capture is compared with the committed one
+byte for byte in CI, which the log says. The image is for amd64 only, so
+the job stands apart from `test`, whose matrix has an arm runner. Like
+`test`, the job runs the two files first with `PEX_REQUIRE_OPENROAD=1`,
+which makes a missing `openroad` a failure that names the variable, and
+names no test, so every check that reads OpenSTA runs, that of the
+temperature test included, whose name does not say so; then it runs them
+again with the output of the OpenSTA tests shown, where the log has each
+net's wire capacitance beside the total of its block. The job runs on
+every event, `merge_group` included, and is not filtered by path.
 
 ## Licence
 
