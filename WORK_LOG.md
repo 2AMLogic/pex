@@ -6,6 +6,12 @@ Chronological record of completed work in this repository, maintained by the Gui
 
 ## Entries
 
+### 2027-01-01
+
+- **PR #227**: feat(stackup): vary etch bias, cut width and dielectric loss at a process corner
+- **Issue #226** (closed): Support conductor etch-bias, via cut-width, and dielectric loss/conductivity overrides in process corners
+- **Issue #12** (closed): Champion: Merge-Risk Hold Digest
+
 ### 2026-12-31
 
 - **PR #222**: Remove temporary buffers from stream hierarchy bounds
@@ -15,10 +21,18 @@ Chronological record of completed work in this repository, maintained by the Gui
 - **PR #218**: Share the positive mesh limit check across resistance and capacitance
 - **PR #219**: Share the positive definiteness check between capacitance and floating tests
 - **PR #217**: Refresh the layout extraction roadmap
+- **Issue #215** (closed): Remove temporary buffers from stream hierarchy bounds
+- **Issue #197** (closed): Reuse native stackup validation for the structure reader’s process table
+- **Issue #206** (closed): Classify unnamed fill once when partitioning pipeline nets
+- **Issue #196** (closed): Share point-on-segment and ray-crossing tests across layout, labels and etch bias
+- **Issue #210** (closed): Share the positive mesh limit check across resistance and capacitance
+- **Issue #171** (closed): Share the positive definiteness check between capacitance and floating tests
+- **Issue #216** (closed): Bring ROADMAP.md up to date: GDSII/OASIS readers, etch bias and graded panels have landed
 
 ### 2026-12-30
 
 - **PR #214**: Remove pex::verify::lumped_charge
+- **Issue #146** (closed): Remove pex::verify::lumped_charge, which only its own test calls
 
 ### 2026-12-29
 
