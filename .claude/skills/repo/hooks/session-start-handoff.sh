@@ -28,6 +28,9 @@
 #               "additionalContext": "..." } }
 #         The "hookEventName" field is REQUIRED by Claude Code's schema -
 #         without it the additionalContext is silently discarded.
+#         With --availability (Antigravity), emit only {"handoff":"local"}
+#         or {"handoff":"sibling"} when a note is available. This mode
+#         checks for notes without reading their contents.
 #
 # Exit:   ALWAYS 0, on every path including internal error. SessionStart has no
 #         decision control (a hook cannot block session start), so the only
@@ -104,7 +107,7 @@ MAX_SIBLING_DIRS=64
 MAX_BODY_BYTES=10240
 MAX_HEADERS=9
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
 # =============================================================================
 # LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880) — the same
@@ -406,12 +409,20 @@ if [[ ! -f "$NOTE" || ! -r "$NOTE" ]]; then
     # only. Unset root => sibling_context prints nothing => unchanged silence.
     SIB_CONTEXT=$(sibling_context) || SIB_CONTEXT=""
     [[ -n "$SIB_CONTEXT" ]] || exit 0
-    emit_context "$SIB_CONTEXT"
+    if [[ "${1:-}" == --availability ]]; then
+        printf '{"handoff":"sibling"}\n'
+    else
+        emit_context "$SIB_CONTEXT"
+    fi
     exit 0
 fi
 
 AGE_H=$(note_age_hours "$NOTE") || AGE_H=""
 [[ "$AGE_H" =~ ^[0-9]+$ ]] || { log_hook_error "could not stat mtime of $NOTE - emitting no context"; exit 0; }
+if [[ "${1:-}" == --availability ]]; then
+    printf '{"handoff":"local"}\n'
+    exit 0
+fi
 AGE_LABEL=$(age_label "$AGE_H")
 
 CONTEXT="A /repo:handoff note is pending in this repository.
