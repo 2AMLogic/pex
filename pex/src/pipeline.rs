@@ -1363,7 +1363,7 @@ fn extract_within(
             extraction,
         })
         .collect();
-    let (joined, solved) = match (frequency, dielectric) {
+    let (joined, solve) = match (frequency, dielectric) {
         (Some(hz), Dielectric::Stratified(medium)) => join_narrowband(
             &multilayer,
             &panels,
@@ -1381,6 +1381,19 @@ fn extract_within(
             stackup,
             nets.dbu_um(),
         )?,
+    };
+    let cut = match &solve {
+        Solve::Dense => Vec::new(),
+        Solve::Windowed(windows) => windows.cut_floating.clone(),
+    };
+    let solved = Solved {
+        panels: panels.panels.len(),
+        solve,
+        floating: Floating {
+            conductors: panels.floating.len(),
+            cut,
+        },
+        complex: frequency.is_some(),
     };
     let reduction = joined
         .network
@@ -1491,8 +1504,8 @@ struct Solved {
 /// one dense solve of `panels` in `dielectric`, or, when `options.windowed`
 /// is set or the mesh is above the dense limit, those of a windowed solve
 /// under the windows of `options`; see [Dense and
-/// windowed](#dense-and-windowed). Returns the join and what the solve
-/// reports, for the summary.
+/// windowed](#dense-and-windowed). Returns the join and which solve ran,
+/// for the summary.
 fn join(
     nets: &[rc::MultilayerNet<'_>],
     panels: &capacitance::PanelMesh,
@@ -1500,16 +1513,7 @@ fn join(
     options: &Options,
     stackup: &Stackup,
     dbu_um: f64,
-) -> Result<(rc::Extraction, Solved), Error> {
-    let solved = |solve, cut| Solved {
-        panels: panels.panels.len(),
-        solve,
-        floating: Floating {
-            conductors: panels.floating.len(),
-            cut,
-        },
-        complex: false,
-    };
+) -> Result<(rc::Extraction, Solve), Error> {
     if options.windowed || panels.panels.len() > capacitance::MAX_SOLVE_PANELS {
         let (window, control) = (&options.windows, &options.solve);
         let found = match dielectric {
@@ -1521,14 +1525,13 @@ fn join(
             ),
         }
         .map_err(windowed_error)?;
-        let cut = found.solve.cut_floating.clone();
         let solve = Solve::Windowed(Windows::of(found.solve));
-        return Ok((found.extraction, solved(solve, cut)));
+        return Ok((found.extraction, solve));
     }
     let maxwell = solve(panels, dielectric, &options.solve)?;
     let joined =
         rc::extract_multilayer(nets, panels, &maxwell, stackup, dbu_um).map_err(Error::Join)?;
-    Ok((joined, solved(Solve::Dense, Vec::new())))
+    Ok((joined, Solve::Dense))
 }
 
 /// [`join`] from a complex solve at `frequency_hz`, with the substrate
@@ -1543,16 +1546,7 @@ fn join_narrowband(
     options: &Options,
     stackup: &Stackup,
     dbu_um: f64,
-) -> Result<(rc::Extraction, Solved), Error> {
-    let solved = |solve, cut| Solved {
-        panels: panels.panels.len(),
-        solve,
-        floating: Floating {
-            conductors: panels.floating.len(),
-            cut,
-        },
-        complex: true,
-    };
+) -> Result<(rc::Extraction, Solve), Error> {
     if options.windowed || panels.panels.len() > capacitance::admittance::MAX_COMPLEX_PANELS {
         let found = rc::extract_windowed_multilayer_admittance(
             nets,
@@ -1565,15 +1559,14 @@ fn join_narrowband(
             dbu_um,
         )
         .map_err(windowed_error)?;
-        let cut = found.solve.cut_floating.clone();
         let solve = Solve::Windowed(Windows::of_admittance(found.solve));
-        return Ok((found.extraction, solved(solve, cut)));
+        return Ok((found.extraction, solve));
     }
     let solve = capacitance::solve_admittance_charges(panels, medium, frequency_hz, &options.solve)
         .map_err(Error::Solve)?;
     let joined = rc::extract_multilayer_admittance(nets, panels, &solve, stackup, dbu_um)
         .map_err(Error::Join)?;
-    Ok((joined, solved(Solve::Dense, Vec::new())))
+    Ok((joined, Solve::Dense))
 }
 
 /// The error of a windowed join: a window above the dense limit is

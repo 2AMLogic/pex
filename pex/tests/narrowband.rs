@@ -514,6 +514,10 @@ fn zero_frequency_and_insulating_slabs_are_the_electrostatic_extraction() {
         assert_eq!(matches!(found.summary.solve, Solve::Windowed(_)), windowed);
         let narrowband = found.summary.narrowband.unwrap();
         assert_eq!(narrowband.conductance_stage, None);
+        assert!(!found.summary.nets.is_empty());
+        for net in &found.summary.nets {
+            assert!(net.substrate_conductance.is_none(), "{}", net.name);
+        }
     }
 }
 

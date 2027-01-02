@@ -472,6 +472,23 @@ fn a_cut_floating_square_is_named() {
     assert!(!result.complete);
     assert_eq!(result.cut_floating.len(), 4, "{:?}", result.cut_floating);
     assert_eq!(result.admittance.conductors, ["n0000", "n0001"]);
+
+    // The extraction reports the same names in the same order, twice.
+    let mut asked = options(Some(FREQUENCY));
+    asked.windowed = true;
+    asked.windows = window(0.75, 2.0, 1);
+    let summary = run(&filled(), &stack, &asked).unwrap().summary;
+    let Solve::Windowed(windows) = &summary.solve else {
+        panic!("windowed")
+    };
+    assert_eq!(windows.cut_floating, result.cut_floating);
+    assert_eq!(summary.floating.cut, result.cut_floating);
+    assert_eq!(summary.floating.conductors, 4);
+    assert_eq!(summary.panels, panels.panels.len());
+    assert!(summary
+        .nets
+        .iter()
+        .all(|net| net.substrate_conductance.is_some()));
 }
 
 #[test]
